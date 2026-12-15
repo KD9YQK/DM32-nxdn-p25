@@ -93,10 +93,23 @@ static void rf_ui_draw(void)
                     int bh=(int)level*(trace-1)/15;
                     if(bh>0)gfx_fill(x0,base-bh,x1-x0,bh,ui_col.rx);
                 }
-                for(unsigned age=0;age<rf_ui_count;++age){
-                    unsigned q=rf_ui_level(age,bin);
-                    int y0=water+(int)age*wh/RF_UI_ROWS,y1=water+(int)(age+1u)*wh/RF_UI_ROWS;
-                    if(q && y1>y0)gfx_fill(x0,y0,x1-x0,y1-y0,palette[(q+1u)/2u>7u?7u:(q+1u)/2u]);
+            }
+            /* Coalesce adjacent bins of the same displayed color. The LCD
+             * still receives a complete redraw, but fewer fill calls. */
+            for(unsigned age=0;age<rf_ui_count;++age){
+                int y0=water+(int)age*wh/RF_UI_ROWS,y1=water+(int)(age+1u)*wh/RF_UI_ROWS;
+                if(y1<=y0)continue;
+                unsigned start=0,prev=0;
+                for(unsigned bin=0;bin<=m->spectrum_bins;++bin){
+                    unsigned q=bin<m->spectrum_bins?rf_ui_level(age,bin):0;
+                    unsigned p=(q+1u)/2u;
+                    if(p>7u)p=7u;
+                    if(p==prev)continue;
+                    if(prev){
+                        int x0=(int)start*w/m->spectrum_bins,x1=(int)bin*w/m->spectrum_bins;
+                        if(x1>x0)gfx_fill(x0,y0,x1-x0,y1-y0,palette[prev]);
+                    }
+                    start=bin;prev=p;
                 }
             }
             if(!rf_ui_count)gfx_text(f,2,water,"Waiting for first sweep",ui_col.fg);
