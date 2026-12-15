@@ -58,6 +58,41 @@ bool pa_block(pa_t *s,const int16_t *pcm,unsigned n,uint32_t first_us,bool gap,p
     }
     return true;
 }
+/* Radio-task-owned bounded display snapshot. A damaged message is
+ * explicitly flagged; no UI pointer into the live decoder is exposed.
+ * Keep sequence outside the decoder so gaps never erase the last page. */
+typedef struct {
+    uint32_t capcode,seq;
+    uint8_t function,flags,length;
+    char text[PM_MAX+1];
+} pa_view_t;
+enum { PA_VIEW_NUMERIC=1, PA_VIEW_DAMAGED=2, PA_VIEW_TRUNCATED=4 };
+void pa_view_emit(void *ctx,const pm_t *m)
+{
+    pa_view_t *v=ctx;
+    if(!v||!m)return;
+    v->capcode=m->capcode;v->function=m->function;
+    v->flags=(m->numeric?PA_VIEW_NUMERIC:0)|
+             (m->damaged?PA_VIEW_DAMAGED:0)|
+             (m->truncated?PA_VIEW_TRUNCATED:0);
+    unsigned n=m->length;
+    if(n>PM_MAX){n=PM_MAX;v->flags|=PA_VIEW_TRUNCATED;}
+    v->length=(uint8_t)n;
+    for(unsigned i=0;i<n;++i)v->text[i]=m->text[i];
+    for(unsigned i=n;i<=PM_MAX;++i)v->text[i]=0;
+    ++v->seq;
+}
+/* No route inference: caller must prove that PCM is discriminator data
+ * sampled at 8 kHz. Filtered speaker AF is not an acceptable fallback. */
+bool pa_view_block(pa_t *s,pa_view_t *v,bool discriminator,unsigned rate,
+                   const int16_t *pcm,unsigned n,uint32_t first_us,bool gap)
+{
+    if(!s||!v)return false;
+    if(!discriminator||rate!=8000u){
+        pa_gap(s,pa_view_emit,v);return false;
+    }
+    return pa_block(s,pcm,n,first_us,gap,pa_view_emit,v);
+}
 #ifdef PA_SELFTEST
 #include <assert.h>
 #include <stdio.h>
@@ -100,6 +135,23 @@ int main(void){
         assert(!pa_configure(&s,false,0,32768));
         ++cases;
     }
+    /* Validate route rejection, snapshot ownership and damage labeling. */
+    pa_t s;pa_reset(&s,false);pa_view_t view={0};
+    uint32_t stamp=0,t=0;int16_t pcm[64];
+    while(t/8000u<nb){
+        unsigned n=0;
+        while(n<64&&t/8000u<nb){pcm[n++]=bits[t/8000u]?8000:-8000;t+=1200;}
+        assert(pa_view_block(&s,&view,true,8000,pcm,n,stamp,false));
+        stamp+=n*125u;
+    }
+    assert(view.seq==1&&view.capcode==(0x12345u<<3)&&!view.flags&&!strcmp(view.text,"HI"));
+    assert(!pa_view_block(&s,&view,false,8000,pcm,1,stamp,false));
+    assert(view.seq==1&&!s.locked&&!strcmp(view.text,"HI"));
+    ps_event_t addr={.kind=PS_ADDRESS,.data=123};
+    pm_event(&s.message,&addr,pa_view_emit,&view);
+    assert(!pa_view_block(&s,&view,true,16000,pcm,1,stamp,false));
+    assert(view.seq==2&&view.capcode==123&&view.flags==PA_VIEW_DAMAGED);
+    assert(!view.text[0]&&!view.length);
     printf("POCSAG auto: %u streams, baud selection, timestamp wrap, gap and loss recovery; state %zu B\n",cases,sizeof(pa_t));return 0;
 }
 #endif
