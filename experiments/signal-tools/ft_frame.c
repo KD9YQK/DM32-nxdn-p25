@@ -533,6 +533,39 @@ bool ft_phase_retune_peak(ft_phase_rx_t *s,unsigned peak_mhz,unsigned sync_pos)
     return ft_phase_start(s,mode,base,s->energy_shift,s->soft_shift);
 }
 
+/* Estimate the base frequency from an initial Costas block of measured
+ * tone peaks. A median rejects isolated bad peaks; at least all but one
+ * peak must agree within a quarter tone spacing. Zero means unavailable.
+ * Does not retain PCM or assume the supplied block is already validated. */
+bool ft_sync_base(unsigned tones,const unsigned *peaks,unsigned *base_mhz)
+{
+    if(!peaks||!base_mhz||(tones!=4u&&tones!=8u))return false;
+    unsigned n=tones==8u?7u:4u,length=tones==8u?1280u:384u;
+    unsigned estimates[7],used=0;
+    for(unsigned i=0;i<n;++i){
+        unsigned k=(unsigned)ff_sync(tones,i+(tones==4u?1u:0u));
+        unsigned offset=(8000000u*k+length/2u)/length;
+        if(peaks[i]<offset||peaks[i]>4000000u)continue;
+        unsigned v=peaks[i]-offset;
+        if(v<200000u||v>3500000u)continue;
+        unsigned j=used++;
+        while(j&&estimates[j-1]>v){estimates[j]=estimates[j-1];--j;}
+        estimates[j]=v;
+    }
+    if(used<n-1u)return false;
+    unsigned median=estimates[used/2u],tolerance=2000000u/length;
+    unsigned hits=0,sum=0;
+    for(unsigned i=0;i<used;++i){
+        unsigned v=estimates[i],d=v>median?v-median:median-v;
+        if(d<=tolerance){++hits;sum+=v;}
+    }
+    if(hits<n-1u)return false;
+    unsigned base=(sum+hits/2u)/hits;
+    int32_t coef[8];
+    if(!ft_coefficients(tones==8u?FT_MODE_8:FT_MODE_4,base,coef))return false;
+    *base_mhz=base;return true;
+}
+
 #ifdef FF_SELFTEST
 #include <assert.h>
 #include <stdio.h>
@@ -811,6 +844,31 @@ int main(void){
         assert(!ft_phase_retune_peak(&rx,1000000u,7));
         rx.locked=0;
         assert(!ft_phase_retune_peak(&rx,1000000u,0));
+    }
+    /* Recover a frequency from a complete initial sync sequence,
+     * including one missing or grossly incorrect peak. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        unsigned n=tones==8u?7u:4u,length=tones==8u?1280u:384u;
+        for(unsigned base=450000u;base<=2450000u;base+=500000u){
+            unsigned peaks[7]={0},found=0;
+            for(unsigned p=0;p<n;++p){
+                unsigned k=(unsigned)ff_sync(tones,p+(tones==4u?1u:0u));
+                peaks[p]=base+(8000000u*k+length/2u)/length;
+            }
+            assert(ft_sync_base(tones,peaks,&found)&&found==base);
+            for(unsigned p=0;p<n;++p){
+                unsigned old=peaks[p];
+                peaks[p]=0;
+                assert(ft_sync_base(tones,peaks,&found)&&found==base);
+                peaks[p]=old+50000u;
+                assert(ft_sync_base(tones,peaks,&found)&&found==base);
+                peaks[p]=old;
+            }
+            peaks[0]=peaks[1]=0;
+            found=123u;assert(!ft_sync_base(tones,peaks,&found)&&found==123u);
+            for(unsigned p=0;p<n;++p)peaks[p]=base;
+            assert(!ft_sync_base(tones,peaks,&found));
+        }
     }
     assert(sizeof(ft_phase_rx_t)+500u<4u*sizeof(ft_pcm_stream_t));
     printf("FT four-phase acquisition state %zu bytes\\n",sizeof(ft_phase_rx_t));
