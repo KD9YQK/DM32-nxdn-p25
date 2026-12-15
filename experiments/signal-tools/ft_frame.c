@@ -291,7 +291,8 @@ bool ft_minsum_word(const int8_t soft[174],uint8_t out[22],unsigned rounds)
 {
     if(!soft||!out||rounds>32u)return false;
     int16_t posterior[174];
-    int8_t message[83][7]={0};
+    /* Exactly 522 non-padding edges (174 variables x degree 3). */
+    int8_t message[522]={0};
     uint8_t word[22];
     for(unsigned i=0;i<174;++i)posterior[i]=soft[i];
     for(unsigned pass=0;;++pass){
@@ -303,11 +304,12 @@ bool ft_minsum_word(const int8_t soft[174],uint8_t out[22],unsigned rounds)
             return true;
         }
         if(pass>=rounds)return false;
+        unsigned edge=0;
         for(unsigned r=0;r<83;++r){
-            int q[7];unsigned count=0;
+            int16_t q[7];unsigned count=0;
             for(;count<7&&ft_checks[r][count];++count){
                 unsigned v=ft_checks[r][count]-1u;
-                q[count]=posterior[v]-message[r][count];
+                q[count]=(int16_t)(posterior[v]-message[edge+count]);
             }
             /* Compute the two smallest magnitudes and total sign parity
              * once per row instead of re-scanning for every edge. Equal
@@ -323,9 +325,10 @@ bool ft_minsum_word(const int8_t soft[174],uint8_t out[22],unsigned rounds)
                 unsigned mag=j==which?min2:min1;
                 int m=(int)(mag*3u/4u);
                 if(!(parity^(q[j]>0)))m=-m;
-                message[r][j]=(int8_t)m;
+                message[edge+j]=(int8_t)m;
                 posterior[ft_checks[r][j]-1u]=(int16_t)(q[j]+m);
             }
+            edge+=count;
         }
     }
 }
@@ -547,6 +550,9 @@ int main(void){
     /* Each individual bit participates in exactly three parity checks. */
     uint8_t code[22]={0};
     assert(ft_syndrome(code)==0);
+    unsigned edges=0;
+    for(unsigned r=0;r<83;++r)for(unsigned k=0;k<7&&ft_checks[r][k];++k)++edges;
+    assert(edges==522u);
     for(unsigned i=0;i<174;++i){
         code[i/8]=(uint8_t)(128u>>(i%8));
         assert(ft_syndrome(code)==3);
