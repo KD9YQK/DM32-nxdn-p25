@@ -429,6 +429,59 @@ ff_result ft_pcm_stream_feed(ft_pcm_stream_t *s,int16_t pcm)
     return ft_stream_feed(&s->stream,energy);
 }
 
+/* Four staggered symbol phases. Search in parallel until a Costas
+ * sequence locks a phase; then run only that receiver until completion
+ * or rejection. Fixed selected audio frequency, no PCM history buffer.
+ * A completed frame remains readable via lane[ready].stream.frame. */
+typedef struct {
+    ft_pcm_stream_t lane[4];
+    uint16_t delay[4],length;
+    int8_t locked,ready;
+    bool configured;
+} ft_phase_rx_t;
+bool ft_phase_start(ft_phase_rx_t *s,ft_mode_t mode,unsigned base_mhz,
+                    unsigned energy_shift,unsigned soft_shift)
+{
+    if(!s)return false;
+    s->configured=false;
+    for(unsigned k=0;k<4;++k)
+        if(!ft_pcm_stream_start(&s->lane[k],mode,base_mhz,energy_shift,soft_shift))
+            return false;
+    s->length=s->lane[0].bank.length;
+    for(unsigned k=0;k<4;++k)s->delay[k]=(uint16_t)(k*s->length/4u);
+    s->locked=s->ready=-1;s->configured=true;
+    return true;
+}
+void ft_phase_gap(ft_phase_rx_t *s)
+{
+    if(!s||!s->configured)return;
+    for(unsigned k=0;k<4;++k){
+        ft_pcm_stream_gap(&s->lane[k]);
+        s->delay[k]=(uint16_t)(k*s->length/4u);
+    }
+    s->locked=s->ready=-1;
+}
+ff_result ft_phase_feed(ft_phase_rx_t *s,int16_t pcm)
+{
+    if(!s||!s->configured)return FF_REJECT;
+    if(s->ready>=0)ft_phase_gap(s);
+    if(s->locked>=0){
+        unsigned k=(unsigned)s->locked;
+        ff_result r=ft_pcm_stream_feed(&s->lane[k],pcm);
+        if(r==FF_READY)s->ready=(int8_t)k;
+        else if(r==FF_REJECT)ft_phase_gap(s);
+        return r;
+    }
+    for(unsigned k=0;k<4;++k){
+        if(s->delay[k]){--s->delay[k];continue;}
+        (void)ft_pcm_stream_feed(&s->lane[k],pcm);
+        if(s->lane[k].stream.collecting){
+            s->locked=(int8_t)k;break;
+        }
+    }
+    return FF_MORE;
+}
+
 #ifdef FF_SELFTEST
 #include <assert.h>
 #include <stdio.h>
@@ -652,6 +705,38 @@ int main(void){
         assert(!ft_pcm_stream_start(&rx,FT_MODE_2,1000000u,0,4));
         assert(rx.configured&&rx.bank.tones==tones);
     }
+    /* Acquire symbol timing from four exact quarter-symbol offsets.
+     * Earlier lanes may also lock if their windows overlap sufficiently;
+     * the complete frame must still pass synchronization and payload checks. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        unsigned n=tones==8u?1280u:384u,len=tones==8u?79u:105u;
+        ft_mode_t mode=tones==8u?FT_MODE_8:FT_MODE_4;
+        for(unsigned phase=0;phase<4;++phase){
+            ft_phase_rx_t rx={0};
+            assert(ft_phase_start(&rx,mode,1000000u,0,4));
+            for(unsigned i=0;i<n*2u+phase*n/4u;++i)
+                assert(ft_phase_feed(&rx,0)==FF_MORE);
+            bool ready=false;
+            for(unsigned p=0;p<len&&!ready;++p){
+                int sync=ff_sync(tones,p);
+                unsigned k=sync>=0?(unsigned)sync:0u;
+                for(unsigned i=0;i<n;++i){
+                    double angle=6.283185307179586*(1000.0+k*8000.0/n)*i/8000;
+                    ff_result r=ft_phase_feed(&rx,(int16_t)lround(6000*sin(angle)));
+                    if(r==FF_READY){ready=true;break;}
+                }
+            }
+            for(unsigned i=0;i<n&&!ready;++i)
+                if(ft_phase_feed(&rx,0)==FF_READY)ready=true;
+            assert(ready&&rx.ready>=0);
+            assert(rx.lane[(unsigned)rx.ready].stream.frame.used==174u);
+            if(tones==8u)
+                assert(ft_adaptive_message(&rx.lane[(unsigned)rx.ready].stream.frame,msg,12)==FT_MSG_TEXT);
+            ft_phase_gap(&rx);
+            assert(rx.locked<0&&rx.ready<0);
+        }
+    }
+    printf("FT four-phase acquisition state %zu bytes\\n",sizeof(ft_phase_rx_t));
     printf("FT PCM stream state %zu bytes\\n",sizeof(ft_pcm_stream_t));
     printf("FT frame: %u valid and %u silent frames; %u soft-bit checks; state %zu bytes\n",count,count,count*174,sizeof(ft_frame_t));return 0;
 }
