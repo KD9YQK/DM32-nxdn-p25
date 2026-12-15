@@ -101,6 +101,39 @@ jobs:
           test -n "$features"
           python3 "$T/tools/release.py" --board dm32 --version "signal-tools-${GITHUB_SHA:0:8}" --bin "$T/build/dm32/rfoundry_dm32.bin" --out "$PWD/build-check/experimental-package" --git "$GITHUB_SHA" --features "$features" --toolchain "$(toolchain/bin/csky-elf-gcc --version | head -n1)"
           printf '%s\n' 'Experimental modem-free DM32 image; host regressions passed, physical radio testing pending. Codec not included. Not an automatic update or public release.' > build-check/experimental-package/README.txt
+      - name: Verify package identity, configuration and codec exclusion
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          p = Path('build-check/experimental-package')
+          manifests = list(p.glob('*.json'))
+          assert len(manifests) == 1
+          m = json.loads(manifests[0].read_text())
+          cfg = dict(x.split('=', 1) for x in Path('build-check/modem-free.config').read_text().split() if '=' in x)
+          enabled = {k for k,v in cfg.items() if v == 'y'}
+          assert enabled == set(m['features'].split(','))
+          for key in ('HOTSPOT', 'HOTSPOT_SPLIT', 'HOTSPOT_M17'):
+              assert cfg.get('CONFIG_'+key) == 'n', key
+          for key in ('DMR', 'DSTAR', 'M17', 'CW', 'MONITOR_SCAN', 'SATELLITE_TLE'):
+              assert cfg.get('CONFIG_'+key) == 'y', key
+          assert m['board'] == 'dm32' and m['git_full'] == os.environ['GITHUB_SHA']
+          assert m['codec']['included'] is False
+          assert not set(m['sectors']) & set(m['codec']['sectors'])
+          image = (p/m['image']['file']).read_bytes()
+          assert len(image) == m['image']['size']
+          assert hashlib.sha256(image).hexdigest() == m['image']['sha256']
+          assert image == Path('build-check/modem-free.bin').read_bytes()
+          print('Package identity, resolved feature configuration, and codec exclusion verified')
+          PY
+          (cd build-check/experimental-package && sha256sum -c SHA256SUMS)
+      - name: Retain standalone experimental package
+        uses: actions/upload-artifact@v4
+        with:
+          name: dm32-signal-tools-experimental
+          path: build-check/experimental-package/
+          if-no-files-found: error
       - name: Retain logs and unvalidated build artifacts
         if: always()
         uses: actions/upload-artifact@v4
