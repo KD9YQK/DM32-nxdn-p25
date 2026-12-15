@@ -537,10 +537,12 @@ bool ft_phase_retune_peak(ft_phase_rx_t *s,unsigned peak_mhz,unsigned sync_pos)
  * tone peaks. A median rejects isolated bad peaks; at least all but one
  * peak must agree within a quarter tone spacing. Zero means unavailable.
  * Does not retain PCM or assume the supplied block is already validated. */
-bool ft_sync_base(unsigned tones,const unsigned *peaks,unsigned *base_mhz)
+bool ft_sync_base_mode(ft_mode_t mode,const unsigned *peaks,unsigned *base_mhz)
 {
+    if(mode!=FT_MODE_8&&mode!=FT_MODE_4&&mode!=FT_MODE_2)return false;
+    unsigned tones=mode==FT_MODE_8?8u:4u;
     if(!peaks||!base_mhz||(tones!=4u&&tones!=8u))return false;
-    unsigned n=tones==8u?7u:4u,length=tones==8u?1280u:384u;
+    unsigned n=tones==8u?7u:4u,length=mode==FT_MODE_8?1280u:mode==FT_MODE_4?384u:192u;
     unsigned estimates[7],used=0;
     for(unsigned i=0;i<n;++i){
         unsigned k=(unsigned)ff_sync(tones,i+(tones==4u?1u:0u));
@@ -562,8 +564,14 @@ bool ft_sync_base(unsigned tones,const unsigned *peaks,unsigned *base_mhz)
     if(hits<n-1u)return false;
     unsigned base=(sum+hits/2u)/hits;
     int32_t coef[8];
-    if(!ft_coefficients(tones==8u?FT_MODE_8:FT_MODE_4,base,coef))return false;
+    if(!ft_coefficients(mode,base,coef))return false;
     *base_mhz=base;return true;
+}
+
+bool ft_sync_base(unsigned tones,const unsigned *peaks,unsigned *base_mhz)
+{
+    if(tones!=4u&&tones!=8u)return false;
+    return ft_sync_base_mode(tones==8u?FT_MODE_8:FT_MODE_4,peaks,base_mhz);
 }
 
 /* Rolling frequency hypothesis search. Feed one measured peak per
@@ -879,7 +887,7 @@ int main(void){
         assert(ft_candidate_feed(&c,0,false)==FF_MORE);
         assert(ft_candidate_feed(&c,0,true)==FF_REJECT);
         assert(ft_candidate_feed(&c,0,false)==FF_REJECT);
-        assert(!ft_candidate_start(&c,FT_MODE_2,coef,0,4));
+        assert(!ft_candidate_start(&c,(ft_mode_t)99,coef,0,4));
     }
     /* Continuous PCM reception following silence, then a second frame. */
     for(unsigned tones=4;tones<=8;tones*=2){
@@ -904,7 +912,7 @@ int main(void){
             ft_pcm_stream_gap(&rx);
             assert(!rx.bank.n&&!rx.stream.collecting&&!rx.stream.search.used);
         }
-        assert(!ft_pcm_stream_start(&rx,FT_MODE_2,1000000u,0,4));
+        assert(!ft_pcm_stream_start(&rx,(ft_mode_t)99,1000000u,0,4));
         assert(rx.configured&&rx.bank.tones==tones);
     }
     /* Acquire symbol timing from four exact quarter-symbol offsets.
