@@ -133,6 +133,52 @@ bool ft_report15(unsigned value,bool reply,char out[7])
     out[i]=0;
     return true;
 }
+/* Standard type 1/2 messages: two 28-bit calls, each with a suffix
+ * flag, one reply flag, a 15-bit grid/report and a 3-bit type.
+ * Resolve only base calls and the three fixed tokens; hashed calls
+ * and directed CQ tokens need a separate resolver. */
+static uint32_t ft_field(const uint8_t *p,unsigned first,unsigned width)
+{
+    uint32_t v=0;
+    for(unsigned i=0;i<width;++i)v=(v<<1)|getbit(p,first+i);
+    return v;
+}
+static bool ft_contact_call(uint32_t value,bool suffix,unsigned type,char out[9])
+{
+    if(value<3u){
+        if(suffix)return false;
+        const char *s=value==0?"DE":value==1?"QRZ":"CQ";
+        unsigned i=0;do{out[i]=s[i];}while(s[i++]);
+        return true;
+    }
+    if(!ft_basecall(value,out))return false;
+    if(suffix){
+        unsigned i=0;while(out[i])++i;
+        out[i++]='/';out[i++]=type==1u?'R':'P';out[i]=0;
+    }
+    return true;
+}
+/* Output buffer: 8+1+8+1+6 characters and NUL. Failure leaves it intact. */
+bool ft_contact77(const uint8_t payload[10],char out[25])
+{
+    if(!payload||!out)return false;
+    unsigned type=ft_field(payload,74,3);
+    if(type!=1u&&type!=2u)return false;
+    char a[9],b[9],r[7];
+    if(!ft_contact_call(ft_field(payload,0,28),getbit(payload,28)!=0,type,a)||
+       !ft_contact_call(ft_field(payload,29,28),getbit(payload,57)!=0,type,b)||
+       !ft_report15(ft_field(payload,59,15),getbit(payload,58)!=0,r))return false;
+    unsigned n=0;
+    for(unsigned j=0;a[j];++j)out[n++]=a[j];
+    out[n++]=' ';
+    for(unsigned j=0;b[j];++j)out[n++]=b[j];
+    if(r[0]){
+        out[n++]=' ';
+        for(unsigned j=0;r[j];++j)out[n++]=r[j];
+    }
+    out[n]=0;
+    return true;
+}
 /* Max-log energy difference, not a calibrated likelihood. Fixed shared
  * scale over a frame should be chosen by the caller, not per symbol. */
 bool ft_soft_bits(const uint32_t *e,unsigned tones,unsigned shift,int8_t *out)
@@ -246,6 +292,27 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
     assert(ft_report15(32484,true,reportout)&&!strcmp(reportout,"R+49"));
     assert(!ft_report15(32485,false,reportout));
     assert(!ft_report15(32768,false,reportout));
+    /* Construct a standard contact independently of the field reader. */
+    uint32_t callcode=0;
+    const char *cs="WG5EEK";
+    callcode=(uint32_t)(strchr(a1,cs[0])-a1);
+    callcode=callcode*36u+(uint32_t)(strchr(a2,cs[1])-a2);
+    callcode=callcode*10u+(uint32_t)(cs[2]-'0');
+    for(unsigned k=3;k<6;++k)callcode=callcode*27u+(uint32_t)(strchr(a3,cs[k])-a3);
+    callcode+=6257896u;
+    uint8_t contact[10]={0};char contactout[25];
+    setbit(contact,26,1); /* CQ = 2 */
+    for(unsigned i=0;i<28;++i)setbit(contact,29+i,(callcode>>(27-i))&1u);
+    unsigned locator=((5u*18u+13u)*10u+2u)*10u;
+    for(unsigned i=0;i<15;++i)setbit(contact,59+i,(locator>>(14-i))&1u);
+    setbit(contact,76,1);
+    assert(ft_contact77(contact,contactout)&&!strcmp(contactout,"CQ WG5EEK FN20"));
+    setbit(contact,57,1);
+    assert(ft_contact77(contact,contactout)&&!strcmp(contactout,"CQ WG5EEK/R FN20"));
+    setbit(contact,76,0);setbit(contact,75,1);
+    assert(ft_contact77(contact,contactout)&&!strcmp(contactout,"CQ WG5EEK/P FN20"));
+    setbit(contact,28,1);
+    assert(!ft_contact77(contact,contactout)&&!strcmp(contactout,"CQ WG5EEK/P FN20"));
     const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
     uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
