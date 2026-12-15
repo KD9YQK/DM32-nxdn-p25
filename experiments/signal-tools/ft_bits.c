@@ -179,6 +179,23 @@ bool ft_contact77(const uint8_t payload[10],char out[25])
     out[n]=0;
     return true;
 }
+/* Single entry point for corrected information words. Unsupported formats
+ * and CRC failures never replace the previous displayed message.
+ * Caller supplies 25 bytes; no persistent decoder storage. */
+typedef enum { FT_MSG_INVALID, FT_MSG_TEXT, FT_MSG_TELEMETRY, FT_MSG_CONTACT } ft_msg_kind;
+ft_msg_kind ft_decode91(const uint8_t info[12],bool ft4,char out[25])
+{
+    uint8_t payload[10];
+    if(!out||!ft_payload77(info,ft4,payload))return FT_MSG_INVALID;
+    unsigned type=ft_field(payload,74,3);
+    if(type==1u||type==2u)
+        return ft_contact77(payload,out)?FT_MSG_CONTACT:FT_MSG_INVALID;
+    if(type!=0u)return FT_MSG_INVALID;
+    unsigned subtype=ft_field(payload,71,3);
+    if(subtype==0u)return ft_free_text(payload,out)?FT_MSG_TEXT:FT_MSG_INVALID;
+    if(subtype==5u)return ft_telemetry(payload,out)?FT_MSG_TELEMETRY:FT_MSG_INVALID;
+    return FT_MSG_INVALID;
+}
 /* Max-log energy difference, not a calibrated likelihood. Fixed shared
  * scale over a frame should be chosen by the caller, not per symbol. */
 bool ft_soft_bits(const uint32_t *e,unsigned tones,unsigned shift,int8_t *out)
@@ -313,6 +330,33 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
     assert(ft_contact77(contact,contactout)&&!strcmp(contactout,"CQ WG5EEK/P FN20"));
     setbit(contact,28,1);
     assert(!ft_contact77(contact,contactout)&&!strcmp(contactout,"CQ WG5EEK/P FN20"));
+    /* End-to-end corrected-word dispatch, including CRC and FT4 whitening. */
+    setbit(contact,28,0);
+    uint8_t word[12]={0};
+    memcpy(word,contact,10);
+    unsigned check=ft_crc77(word);
+    for(unsigned i=0;i<14;++i)setbit(word,77+i,(check>>(13-i))&1u);
+    assert(ft_decode91(word,false,contactout)==FT_MSG_CONTACT);
+    assert(!strcmp(contactout,"CQ WG5EEK/P FN20"));
+    word[0]^=128;
+    assert(ft_decode91(word,false,contactout)==FT_MSG_INVALID);
+    assert(!strcmp(contactout,"CQ WG5EEK/P FN20"));
+    memset(word,0,sizeof word);
+    assert(ft_decode91(word,false,contactout)==FT_MSG_TEXT);
+    assert(!strcmp(contactout,"             "));
+    memset(word,0,sizeof word);setbit(word,71,1);setbit(word,73,1);
+    check=ft_crc77(word);
+    for(unsigned i=0;i<14;++i)setbit(word,77+i,(check>>(13-i))&1u);
+    assert(ft_decode91(word,false,contactout)==FT_MSG_TELEMETRY);
+    assert(!strcmp(contactout,"000000000000000000"));
+    const uint8_t mask[10]={0x4a,0x5e,0x89,0xb4,0xb0,0x8a,0x79,0x55,0xbe,0x28};
+    memset(word,0,sizeof word);
+    for(unsigned i=0;i<10;++i)word[i]=contact[i]^mask[i];
+    check=ft_crc77(word);
+    for(unsigned i=0;i<14;++i)setbit(word,77+i,(check>>(13-i))&1u);
+    assert(ft_decode91(word,true,contactout)==FT_MSG_CONTACT);
+    assert(!strcmp(contactout,"CQ WG5EEK/P FN20"));
+    assert(ft_decode91(0,false,contactout)==FT_MSG_INVALID);
     const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
     uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
