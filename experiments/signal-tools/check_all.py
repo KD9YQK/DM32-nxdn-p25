@@ -18,7 +18,7 @@ TESTS = {
     'dtmf_rx': 'DTMF_SELFTEST', 'rtty_rx': 'RT_SELFTEST', 'psk31_rx': 'PSK_SELFTEST',
     'sstv_vis': 'VIS_SELFTEST', 'sstv_freq': 'SF_SELFTEST', 'sstv_robot36': 'R36_SELFTEST',
     'pocsag_bch': 'PS_SELFTEST', 'pocsag_frame': 'PS_FRAME_SELFTEST', 'pocsag_pcm': 'PC_SELFTEST',
-    'ft_tones': 'FT_SELFTEST', 'ft_bits': 'FT_BITS_SELFTEST',
+    'ft_tones': 'FT_SELFTEST', 'ft_bits': 'FT_BITS_SELFTEST', 'ft_frame': 'FF_SELFTEST',
 }
 
 # These TUs are tested independently: the session includes several decoders,
