@@ -660,6 +660,30 @@ def main():
 		run('python3', ROOT / 'tools/integrate_rf_capture.py', tree, cwd=tree)
 		run('python3', ROOT / 'tools/integrate_dtmf_rx.py', tree, cwd=tree)
 		run('python3', ROOT / 'tools/integrate_baseband_blocks.py', tree, cwd=tree)
+		# Each TLE record uses at most 191 bytes. Twenty records plus the
+		# existing 172-byte header fit in one 4096-byte bank (3992 bytes).
+		# Preserve the three-bank transaction format and ten RF profiles.
+		sat_header = tree / 'core/satellite/store.h'
+		sat_source = sat_header.read_text()
+		sat_anchor = '#define SATELLITE_STORE_MAX_RECORDS 10u'
+		if sat_source.count(sat_anchor) != 1:
+			raise RuntimeError('Satellite inventory capacity anchor mismatch')
+		sat_header.write_text(sat_source.replace(sat_anchor,
+			'#define SATELLITE_STORE_MAX_RECORDS 20u'))
+		sat_store = tree / 'core/satellite/store.c'
+		sat_source = sat_store.read_text()
+		sat_anchor = '#define SAT_VERSION'
+		if sat_source.count(sat_anchor) != 1:
+			raise RuntimeError('Satellite bank layout anchor mismatch')
+		sat_store.write_text(sat_source.replace(sat_anchor,
+			'_Static_assert(SAT_MAX_DATA + SAT_HEADER_SIZE <= 4096u, "TLE bank capacity exceeded");\n'
+			+ sat_anchor))
+		# Host limit rejection must follow the advertised capacity.
+		sat_test = tree / 'tests/host/satelliteStoreTest.c'
+		sat_source = sat_test.read_text()
+		sat_source = sat_source.replace('put16(begin + 1, 11u);', 'put16(begin + 1, SATELLITE_STORE_MAX_RECORDS + 1u);')
+		sat_source = sat_source.replace('put16(begin + 3, 11u * 144u);', 'put16(begin + 3, (SATELLITE_STORE_MAX_RECORDS + 1u) * 144u);')
+		sat_test.write_text(sat_source)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
