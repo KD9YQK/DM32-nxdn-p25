@@ -86,7 +86,7 @@ jobs:
           exit "$rc"
       - name: Check candidate monitor and radio ownership regressions
         run: |
-          set -eu
+          set -euo pipefail
           T=build/check-modem-free/tests/host
           make -C "$T" -j4 radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest satelliteStoreTest satelliteServiceTest satelliteOrbitTest satelliteChannelsTest
           for t in radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest satelliteStoreTest satelliteServiceTest satelliteOrbitTest satelliteChannelsTest; do
