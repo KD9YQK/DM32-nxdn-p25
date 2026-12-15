@@ -224,13 +224,11 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
                 const hal_afsk_t *h = board.afsk;''')
     edit(p,'(uint8_t)control == CW_RX_AUDIO_FFT_START ? 7 : 0;',
          '(uint8_t)control == CW_RX_AUDIO_FFT_START ? 7 : (uint8_t)control == CW_RX_PAGING_ALPHA ? 8 : (uint8_t)control == CW_RX_PAGING_NUMERIC ? 9 : 0;')
-    edit(p,'cw_receive_reset(sm);\n\t\t\tsm->cw_sample_last_ms = now_ms;',
-         '''cw_receive_reset(sm);
-            if(sm->paging_capture){
-                paging_pa_reset(&sm->paging_rx, sm->view.cw.data_rx==9);
-                memset(&sm->view.cw.paging,0,sizeof sm->view.cw.paging);
-            }
-            sm->cw_sample_last_ms = now_ms;''')
+    edit(p,'sm->view.cw.data_rx = (uint8_t)control == CW_RX_DTMF_START',
+         'if(sm->paging_capture) {\n'
+         '\t\t\t\tpaging_pa_reset(&sm->paging_rx, (uint8_t)control == CW_RX_PAGING_NUMERIC);\n'
+         '\t\t\t\tmemset(&sm->view.cw.paging,0,sizeof sm->view.cw.paging);\n'
+         '\t\t\t}\n\t\t\tsm->view.cw.data_rx = (uint8_t)control == CW_RX_DTMF_START')
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 
