@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Private development checkpoint: artifacts only, never a release or flasher sync.
+name: DM32 modem-free build check
+on:
+  push:
+    branches: [dm32-signal-tools]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dm32-signal-tools-build
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/dm32-signal-tools'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bison flex texinfo zlib1g-dev libgmp-dev libmpfr-dev libmpc-dev clang python3 nlohmann-json3-dev
+      - name: Restore C-SKY toolchain
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: toolchain
+          key: csky-toolchain-${{ runner.os }}-${{ hashFiles('tools/bootstrap_toolchain.sh', 'tools/bootstrap_newlib.sh', 'sources.lock.json') }}
+      - name: Build bare-metal compiler and newlib
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        env:
+          SOURCES_ONLY: research/toolchain
+          JOBS: 4
+        run: |
+          sh tools/bootstrap_toolchain.sh
+          sh tools/bootstrap_newlib.sh
+      - name: Prototype regression checks
+        run: python3 experiments/signal-tools/check_all.py --cross "$PWD/toolchain/bin/csky-elf-gcc"
+      - name: Compile normal and modem-free Full images
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p build-check
+          rc=0
+          for mode in full modem-free; do
+            opts=()
+            if [[ "$mode" == modem-free ]]; then opts+=(--modem-free); fi
+            tree="$PWD/build/check-$mode"
+            if python3 tools/build_current.py --tree "$tree" --jobs 4 "${opts[@]}" 2>&1 | tee "build-check/$mode.log"; then
+              target="$tree/build/dm32/rfoundry_dm32"
+              cp "$target.elf" "build-check/$mode.elf"
+              cp "$target.map" "build-check/$mode.map"
+              cp "$target.bin" "build-check/$mode.bin"
+              toolchain/bin/csky-elf-size "$target.elf" | tee "build-check/$mode.size"
+              toolchain/bin/csky-elf-size -A "$target.elf" > "build-check/$mode.sections"
+              wc -c < "$target.bin" > "build-check/$mode.bin-bytes"
+            else
+              echo "$mode failed" | tee "build-check/$mode.failed"
+              rc=1
+            fi
+          done
+          if [[ -f build-check/full.size && -f build-check/modem-free.size ]]; then
+            python3 - <<'PY' | tee build-check/comparison.txt
+          from pathlib import Path
+          def sizes(name):
+              root = Path('build-check')
+              text, data, bss = map(int, (root / (name + '.size')).read_text().splitlines()[1].split()[:3])
+              return (int((root / (name + '.bin-bytes')).read_text()), data + bss)
+          base, candidate = sizes('full'), sizes('modem-free')
+          print('Normal Full: binary bytes=%d, data+bss bytes=%d' % base)
+          print('Modem-free: binary bytes=%d, data+bss bytes=%d' % candidate)
+          print('Difference: binary bytes=%d, data+bss bytes=%d' % (base[0]-candidate[0], base[1]-candidate[1]))
+          PY
+          fi
+          exit "$rc"
+      - name: Retain logs and unvalidated build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dm32-modem-free-build-check
+          path: build-check/
+          if-no-files-found: warn
