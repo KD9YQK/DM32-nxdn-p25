@@ -566,6 +566,47 @@ bool ft_sync_base(unsigned tones,const unsigned *peaks,unsigned *base_mhz)
     *base_mhz=base;return true;
 }
 
+/* Rolling frequency hypothesis search. Feed one measured peak per
+ * symbol at a candidate timing phase, or zero for an absent peak.
+ * The complete initial Costas block proposes a base frequency.
+ * Subsequent frame decoding must still validate LDPC and CRC. */
+typedef struct {
+    unsigned peaks[7];
+    uint8_t used,tones;
+} ft_freq_search_t;
+bool ft_freq_search_start(ft_freq_search_t *s,unsigned tones)
+{
+    if(!s||(tones!=4u&&tones!=8u))return false;
+    s->used=0;s->tones=(uint8_t)tones;
+    return true;
+}
+bool ft_freq_search_feed(ft_freq_search_t *s,unsigned peak,unsigned *base)
+{
+    if(!s||!base||(s->tones!=4u&&s->tones!=8u))return false;
+    unsigned n=s->tones==8u?7u:4u;
+    if(s->used==n){
+        for(unsigned i=1;i<n;++i)s->peaks[i-1]=s->peaks[i];
+        --s->used;
+    }
+    s->peaks[s->used++]=peak;
+    return s->used==n&&ft_sync_base(s->tones,s->peaks,base);
+}
+/* Begin collecting the remainder of a frame after a frequency search.
+ * The search permits one missing sync peak: credit only n-1 hits,
+ * conservatively retaining the normal final synchronization gate.
+ * Caller starts the next PCM sample on the next symbol boundary. */
+bool ft_phase_acquired(ft_phase_rx_t *s,ft_mode_t mode,unsigned base,
+                       unsigned energy_shift,unsigned soft_shift)
+{
+    if(!ft_phase_start(s,mode,base,energy_shift,soft_shift))return false;
+    unsigned tones=s->bank[0].tones,n=tones==8u?7u:4u;
+    s->frame.pos=(uint8_t)(n+(tones==4u?1u:0u));
+    s->frame.total=(uint8_t)n;
+    s->frame.hits=(uint8_t)(n-1u);
+    s->locked=0;
+    return true;
+}
+
 #ifdef FF_SELFTEST
 #include <assert.h>
 #include <stdio.h>
@@ -869,6 +910,38 @@ int main(void){
             for(unsigned p=0;p<n;++p)peaks[p]=base;
             assert(!ft_sync_base(tones,peaks,&found));
         }
+    }
+    /* Rolling frequency acquisition followed immediately by data
+     * collection, without needing to replay the first Costas block. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        unsigned n=tones==8u?7u:4u,length=tones==8u?1280u:384u;
+        unsigned base=1500000u,found=0;
+        ft_freq_search_t search;
+        assert(ft_freq_search_start(&search,tones));
+        for(unsigned p=0;p<20;++p)
+            assert(!ft_freq_search_feed(&search,0,&found));
+        for(unsigned p=0;p<n;++p){
+            unsigned k=(unsigned)ff_sync(tones,p+(tones==4u?1u:0u));
+            unsigned peak=base+(8000000u*k+length/2u)/length;
+            if(p==0)peak=0;
+            assert(ft_freq_search_feed(&search,peak,&found)==(p+1u==n));
+        }
+        assert(found==base);
+        ft_phase_rx_t rx={0};
+        assert(ft_phase_acquired(&rx,tones==8u?FT_MODE_8:FT_MODE_4,found,0,4));
+        unsigned first=n+(tones==4u?1u:0u),len=tones==8u?79u:105u;
+        assert(rx.frame.pos==first&&rx.locked==0);
+        for(unsigned p=first;p<len;++p){
+            int sync=ff_sync(tones,p);
+            unsigned k=sync>=0?(unsigned)sync:0u;
+            for(unsigned i=0;i<length;++i){
+                double angle=6.283185307179586*(base/1000.0+k*8000.0/length)*i/8000;
+                ff_result r=ft_phase_feed(&rx,(int16_t)lround(6000*sin(angle)));
+                assert(r==(p+1u==len&&i+1u==length?FF_READY:FF_MORE));
+            }
+        }
+        assert(rx.frame.used==174u&&rx.ready==0);
+        if(tones==8u)assert(ft_adaptive_message(&rx.frame,msg,12)==FT_MSG_TEXT);
     }
     assert(sizeof(ft_phase_rx_t)+500u<4u*sizeof(ft_pcm_stream_t));
     printf("FT four-phase acquisition state %zu bytes\\n",sizeof(ft_phase_rx_t));
