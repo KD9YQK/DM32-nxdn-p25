@@ -103,6 +103,22 @@ const hal_baseband_t hrc_baseband = {''')
 static void test_rx_session(void)
 {''')
     edit(p,'\ttest_tap();','\ttest_tap();\n\ttest_tap_blocks();')
+    # Expose an explicit eligibility check rather than treating arbitrary
+    # FM speaker PCM as a discriminator. The HRC provider advertises
+    # 8 kHz mono, DC to 3 kHz (band edges still need bench measurement).
+    edit('hal/hal_baseband.h', '\n#endif\n',
+         '''
+/* Receive-only paging requires DC-coupled mono discriminator data.
+ * A provider with unknown or AC-coupled response is not a fallback. */
+static inline bool hal_baseband_paging_ready(const hal_baseband_t *b)
+{
+    return b && b->rx_rate_hz == 8000u && b->rx_channels == 1u &&
+           b->rx_lo_hz == 0u && b->rx_hi_hz >= 2400u &&
+           b->rx_start && b->rx_stop && b->rx_block;
+}
+
+#endif
+''')
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 
