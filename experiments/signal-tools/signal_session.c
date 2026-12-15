@@ -8,14 +8,28 @@
 #include "psk31_rx.c"
 #include "sstv_vis.c"
 #include "pocsag_pcm.c"
-typedef enum { ST_OFF, ST_WATERFALL, ST_DTMF, ST_RTTY, ST_PSK31, ST_VIS, ST_POCSAG } st_mode;
+#include "ft_frame.c"
+typedef enum { ST_OFF, ST_WATERFALL, ST_DTMF, ST_RTTY, ST_PSK31, ST_VIS, ST_POCSAG, ST_FT8, ST_FT4 } st_mode;
 typedef enum { ST_AF, ST_DISCRIMINATOR } st_route;
 typedef void (*st_event)(void *ctx, st_mode mode, uint32_t value, const ps_event_t *paging);
-typedef union { aw_t aw; dtmf_rx_t dtmf; rt_t rtty; psk_t psk; vis_t vis; pc_rx_t paging; } st_workspace;
+typedef union { aw_t aw; dtmf_rx_t dtmf; rt_t rtty; psk_t psk; vis_t vis; pc_rx_t paging; ft_candidate_t ft; } st_workspace;
 static st_workspace st;
 static st_mode active;
 static unsigned rate;
 static bool reversed;
+/* FT candidates require an externally acquired frequency and symbol boundary. */
+bool st_ft_start(st_mode mode,const int32_t *coef,unsigned energy_shift,unsigned soft_shift)
+{
+    if(mode!=ST_FT8 && mode!=ST_FT4)return false;
+    ft_candidate_t candidate;
+    if(!ft_candidate_start(&candidate,mode==ST_FT8?FT_MODE_8:FT_MODE_4,coef,energy_shift,soft_shift))return false;
+    __builtin_memset(&st,0,sizeof st);st.ft=candidate;active=mode;rate=0;reversed=false;return true;
+}
+/* Only valid during a completed-candidate callback, before changing session. */
+const int8_t *st_ft_soft(void)
+{
+    return (active==ST_FT8||active==ST_FT4)&&!st.ft.active&&st.ft.frame.used==174&&st.ft.frame.hits*4u>=st.ft.frame.total*3u&&st.ft.frame.total ? st.ft.frame.soft:0;
+}
 /* Invalid requests leave the previous session unchanged. */
 bool st_start(st_mode mode,unsigned baud,bool reverse)
 {
@@ -28,6 +42,7 @@ bool st_start(st_mode mode,unsigned baud,bool reverse)
 void st_gap(void)
 {
     if(active==ST_WATERFALL)aw_gap(&st.aw);
+    else if(active==ST_FT8||active==ST_FT4){st.ft.active=false;st.ft.frame.used=0;}
     else st_start(active,rate,reversed);
 }
 /* Samples are contiguous 8 kHz signed mono PCM. Wrong route or rate rejects
@@ -44,6 +59,9 @@ bool st_feed(st_route route,unsigned sample_rate,const int16_t *pcm,size_t n,st_
         case ST_PSK31:v=psk31_feed(&st.psk,pcm[i]);break;
         case ST_VIS:v=sstv_vis_feed(&st.vis,pcm[i]);break;
         case ST_POCSAG:if(pc_feed(&st.paging,pcm[i],&e)!=PS_NONE)emit(ctx,active,0,&e);break;
+        case ST_FT8:case ST_FT4:
+            if(st.ft.active){ff_result result=ft_candidate_feed(&st.ft,pcm[i],false);if(result==FF_READY)v=174;else if(result==FF_REJECT)st.ft.frame.used=0;}
+            break;
         default:break;
         }
         if(v>=0)emit(ctx,active,(uint32_t)v,0);
@@ -69,6 +87,19 @@ int main(void){int16_t pcm[1024]={0};
     assert(st_feed(ST_AF,8000,pcm,800,event,0)&&events==1&&last=='1');
     assert(st_start(ST_RTTY,0,true)&&st.rtty.reverse);st_gap();assert(st.rtty.reverse);
     assert(st_start(ST_POCSAG,2400,false));assert(!st_feed(ST_AF,8000,pcm,800,event,0));assert(st.paging.baud==2400);
+    int32_t coef[8]={0};
+    for(unsigned k=0;k<8;++k)coef[k]=(int32_t)lround(2*cos(6.283185307179586*(1000.0+k*6.25)/8000)*1048576);
+    assert(st_ft_start(ST_FT8,coef,0,4));events=0;
+    assert(!st_ft_soft());assert(st_feed(ST_AF,8000,pcm,100,event,0)&&st.ft.bank.n==100);
+    assert(!st_feed(ST_DISCRIMINATOR,8000,pcm,1,event,0)&&!st.ft.active&&!st_ft_soft());
+    assert(st_ft_start(ST_FT8,coef,0,4));
+    for(unsigned p=0;p<79;++p){
+        int sync=ff_sync(8,p);unsigned k=sync>=0?(unsigned)sync:0;
+        for(unsigned i=0;i<1280;++i){int16_t x=(int16_t)lround(6000*sin(6.283185307179586*(1000.0+k*6.25)*i/8000));assert(st_feed(ST_AF,8000,&x,1,event,0));}
+    }
+    assert(events==1&&last==174&&st_ft_soft());
+    for(unsigned i=0;i<174;++i)assert(st_ft_soft()[i]<0);
+    st_gap();assert(!st_ft_soft());
     assert(st_start(ST_OFF,0,false));assert(!st_feed(ST_AF,8000,pcm,1,event,0));
     printf("Session tests passed; shared workspace %zu bytes, sum of standalone states %zu bytes\n",sizeof st,sizeof(aw_t)+sizeof(dtmf_rx_t)+sizeof(rt_t)+sizeof(psk_t)+sizeof(vis_t)+sizeof(pc_rx_t));return 0;}
 #endif
