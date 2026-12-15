@@ -7,11 +7,14 @@ static uint8_t rf_ui_history[RF_UI_ROWS][32];
 static uint8_t rf_ui_next, rf_ui_count;
 static uint32_t rf_ui_seq;
 static bool rf_ui_seen;
+static uint32_t rf_ui_first, rf_ui_step;
+static uint8_t rf_ui_bins;
 static void rf_ui_enter(void)
 {
     rf_ui_next=rf_ui_count=0;
     rf_ui_seq=0;
     rf_ui_seen=false;
+    rf_ui_first=rf_ui_step=0;rf_ui_bins=0;
 }
 static void rf_ui_append(const uint8_t *row)
 {
@@ -22,11 +25,18 @@ static void rf_ui_append(const uint8_t *row)
 }
 static void rf_ui_collect(const radio_monitor_view_t *m)
 {
-    if(!m->spectrum_seq)return;
+    /* History cannot be reused across changes in scan geometry. */
+    if(rf_ui_first!=m->spectrum_first || rf_ui_step!=m->spectrum_step ||
+       rf_ui_bins!=m->spectrum_bins){
+        rf_ui_enter();
+        rf_ui_first=m->spectrum_first;rf_ui_step=m->spectrum_step;
+        rf_ui_bins=m->spectrum_bins;
+    }
+    if(!m->spectrum_seq && !rf_ui_seen)return;
     if(rf_ui_seen && rf_ui_seq==m->spectrum_seq)return;
     if(rf_ui_seen){
         uint32_t gap=m->spectrum_seq-rf_ui_seq;
-        if(gap>=RF_UI_ROWS)rf_ui_enter();
+        if(gap>=RF_UI_ROWS){rf_ui_next=rf_ui_count=0;}
         else for(uint32_t i=1;i<gap;++i)rf_ui_append(NULL);
     }
     rf_ui_append(m->spectrum_row);
@@ -65,6 +75,7 @@ static void rf_ui_draw(void)
     int top=ui_draw_top(ui_view(),&ui_st,"RF waterfall",NULL)+2;
     int w=gfx_width(), bottom=ui_layout.hint_y-f->h-2;
     if(!monitor_active()||m->restore_fault||m->spectrum_bins<2||m->spectrum_bins>64){
+        rf_ui_enter();
         gfx_text(f,2,top,m->restore_fault?"Restore failed. TX locked.":"No bounded sweep",ui_col.fg);
     }else{
         rf_ui_collect(m);
