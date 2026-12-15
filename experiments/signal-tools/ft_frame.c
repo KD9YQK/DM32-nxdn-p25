@@ -607,6 +607,56 @@ bool ft_phase_acquired(ft_phase_rx_t *s,ft_mode_t mode,unsigned base,
     return true;
 }
 
+/* Automatic frequency and timing search for a dominant single signal.
+ * Four staggered crossing estimators share one frame receiver.
+ * No PCM history, dynamic allocation, or frequency-bin sweep. */
+typedef struct {
+    ft_cross_t cross[4];
+    ft_freq_search_t search[4];
+    ft_phase_rx_t rx;
+    uint16_t delay[4],tick[4],length;
+    uint8_t tones,energy_shift,soft_shift;
+    bool collecting;
+} ft_auto_rx_t;
+bool ft_auto_start(ft_auto_rx_t *s,unsigned tones,unsigned energy_shift,unsigned soft_shift)
+{
+    if(!s||(tones!=4u&&tones!=8u)||energy_shift>63u||soft_shift>31u)return false;
+    s->tones=(uint8_t)tones;s->length=tones==8u?1280u:384u;
+    s->energy_shift=(uint8_t)energy_shift;s->soft_shift=(uint8_t)soft_shift;
+    s->collecting=false;
+    for(unsigned k=0;k<4;++k){
+        ft_cross_reset(&s->cross[k]);
+        (void)ft_freq_search_start(&s->search[k],tones);
+        s->delay[k]=(uint16_t)(k*s->length/4u);s->tick[k]=0;
+    }
+    return true;
+}
+ff_result ft_auto_feed(ft_auto_rx_t *s,int16_t pcm)
+{
+    if(!s||(s->tones!=4u&&s->tones!=8u))return FF_REJECT;
+    if(s->collecting){
+        if(s->rx.ready<0){
+            ff_result r=ft_phase_feed(&s->rx,pcm);
+            if(r==FF_REJECT)(void)ft_auto_start(s,s->tones,s->energy_shift,s->soft_shift);
+            return r;
+        }
+        (void)ft_auto_start(s,s->tones,s->energy_shift,s->soft_shift);
+    }
+    for(unsigned k=0;k<4;++k){
+        if(s->delay[k]){--s->delay[k];continue;}
+        unsigned peak=0,base;
+        (void)ft_cross_feed(&s->cross[k],pcm,s->length,&peak);
+        if(++s->tick[k]!=s->length)continue;
+        s->tick[k]=0;
+        if(ft_freq_search_feed(&s->search[k],peak,&base)&&
+           ft_phase_acquired(&s->rx,s->tones==8u?FT_MODE_8:FT_MODE_4,
+                             base,s->energy_shift,s->soft_shift)){
+            s->collecting=true;break;
+        }
+    }
+    return FF_MORE;
+}
+
 #ifdef FF_SELFTEST
 #include <assert.h>
 #include <stdio.h>
@@ -942,6 +992,29 @@ int main(void){
         }
         assert(rx.frame.used==174u&&rx.ready==0);
         if(tones==8u)assert(ft_adaptive_message(&rx.frame,msg,12)==FT_MSG_TEXT);
+    }
+    /* Continuous PCM acquisition at an unknown frequency and phase. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        unsigned length=tones==8u?1280u:384u,len=tones==8u?79u:105u;
+        for(unsigned phase=0;phase<4;++phase){
+            ft_auto_rx_t rx={0};
+            assert(ft_auto_start(&rx,tones,0,4));
+            for(unsigned i=0;i<2u*length+phase*length/4u;++i)
+                assert(ft_auto_feed(&rx,0)==FF_MORE);
+            bool ready=false;
+            for(unsigned p=0;p<len&&!ready;++p){
+                int sync=ff_sync(tones,p);
+                unsigned k=sync>=0?(unsigned)sync:0u;
+                for(unsigned i=0;i<length;++i){
+                    double angle=6.283185307179586*(1500.0+k*8000.0/length)*i/8000;
+                    if(ft_auto_feed(&rx,(int16_t)lround(6000*sin(angle)))==FF_READY){ready=true;break;}
+                }
+            }
+            for(unsigned i=0;i<length&&!ready;++i)
+                if(ft_auto_feed(&rx,0)==FF_READY)ready=true;
+            assert(ready&&rx.rx.frame.used==174u);
+            if(tones==8u)assert(ft_adaptive_message(&rx.rx.frame,msg,12)==FT_MSG_TEXT);
+        }
     }
     assert(sizeof(ft_phase_rx_t)+500u<4u*sizeof(ft_pcm_stream_t));
     printf("FT four-phase acquisition state %zu bytes\\n",sizeof(ft_phase_rx_t));
