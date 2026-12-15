@@ -197,7 +197,13 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
         assert(!strcmp(callout,expected_calls[j]));
     }
     assert(!ft_basecall(0,callout)&&!ft_basecall(2063592u,callout));
-    assert(!ft_basecall(0x0fffffffu,callout));
+    /* All remaining 28-bit values are allocated to mixed-radix calls.
+     * The final value is representable, even if not an assigned callsign. */
+    assert(ft_basecall(0x0fffffffu,callout)&&!strcmp(callout,"ZZ9ZZZ"));
+    assert(!ft_basecall(0x10000000u,callout));
+    assert(!ft_basecall(UINT32_MAX,callout));
+    assert(!ft_basecall(6257895u,callout));
+    assert(ft_basecall(6257896u,callout)&&!strcmp(callout,"00"));
     const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
     uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
