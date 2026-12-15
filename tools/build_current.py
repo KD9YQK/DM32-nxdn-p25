@@ -723,6 +723,21 @@ int main(void)
 		sat_source = sat_source.replace('\ttest_first_install_recovery();',
 			'\ttest_first_install_recovery();\n\ttest_expanded_inventory();')
 		sat_test.write_text(sat_source)
+		# DTMF memory is no longer the last Tools entry after APRS Scope.
+		# Exercise its actual menu label rather than a fragile ordinal.
+		ui_test = tree / 'tests/host/uiSignalToolsTest.c'
+		ui_source = ui_test.read_text()
+		ui_anchor = 'uint16_t row = tools->count() - 1u;\n\ttools->item(row, &item);\n\tCHECK(!strcmp(item.label, "DTMF"));'
+		if ui_source.count(ui_anchor) != 1:
+			raise RuntimeError('DTMF menu regression anchor mismatch')
+		ui_test.write_text(ui_source.replace(ui_anchor, '''uint16_t row=0;
+    for(;row<tools->count();++row){
+        memset(&item,0,sizeof item);
+        tools->item(row,&item);
+        if(!strcmp(item.label,"DTMF"))break;
+    }
+    CHECK(row<tools->count());
+    if(row==tools->count())return;'''))
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
