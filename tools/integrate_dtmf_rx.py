@@ -193,7 +193,7 @@ static uint16_t signal_tools_count(void)''')
     joined = name_rx.sub(lambda m: 'pc_ft_'+m.group(), joined)
     type_rx = re.compile(r'^typedef (?:struct|enum)\s*\{[^}]*\}\s+\w+;', re.M)
     ft_types = [m.group() for m in type_rx.finditer(joined)]
-    required = ('pc_ft_ft_phase_rx_t','pc_ft_ft_frame_t','pc_ft_ft_bank_t')
+    required = ('pc_ft_ft_phase_rx_t','pc_ft_ft_frame_t','pc_ft_ft_bank_t','pc_ft_ft_auto_rx_t')
     if not all(any(t.endswith(n+';') for t in ft_types) for n in required):
         raise RuntimeError('FT generated type extraction failed')
     macros = '\n'.join(re.findall(r'^#define pc_ft_.*$', joined, re.M))
@@ -203,11 +203,11 @@ static uint16_t signal_tools_count(void)''')
     files[tree/'core/radio/pc_ft_impl.inc'] = (
         '#include "radio/pc_ft_types.h"\n'+type_rx.sub('',joined))
     # Native FT8/FT4 uses the same mutually exclusive FM capture session.
-    # Start at a fixed 1 kHz audio base; automatic timing is independent.
+    # Automatic dominant-tone frequency and symbol timing acquisition.
     # Compile-time check the shared state without enabling menu entry yet.
     edit('core/radio/radio_sm.h',
          'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; };',
-         'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; pc_ft_ft_phase_rx_t ft_rx; };')
+         'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; pc_ft_ft_auto_rx_t ft_rx; };')
     p = tree/'core/radio/radio_sm.h'
     files[p] = '#include "radio/pc_ft_types.h"\n' + files[p]
     edit('core/radio/radio_sm.c', '#include "radio/pc_sstv_radio.inc"',
@@ -216,14 +216,14 @@ static uint16_t signal_tools_count(void)''')
          'if (sm->view.cw.data_rx == 4) pc_sm_mail_reset(&sm->view.cw.sstv_rows);',
          'if (sm->view.cw.data_rx == 4) pc_sm_mail_reset(&sm->view.cw.sstv_rows);\n'
          '\tif (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6)\n'
-         '\t\t(void)pc_ft_ft_phase_start(&sm->ft_rx, sm->view.cw.data_rx == 5 ? pc_ft_FT_MODE_8 : pc_ft_FT_MODE_4, 1000000u, 0, 4);')
+         '\t\t(void)pc_ft_ft_auto_start(&sm->ft_rx, sm->view.cw.data_rx == 5 ? 8u : 4u, 0, 4);')
     edit('core/radio/radio_sm.c',
          '\t\t\t\tcase 3: d = pc_rx_psk31_feed(&sm->data_detector.psk, samples[i]); break;',
          '\t\t\t\tcase 3: d = pc_rx_psk31_feed(&sm->data_detector.psk, samples[i]); break;\n'
          '\t\t\t\tcase 5: case 6:\n'
-         '\t\t\t\t\tif (pc_ft_ft_phase_feed(&sm->ft_rx, samples[i]) == pc_ft_FF_READY) {\n'
+         '\t\t\t\t\tif (pc_ft_ft_auto_feed(&sm->ft_rx, samples[i]) == pc_ft_FF_READY) {\n'
          '\t\t\t\t\t\tchar msg[25];\n'
-         '\t\t\t\t\t\tif (pc_ft_ft_adaptive_message(&sm->ft_rx.frame, msg, 12) != pc_ft_FT_MSG_INVALID) {\n'
+         '\t\t\t\t\t\tif (pc_ft_ft_adaptive_message(&sm->ft_rx.rx.frame, msg, 12) != pc_ft_FT_MSG_INVALID) {\n'
          '\t\t\t\t\t\t\tfor (unsigned j = 0; j < sizeof msg && msg[j]; ++j) cw_receive_char(sm, msg[j]);\n'
          '\t\t\t\t\t\t\tcw_receive_char(sm, 32);\n'
          '\t\t\t\t\t\t}\n'
@@ -242,8 +242,8 @@ static uint16_t signal_tools_count(void)''')
     edit('core/ui/ui_nav.h', 'SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX,',
          'SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX, SCR_FT8_RX, SCR_FT4_RX,')
     edit('core/ui/ui_menus.c', '#undef PC_DATA_SCREEN',
-         'PC_DATA_SCREEN(ft8_rx, 5, CW_RX_FT8_START, "FT8 receive", "1 kHz audio; experimental")\n'
-         'PC_DATA_SCREEN(ft4_rx, 6, CW_RX_FT4_START, "FT4 receive", "1 kHz audio; experimental")\n'
+         'PC_DATA_SCREEN(ft8_rx, 5, CW_RX_FT8_START, "FT8 receive", "Auto tone; experimental")\n'
+         'PC_DATA_SCREEN(ft4_rx, 6, CW_RX_FT4_START, "FT4 receive", "Auto tone; experimental")\n'
          '#undef PC_DATA_SCREEN')
     edit('core/ui/ui_menus.c', 'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 5u : 0u);',
          'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 7u : 0u);')
