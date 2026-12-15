@@ -333,10 +333,10 @@ static uint8_t audio_hist[24][32]''')
     if edits[ui].count('signal_tools_count() - 9u')!=4:
         raise RuntimeError('FT2 menu offset mismatch')
     edits[ui]=edits[ui].replace('signal_tools_count() - 9u','signal_tools_count() - 10u')
-    edit(p,'"POCSAG alpha", "POCSAG numeric"};',
-         '"POCSAG alpha", "POCSAG numeric", "FT2 receive"};')
-    edit(p,'SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};',
-         'SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC, SCR_FT2_RX};')
+    edit(p,'"FT4 receive", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"};',
+         '"FT4 receive", "FT2 receive", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"};')
+    edit(p,'SCR_FT4_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};',
+         'SCR_FT4_RX, SCR_FT2_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};')
     edit(p,'[SCR_PAGING_NUMERIC] = &paging_numeric_screen,',
          '[SCR_PAGING_NUMERIC] = &paging_numeric_screen,\n\t[SCR_FT2_RX] = &ft2_rx_screen,')
     # The VFO quick-context shortcut remains, but expose the same menu from
