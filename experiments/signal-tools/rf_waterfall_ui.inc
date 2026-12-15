@@ -38,8 +38,17 @@ static void rf_ui_collect(const radio_monitor_view_t *m)
     if(rf_ui_seen && rf_ui_seq==m->spectrum_seq)return;
     if(rf_ui_seen){
         uint32_t gap=m->spectrum_seq-rf_ui_seq;
-        if(gap>=RF_UI_ROWS){rf_ui_next=rf_ui_count=0;}
-        else for(uint32_t i=1;i<gap;++i)rf_ui_append(NULL);
+        /* A backwards sequence denotes a restarted scan, not missing rows.
+         * For a forward gap retain the missing time slots, even when the
+         * entire visible history has been lost. Unsigned wrap is supported. */
+        if(gap>=UINT32_C(0x80000000)){rf_ui_next=rf_ui_count=0;}
+        else {
+            if(gap>=RF_UI_ROWS){
+                rf_ui_next=rf_ui_count=0;
+                gap=RF_UI_ROWS;
+            }
+            for(uint32_t i=1;i<gap;++i)rf_ui_append(NULL);
+        }
     }
     rf_ui_append(m->spectrum_row);
     rf_ui_seen=true;rf_ui_seq=m->spectrum_seq;
