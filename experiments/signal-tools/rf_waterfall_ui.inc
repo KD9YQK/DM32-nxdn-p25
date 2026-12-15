@@ -1,0 +1,100 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Included by ui_menus.c, after monitor_save/monitor_leave. UI-task only.
+ * A completed receiver-owned scan row is already copied into ui_view().
+ * Never requests a tune or new RF ownership. */
+#define RF_UI_ROWS 32u
+static uint8_t rf_ui_history[RF_UI_ROWS][32];
+static uint8_t rf_ui_next, rf_ui_count;
+static uint32_t rf_ui_seq;
+static bool rf_ui_seen;
+static void rf_ui_enter(void)
+{
+    rf_ui_next=rf_ui_count=0;
+    rf_ui_seq=0;
+    rf_ui_seen=false;
+}
+static void rf_ui_append(const uint8_t *row)
+{
+    if(row)memcpy(rf_ui_history[rf_ui_next],row,32);
+    else memset(rf_ui_history[rf_ui_next],0,32);
+    rf_ui_next=(uint8_t)((rf_ui_next+1u)%RF_UI_ROWS);
+    if(rf_ui_count<RF_UI_ROWS)++rf_ui_count;
+}
+static void rf_ui_collect(const radio_monitor_view_t *m)
+{
+    if(!m->spectrum_seq)return;
+    if(rf_ui_seen && rf_ui_seq==m->spectrum_seq)return;
+    if(rf_ui_seen){
+        uint32_t gap=m->spectrum_seq-rf_ui_seq;
+        if(gap>=RF_UI_ROWS)rf_ui_enter();
+        else for(uint32_t i=1;i<gap;++i)rf_ui_append(NULL);
+    }
+    rf_ui_append(m->spectrum_row);
+    rf_ui_seen=true;rf_ui_seq=m->spectrum_seq;
+}
+static uint8_t rf_ui_level(unsigned age,unsigned bin)
+{
+    if(age>=rf_ui_count || bin>=64)return 0;
+    unsigned row=(rf_ui_next+RF_UI_ROWS-1u-age)%RF_UI_ROWS;
+    return (uint8_t)((rf_ui_history[row][bin/2u]>>((bin&1u)*4u))&15u);
+}
+static bool rf_ui_key(const input_event_t *ev)
+{
+    if(ev->gesture!=GESTURE_PRESS)return false;
+    const radio_monitor_view_t *m=&ui_view()->monitor_scan;
+    if(!monitor_active()||m->restore_fault)return false;
+    if(ev->action==ACT_SELECT){
+        monitor_select(MS_PAUSE,false);
+    }else if(ev->action==ACT_NAV_UP){
+        monitor_select(MS_SKIP,false);
+    }else if(ev->action==ACT_NAV_DOWN && m->state==MC_HELD){
+        monitor_save();
+    }else return false;
+    ui_dirty();return true;
+}
+static void rf_ui_draw(void)
+{
+    const radio_monitor_view_t *m=&ui_view()->monitor_scan;
+    static const color_t palette[]={0,RGB565(0,0,80),RGB565(0,40,120),RGB565(0,100,150),
+        RGB565(0,180,130),RGB565(140,210,0),RGB565(250,140,0),RGB565(255,255,220)};
+    const font_t *f=ui_layout.tiny;
+    char line[40];sbuf_t b;
+    gfx_clear(ui_col.bg);
+    int top=ui_draw_top(ui_view(),&ui_st,"RF waterfall",NULL)+2;
+    int w=gfx_width(), bottom=ui_layout.hint_y-f->h-2;
+    if(!monitor_active()||m->restore_fault||m->spectrum_bins<2||m->spectrum_bins>64){
+        gfx_text(f,2,top,m->restore_fault?"Restore failed. TX locked.":"No bounded sweep",ui_col.fg);
+    }else{
+        rf_ui_collect(m);
+        sb_init(&b,line,sizeof line);sb_freq(&b,m->hz);
+        sb_str(&b,m->state==MC_HELD?"  Held":m->state==MC_PAUSED?"  Paused":"  Sweeping");
+        gfx_text(f,2,top,line,ui_col.fg);top+=f->h+2;
+        int h=bottom-top;
+        if(h>=32 && w>=64){
+            int trace=h/3,base=top+trace-1,water=top+trace+2,wh=bottom-water;
+            gfx_hline(0,base,w,ui_col.line);
+            for(unsigned bin=0;bin<m->spectrum_bins;++bin){
+                int x0=(int)bin*w/m->spectrum_bins,x1=(int)(bin+1u)*w/m->spectrum_bins;
+                unsigned level=rf_ui_level(0,bin);
+                if(level){
+                    int bh=(int)level*(trace-1)/15;
+                    if(bh>0)gfx_fill(x0,base-bh,x1-x0,bh,ui_col.rx);
+                }
+                for(unsigned age=0;age<rf_ui_count;++age){
+                    unsigned q=rf_ui_level(age,bin);
+                    int y0=water+(int)age*wh/RF_UI_ROWS,y1=water+(int)(age+1u)*wh/RF_UI_ROWS;
+                    if(q && y1>y0)gfx_fill(x0,y0,x1-x0,y1-y0,palette[(q+1u)/2u>7u?7u:(q+1u)/2u]);
+                }
+            }
+            if(!rf_ui_count)gfx_text(f,2,water,"Waiting for first sweep",ui_col.fg);
+            sb_init(&b,line,sizeof line);sb_freq(&b,m->spectrum_first);sb_str(&b," - ");
+            sb_freq(&b,m->spectrum_first+(m->spectrum_bins-1u)*m->spectrum_step);
+            gfx_text(f,2,bottom,line,ui_col.dim);
+        }
+    }
+    ui_draw_bottom(&ui_st,"OK pause  Up skip  Back");
+    ui_draw_banner(&ui_st);
+}
+static const ui_scr_def_t rf_waterfall_screen={
+    .name="rf-waterfall",.flags=SF_FIELD,.draw=rf_ui_draw,.key=rf_ui_key,.enter=rf_ui_enter,
+};

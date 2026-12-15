@@ -87,6 +87,8 @@ def integrate(tree):
          '\t\tv->spectrum_seq = sm->monitor_spectrum.seq;\n'
          '\t\tchanged(sm);\n'
          '\t}')
+    from integrate_rf_display import integrate_display
+    integrate_display(tree, files)
     for p, content in files.items():
         p.write_text(content)
     print('Modem-free monitor: bounded settled RSSI rows published via radio view')
