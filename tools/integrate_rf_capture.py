@@ -47,6 +47,7 @@ def integrate(tree):
          '\t// Packed settled RSSI row, two bins per byte. Zero = unavailable.\n'
          '\tuint32_t spectrum_first, spectrum_step, spectrum_seq;\n'
          '\tuint8_t spectrum_bins, spectrum_row[32];\n'
+         '\tbool spectrum_continuous;\n'
          '} radio_monitor_view_t;')
     edit('core/radio/radio_sm.h', 'struct mc_session monitor_session;',
          'struct mc_session monitor_session;\n\trf_capture_t monitor_spectrum;')
@@ -60,6 +61,7 @@ def integrate(tree):
          '\tmemset(&sm->monitor_spectrum, 0, sizeof sm->monitor_spectrum);\n'
          '\tv->spectrum_first = v->spectrum_step = v->spectrum_seq = 0;\n'
          '\tv->spectrum_bins = 0;\n'
+         '\tv->spectrum_continuous = false;\n'
          '\tmemset(v->spectrum_row, 0, sizeof v->spectrum_row);\n'
          '\tif (!started || cfg->auto_digital || cfg->list_count || !cfg->step || cfg->hi <= cfg->lo)\n'
          '\t\treturn;\n'
@@ -87,6 +89,33 @@ def integrate(tree):
          '\t\tv->spectrum_seq = sm->monitor_spectrum.seq;\n'
          '\t\tchanged(sm);\n'
          '\t}')
+    # Toggle only inside a live bounded user scan. Reuse the existing skip
+    # path to exit a held/probing state; do not retune from the UI.
+    edit('core/radio/radio.h',
+         'RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP };',
+         'RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP, RADIO_MONITOR_SPECTRUM };')
+    edit('core/radio/radio_sm.c',
+         'static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)\n{',
+         'static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)\n{\n'
+         '\tif (cmd == RADIO_MONITOR_SPECTRUM) {\n'
+         '\t\tstruct mc_session *session = &sm->monitor_session;\n'
+         '\t\tradio_monitor_view_t *v = &sm->view.monitor_scan;\n'
+         '\t\tif (!session->owns_rx || session->restore_fault || v->spectrum_bins < 2u ||\n'
+         '\t\t    session->scan.cfg.auto_digital || session->scan.cfg.filter == MC_FREQ_COPY)\n'
+         '\t\t\treturn;\n'
+         '\t\tv->spectrum_continuous = !v->spectrum_continuous;\n'
+         '\t\tif (v->spectrum_continuous && (session->scan.state == MC_HELD ||\n'
+         '\t\t    session->scan.state == MC_VERIFY || v->manual_audio))\n'
+         '\t\t\tcmd = RADIO_MONITOR_SKIP;\n'
+         '\t\telse { changed(sm); return; }\n'
+         '\t}')
+    # Collect actual RSSI first. Suppress only the copy passed to the existing
+    # classifier; its normal dwell, advance and hardware ownership remain.
+    edit('core/radio/radio_sm.c',
+         'enum mc_action action = mc_poll(scan, now_ms, sample, monitor_allowed, sm);',
+         'if (sm->view.monitor_scan.spectrum_continuous && scan->state == MC_LISTEN) {\n'
+         '\t\tsample.valid = false;\n\t\tsample.carrier = false;\n\t\tsample.evidence = MC_UNKNOWN;\n\t}\n'
+         '\tenum mc_action action = mc_poll(scan, now_ms, sample, monitor_allowed, sm);')
     from integrate_rf_display import integrate_display
     integrate_display(tree, files)
     for p, content in files.items():

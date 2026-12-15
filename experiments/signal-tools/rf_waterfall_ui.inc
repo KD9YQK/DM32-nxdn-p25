@@ -43,7 +43,9 @@ static bool rf_ui_key(const input_event_t *ev)
     if(ev->gesture!=GESTURE_PRESS)return false;
     const radio_monitor_view_t *m=&ui_view()->monitor_scan;
     if(!monitor_active()||m->restore_fault)return false;
-    if(ev->action==ACT_SELECT){
+    if(ev->action==ACT_DIGIT_1){
+        radio_req_monitor_scan(RADIO_MONITOR_SPECTRUM);
+    }else if(ev->action==ACT_SELECT){
         monitor_select(MS_PAUSE,false);
     }else if(ev->action==ACT_NAV_UP){
         monitor_select(MS_SKIP,false);
@@ -67,7 +69,7 @@ static void rf_ui_draw(void)
     }else{
         rf_ui_collect(m);
         sb_init(&b,line,sizeof line);sb_freq(&b,m->hz);
-        sb_str(&b,m->state==MC_HELD?"  Held":m->state==MC_PAUSED?"  Paused":"  Sweeping");
+        sb_str(&b,m->state==MC_HELD?"  Held":m->state==MC_PAUSED?"  Paused":m->spectrum_continuous?"  Continuous":"  Sweeping");
         gfx_text(f,2,top,line,ui_col.fg);top+=f->h+2;
         int h=bottom-top;
         if(h>=32 && w>=64){
@@ -92,7 +94,7 @@ static void rf_ui_draw(void)
             gfx_text(f,2,bottom,line,ui_col.dim);
         }
     }
-    ui_draw_bottom(&ui_st,"OK pause  Up skip  Back");
+    ui_draw_bottom(&ui_st,"1 sweep  OK pause  Back");
     ui_draw_banner(&ui_st);
 }
 static const ui_scr_def_t rf_waterfall_screen={
