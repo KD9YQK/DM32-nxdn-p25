@@ -257,6 +257,46 @@ static uint16_t signal_tools_count(void)''')
          'SCR_PSK_RX, SCR_VIS_RX, SCR_FT8_RX, SCR_FT4_RX};')
     edit('core/ui/ui_menus.c', '[SCR_VIS_RX] = &vis_rx_screen,',
          '[SCR_VIS_RX] = &vis_rx_screen,\n\t[SCR_FT8_RX] = &ft8_rx_screen,\n\t[SCR_FT4_RX] = &ft4_rx_screen,')
+    # Native audio FFT publisher: only a packed row is copied to radio view.
+    fft = (ROOT/'experiments/signal-tools/audio_fft.c').read_text().split('#ifdef AF_SELFTEST')[0]
+    aw = (ROOT/'experiments/signal-tools/audio_waterfall.c').read_text().split('#ifdef AW_SELFTEST')[0]
+    level = aw[aw.index('static uint8_t aw_level'):aw.index('static void aw_append')]
+    live = aw[aw.index('typedef struct {\n    af_fft_t fft;\n    uint8_t row'): ]
+    src = fft+'\n#define AW_BLOCKS 4u\n'+level+live
+    words = ('AF_N AW_BLOCKS af_fft_t af_sin sin_q15 sat16 af_load af_transform af_power '
+             'aw_level aw_live_t aw_live_reset aw_live_gap aw_live_feed').split()
+    rx = re.compile(r'\b(?:'+'|'.join(words)+r')\b')
+    src = rx.sub(lambda m:'pc_aw_'+m.group(),src)
+    types_rx = re.compile(r'^typedef struct \{[^}]*\}\s+\w+;',re.M)
+    types = '\n'.join(m.group() for m in types_rx.finditer(src))
+    files[tree/'core/radio/pc_aw_types.h'] = (
+        '#ifndef PC_AW_TYPES_H\n#define PC_AW_TYPES_H\n#include <stdint.h>\n#include <stdbool.h>\n'
+        '#define pc_aw_AF_N 256u\n'+types+'\n#endif\n')
+    files[tree/'core/radio/pc_aw_impl.inc'] = (
+        '#include "radio/pc_aw_types.h"\n'+types_rx.sub('',src))
+    p=tree/'core/radio/radio_sm.h'
+    files[p]='#include "radio/pc_aw_types.h"\n'+files[p]
+    edit('core/radio/radio_sm.h','pc_ft_ft_auto_rx_t ft_rx; };',
+         'pc_ft_ft_auto_rx_t ft_rx; pc_aw_aw_live_t audio_fft; };')
+    edit('core/radio/radio.h','bool sstv_receiving;',
+         'bool sstv_receiving;\n\t\tuint8_t audio_fft_row[32], audio_fft_seq;')
+    edit('core/radio/radio_sm.c','#include "radio/pc_ft_impl.inc"',
+         '#include "radio/pc_ft_impl.inc"\n#include "radio/pc_aw_impl.inc"')
+    edit('core/radio/radio_sm.c','if (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6)',
+         'if (sm->view.cw.data_rx == 7) {\n'
+         '\t\tpc_aw_aw_live_reset(&sm->audio_fft);\n'
+         '\t\tmemset(sm->view.cw.audio_fft_row, 0, sizeof sm->view.cw.audio_fft_row);\n'
+         '\t\t++sm->view.cw.audio_fft_seq;\n\t}\n'
+         '\tif (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6)')
+    edit('core/radio/radio_sm.c','\t\t\t\tcase 5: case 6:',
+         '\t\t\t\tcase 7:\n'
+         '\t\t\t\t\tif (pc_aw_aw_live_feed(&sm->audio_fft, samples[i])) {\n'
+         '\t\t\t\t\t\tmemcpy(sm->view.cw.audio_fft_row, sm->audio_fft.row, 32);\n'
+         '\t\t\t\t\t\t++sm->view.cw.audio_fft_seq;\n'
+         '\t\t\t\t\t\tchanged(sm);\n'
+         '\t\t\t\t\t}\n'
+         '\t\t\t\t\tbreak;\n'
+         '\t\t\t\tcase 5: case 6:')
     for p, content in files.items():
         p.write_text(content)
     print('Modem-free: DTMF/RTTY/PSK31/SSTV VIS share existing FM audio session')
