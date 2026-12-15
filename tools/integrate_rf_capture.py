@@ -41,8 +41,9 @@ def integrate(tree):
         '#include "radio/rf_capture_type.h"\n' + impl)
     edit('core/radio/radio.h', '#include "radio/monitor_cw.h"',
          '#include "radio/monitor_cw.h"\n#include "radio/rf_capture_type.h"')
-    edit('core/radio/radio.h', 'char source[11];\n} radio_monitor_view_t;',
-         'char source[11];\n'
+    # Later overlays can grow or reorder the monitor metadata fields.
+    # Target its unique typedef terminator rather than a particular field.
+    edit('core/radio/radio.h', '} radio_monitor_view_t;',
          '\t// Packed settled RSSI row, two bins per byte. Zero = unavailable.\n'
          '\tuint32_t spectrum_first, spectrum_step, spectrum_seq;\n'
          '\tuint8_t spectrum_bins, spectrum_row[32];\n'

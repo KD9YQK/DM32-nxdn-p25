@@ -57,6 +57,14 @@ jobs:
               wc -c < "$target.bin" > "build-check/$mode.bin-bytes"
             else
               echo "$mode failed" | tee "build-check/$mode.failed"
+              # Capture the prepared sources for diagnosing integration drift.
+              # No stock firmware or codec data is included.
+              for f in core/radio/radio.h core/radio/radio_sm.h core/radio/radio_sm.c core/ui/ui_menus.c; do
+                if [[ -f "$tree/$f" ]]; then
+                  mkdir -p "build-check/$mode-source/$(dirname "$f")"
+                  cp "$tree/$f" "build-check/$mode-source/$f"
+                fi
+              done
               rc=1
             fi
           done
