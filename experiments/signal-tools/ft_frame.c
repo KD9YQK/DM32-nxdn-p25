@@ -169,6 +169,60 @@ ft_msg_kind ft_hard_message(const ft_frame_t *s,char out[25])
     if(ft_syndrome(word))return FT_MSG_INVALID;
     return ft_decode91(word,s->tones==4,out);
 }
+/* Bounded low-memory weighted bit flipping. Every variable has degree
+ * three. Prefer a flip that improves syndrome weight, breaking ties
+ * with the least reliable channel decision. Require both parity and CRC.
+ * This is a first correction stage, not full belief propagation. */
+bool ft_correct_word(const int8_t soft[174],uint8_t out[22],unsigned budget)
+{
+    if(!soft||!out||budget>32u)return false;
+    uint8_t word[22]={0},bad[174];
+    for(unsigned i=0;i<174;++i)
+        if(soft[i]>0)word[i/8]|=(uint8_t)(128u>>(i%8));
+    for(unsigned pass=0;;++pass){
+        unsigned failures=0;
+        for(unsigned i=0;i<174;++i)bad[i]=0;
+        for(unsigned r=0;r<83;++r){
+            unsigned parity=0;
+            for(unsigned j=0;j<7&&ft_checks[r][j];++j)
+                parity^=getbit(word,ft_checks[r][j]-1u);
+            if(parity){
+                ++failures;
+                for(unsigned j=0;j<7&&ft_checks[r][j];++j)
+                    ++bad[ft_checks[r][j]-1u];
+            }
+        }
+        if(!failures){
+            if(!ft_check91(word))return false;
+            for(unsigned i=0;i<22;++i)out[i]=word[i];
+            return true;
+        }
+        if(pass>=budget)return false;
+        unsigned best=174u,best_bad=1u,best_cost=256u;
+        for(unsigned i=0;i<174;++i){
+            int llr=soft[i];
+            bool disagree=(getbit(word,i)!=0)!=(llr>0);
+            unsigned mag=(unsigned)(llr<0?-llr:llr);
+            unsigned cost=disagree?0u:mag;
+            if(bad[i]>best_bad||(bad[i]==best_bad&&bad[i]>=2u&&cost<best_cost)){
+                best=i;best_bad=bad[i];best_cost=cost;
+            }
+        }
+        if(best==174u)return false;
+        word[best/8]^=(uint8_t)(128u>>(best%8));
+    }
+}
+/* Decode a synchronized candidate with bounded correction. */
+ft_msg_kind ft_corrected_message(const ft_frame_t *s,char out[25],unsigned budget)
+{
+    if(!s||!out||(s->tones!=4&&s->tones!=8)||s->used!=174u||
+       s->pos!=(s->tones==8?79u:105u)||
+       s->total!=(s->tones==8?21u:16u)||s->hits*4u<s->total*3u)
+        return FT_MSG_INVALID;
+    uint8_t word[22];
+    if(!ft_correct_word(s->soft,word,budget))return FT_MSG_INVALID;
+    return ft_decode91(word,s->tones==4,out);
+}
 /* Aligned PCM candidate pipeline. A gap invalidates the entire candidate:
  * never concatenate symbols across dropped audio blocks. */
 #include "ft_tones.c"
@@ -257,7 +311,36 @@ int main(void){
     assert(ft_hard_message(&hard,msg)==FT_MSG_TEXT&&!strcmp(msg,"             "));
     hard.soft[173]=100;
     assert(ft_hard_message(&hard,msg)==FT_MSG_INVALID);
-    hard.soft[173]=-100;hard.pos=78;
+    assert(ft_corrected_message(&hard,msg,1)==FT_MSG_TEXT);
+    hard.soft[173]=-100;
+    for(unsigned i=0;i<174;++i){
+        hard.soft[i]=1;
+        assert(ft_corrected_message(&hard,msg,0)==FT_MSG_INVALID);
+        assert(ft_corrected_message(&hard,msg,1)==FT_MSG_TEXT);
+        hard.soft[i]=-100;
+    }
+    /* Two errors with disjoint parity neighborhoods. */
+    unsigned paired=0;
+    for(unsigned j=1;j<174;++j){
+        bool overlap=false;
+        for(unsigned r=0;r<83;++r){
+            bool a=false,b=false;
+            for(unsigned k=0;k<7;++k){
+                if(ft_checks[r][k]==1u)a=true;
+                if(ft_checks[r][k]==j+1u)b=true;
+            }
+            if(a&&b)overlap=true;
+        }
+        if(overlap)continue;
+        hard.soft[0]=1;hard.soft[j]=2;
+        assert(ft_corrected_message(&hard,msg,1)==FT_MSG_INVALID);
+        assert(ft_corrected_message(&hard,msg,2)==FT_MSG_TEXT);
+        hard.soft[0]=-100;hard.soft[j]=-100;++paired;
+    }
+    assert(paired>100);
+    assert(ft_corrected_message(&hard,msg,33)==FT_MSG_INVALID);
+    hard.pos=78;
+    assert(ft_corrected_message(&hard,msg,2)==FT_MSG_INVALID);
     assert(ft_hard_message(&hard,msg)==FT_MSG_INVALID);
     /* Exhaust every possible number of initial sync errors and check that
      * early rejection is equivalent to the final synchronization gate. */
