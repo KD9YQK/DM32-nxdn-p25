@@ -61,7 +61,7 @@ def integrate(tree):
          '\tv->spectrum_first = v->spectrum_step = v->spectrum_seq = 0;\n'
          '\tv->spectrum_bins = 0;\n'
          '\tmemset(v->spectrum_row, 0, sizeof v->spectrum_row);\n'
-         '\tif (!started || cfg->list_count || !cfg->step || cfg->hi <= cfg->lo)\n'
+         '\tif (!started || cfg->auto_digital || cfg->list_count || !cfg->step || cfg->hi <= cfg->lo)\n'
          '\t\treturn;\n'
          '\tuint32_t span = cfg->hi - cfg->lo;\n'
          '\tif (span / cfg->step > 63u || span / cfg->step < 1u ||\n'
@@ -76,8 +76,8 @@ def integrate(tree):
          'enum mc_action action = mc_session_start(&sm->monitor_session, &cfg, now_ms, &monitor_ops, sm);\n'
          '\tmonitor_spectrum_start(sm, &cfg, action == MC_TUNE);')
     edit('core/radio/radio_sm.c',
-         'struct mc_sample sample = { .tune_id = scan->tune_id, .rssi = st.rssi_dbm, .valid = st.rssi_dbm < 0 };',
-         'struct mc_sample sample = { .tune_id = scan->tune_id, .rssi = st.rssi_dbm, .valid = st.rssi_dbm < 0 };\n'
+         'struct mc_sample sample = { .tune_id = scan->tune_id, .rssi = st.rssi_dbm, .valid = st.rssi_dbm < 0,\n\t\t.carrier = scan->cfg.auto_digital && auto_carrier(&st) };',
+         'struct mc_sample sample = { .tune_id = scan->tune_id, .rssi = st.rssi_dbm, .valid = st.rssi_dbm < 0,\n\t\t.carrier = scan->cfg.auto_digital && auto_carrier(&st) };\n'
          '\t// Observe only settled, unclassified samples before scanner thresholding.\n'
          '\tif (session->owns_rx && scan->state == MC_LISTEN &&\n'
          '\t    rf_capture_sample(&sm->monitor_spectrum, scan->hz, sample.tune_id,\n'
