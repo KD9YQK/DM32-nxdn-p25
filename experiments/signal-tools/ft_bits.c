@@ -30,6 +30,29 @@ bool ft_payload77(const uint8_t info[12], bool ft4, uint8_t payload[10])
     payload[9]&=0xf8u;
     return true;
 }
+/* Decode type 0.0 free text (71-bit base-42 integer, 13 characters).
+ * Bytewise long division avoids 128-bit arithmetic on the C-SKY target.
+ * Input must already be CRC checked and, for FT4, dewhitened. */
+bool ft_free_text(const uint8_t payload[10],char out[14])
+{
+    static const char alphabet[]=" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+-./?";
+    if(!payload||!out)return false;
+    for(unsigned i=71;i<77;++i)if(getbit(payload,i))return false;
+    uint8_t work[9];
+    for(unsigned i=0;i<9;++i)work[i]=(uint8_t)((payload[i]>>1)|(i?((payload[i-1]&1u)<<7):0u));
+    char decoded[14];decoded[13]=0;
+    for(unsigned pos=13;pos>0;--pos){
+        unsigned rem=0;
+        for(unsigned j=0;j<9;++j){
+            unsigned n=rem*256u+work[j];
+            work[j]=(uint8_t)(n/42u);rem=n%42u;
+        }
+        decoded[pos-1]=alphabet[rem];
+    }
+    for(unsigned j=0;j<9;++j)if(work[j])return false;
+    for(unsigned j=0;j<14;++j)out[j]=decoded[j];
+    return true;
+}
 /* Max-log energy difference, not a calibrated likelihood. Fixed shared
  * scale over a frame should be chosen by the caller, not per symbol. */
 bool ft_soft_bits(const uint32_t *e,unsigned tones,unsigned shift,int8_t *out)
@@ -70,6 +93,23 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
     memset(payload,0xa5,sizeof payload);
     assert(!ft_payload77(info,true,payload));
     for(unsigned i=0;i<10;++i)assert(payload[i]==0xa5);
+    /* Independent base-42 encoder using bytewise multiplication. */
+    static const char alphabet[]=" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ+-./?";
+    const char *samples[]={"HELLO WORLD  ","CQ WG5EEK    ","?????????????","             ","0123456789+-."};
+    for(unsigned n=0;n<sizeof samples/sizeof samples[0];++n){
+        uint8_t value[9]={0},packed[10]={0};char decoded[14];
+        for(unsigned i=0;i<13;++i){
+            const char *found=strchr(alphabet,samples[n][i]);assert(found);
+            unsigned carry=(unsigned)(found-alphabet);
+            for(unsigned j=9;j>0;--j){unsigned v=value[j-1]*42u+carry;value[j-1]=(uint8_t)v;carry=v>>8;}
+            assert(!carry);
+        }
+        for(unsigned j=0;j<9;++j)packed[j]=(uint8_t)((value[j]<<1)|(j<8?value[j+1]>>7:0u));
+        assert(ft_free_text(packed,decoded)&&!strcmp(decoded,samples[n]));
+        packed[9]=8;assert(!ft_free_text(packed,decoded));
+    }
+    uint8_t invalid[10]={255,255,255,255,255,255,255,255,254,0};char rejected[14];
+    assert(!ft_free_text(invalid,rejected));
     const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
     uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
