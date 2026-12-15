@@ -715,7 +715,13 @@ static void test_expanded_inventory(void)
     uint16_t transaction=0, next=0;
     uint32_t crc=storage_crc32(0u,extra,extra_len);
     CHECK(satellite_store_transfer_begin(1u,extra_len,crc,false,&transaction)==SATELLITE_STORE_TRANSFER_OK);
-    CHECK(satellite_store_transfer_data(transaction,0u,extra,extra_len,&next)==SATELLITE_STORE_TRANSFER_OK);
+    for(uint16_t off=0;off<extra_len;){
+        uint16_t n=(uint16_t)(extra_len-off);
+        if(n>59u)n=59u;
+        CHECK(satellite_store_transfer_data(transaction,off,extra+off,n,&next)==SATELLITE_STORE_TRANSFER_OK);
+        off=(uint16_t)(off+n);
+        CHECK(next==off);
+    }
     CHECK(next==extra_len);
     CHECK(satellite_store_transfer_commit(transaction,crc)==SATELLITE_STORE_TRANSFER_REFUSED);
     CHECK(satellite_store_transfer_abort(transaction)==SATELLITE_STORE_TRANSFER_OK);
