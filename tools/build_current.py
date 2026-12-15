@@ -703,6 +703,18 @@ static void test_expanded_inventory(void)
         CHECK(satellite_store_get(i,&record));
         CHECK(record.catalog_id==30000u+i && record.name_length==48u);
     }
+    /* A twenty-first record must not evict or corrupt the installed set. */
+    uint8_t extra[TEST_RECORD_MAX];
+    uint16_t extra_len=make_record(extra,31000u,"OVERFLOW","26315.50000000");
+    CHECK(!install(extra,extra_len,1u,false,false,false));
+    sim_flash_power_on();
+    CHECK(storage_init());
+    CHECK(satellite_store_count()==SATELLITE_STORE_MAX_RECORDS);
+    for(unsigned i=0;i<SATELLITE_STORE_MAX_RECORDS;++i){
+        satellite_record_t record;
+        CHECK(satellite_store_get(i,&record));
+        CHECK(record.catalog_id==30000u+i);
+    }
     CHECK(sim_flash_violations()==0);
 }
 
