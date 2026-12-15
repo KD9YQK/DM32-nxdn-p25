@@ -115,6 +115,44 @@ bool ft_search_peak(const int16_t *pcm,unsigned n,unsigned first_mhz,
     *peak_mhz=best_freq;*peak_energy=best;
     return true;
 }
+/* Low-cost dominant-tone estimator for clean single-tone acquisition.
+ * Linear interpolation of positive-going zero crossings in Q12 sample
+ * units. Reject weak windows and implausible crossing intervals.
+ * This is a coarse hypothesis source, not a weak-signal detector. */
+typedef struct {
+    uint32_t first,last,abs_sum;
+    uint16_t n,crossings;
+    int16_t prev;
+    bool bad;
+} ft_cross_t;
+void ft_cross_reset(ft_cross_t *s)
+{
+    *s=(ft_cross_t){0};
+}
+bool ft_cross_feed(ft_cross_t *s,int16_t x,unsigned length,unsigned *peak)
+{
+    if(!s||!peak||length<128u||length>1280u)return false;
+    s->abs_sum+=(unsigned)(x<0?-(int32_t)x:x);
+    if(s->n&&s->prev<=0&&x>0){
+        unsigned frac=((unsigned)(-(int32_t)s->prev)*4096u)/
+                      (unsigned)((int32_t)x-s->prev);
+        uint32_t at=((uint32_t)s->n-1u)*4096u+frac;
+        if(!s->crossings)s->first=at;
+        else if(at-s->last<9000u||at-s->last>172032u)s->bad=true;
+        s->last=at;++s->crossings;
+    }
+    s->prev=x;
+    if(++s->n<length)return false;
+    bool ok=false;
+    if(!s->bad&&s->abs_sum>=length*100u&&s->crossings>=4u&&s->last>s->first){
+        uint64_t numer=(uint64_t)(s->crossings-1u)*32768000000ull;
+        unsigned f=(unsigned)((numer+(s->last-s->first)/2u)/(s->last-s->first));
+        if(f>=200000u&&f<=3500000u){*peak=f;ok=true;}
+    }
+    ft_cross_reset(s);
+    return ok;
+}
+
 #ifdef FT_SELFTEST
 #include <assert.h>
 #include <math.h>
@@ -165,6 +203,25 @@ int main(void)
     int32_t generated[8];assert(!ft_coefficients(FT_MODE_8,0,generated));
     assert(!ft_coefficients(FT_MODE_8,4000000,generated));
     printf("FT coefficient interpolation max error %u Q20 units\\n",maxerr);
+    /* Clean single-tone measurement at both FT symbol lengths. */
+    for(unsigned m=0;m<2;++m){
+        for(unsigned hz=300;hz<=3000;hz+=300){
+            for(unsigned phase=0;phase<4;++phase){
+                ft_cross_t cross={0};unsigned measured=0;
+                for(unsigned i=0;i<lengths[m];++i){
+                    int16_t x=(int16_t)lround(6000*sin(2*pi*hz*i/8000+phase*pi/2));
+                    assert(ft_cross_feed(&cross,x,lengths[m],&measured)==(i+1u==lengths[m]));
+                }
+                unsigned target=hz*1000u;
+                unsigned err=measured>target?measured-target:target-measured;
+                assert(err<1500u);
+            }
+        }
+        ft_cross_t cross={0};unsigned measured=123;
+        for(unsigned i=0;i<lengths[m];++i)
+            assert(!ft_cross_feed(&cross,0,lengths[m],&measured));
+        assert(measured==123);
+    }
     int16_t window[1280];
     unsigned peak;uint64_t power;
     unsigned searched=0;
