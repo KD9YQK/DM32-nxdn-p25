@@ -5,6 +5,7 @@
  * No tuning, TX, or audio control. Zero nibble means no measurement. */
 #include <stdint.h>
 #include <stdbool.h>
+#include "waterfall_core.c"
 
 typedef struct {
     uint32_t first, step, last_id, seq;
@@ -54,6 +55,28 @@ uint8_t rf_capture_pixel(const rf_capture_t *c,unsigned bin)
 {
     return c && c->seq && bin<64?(uint8_t)((c->row[bin/2u]>>((bin&1u)*4u))&15u):0;
 }
+/* Consume completed rows under the existing view lock. Sequence is owned
+ * by the consumer; do not replay a row on repeated UI refreshes.
+ * A skipped producer row is represented by a blank history row. */
+bool rf_capture_to_history(const rf_capture_t *c,wf_t *w,uint32_t *consumed)
+{
+    if(!c||!w||!consumed||!c->seen||c->first!=w->first_hz||
+       c->step!=w->step_hz||!w->step_hz||w->bin)return false;
+    uint32_t delta=c->seq-*consumed;
+    if(!delta||delta>=UINT32_C(0x80000000))return false;
+    if(delta>WF_ROWS)delta=WF_ROWS;
+    while(delta>1u){
+        __builtin_memset(w->history[w->next],0,WF_ROW_BYTES);
+        w->next=(uint8_t)((w->next+1u)%WF_ROWS);
+        if(w->count<WF_ROWS)++w->count;
+        --delta;
+    }
+    __builtin_memcpy(w->history[w->next],c->row,WF_ROW_BYTES);
+    w->next=(uint8_t)((w->next+1u)%WF_ROWS);
+    if(w->count<WF_ROWS)++w->count;
+    *consumed=c->seq;
+    return true;
+}
 #ifdef RF_CAPTURE_SELFTEST
 #include <assert.h>
 #include <stdio.h>
@@ -76,6 +99,19 @@ int main(void){rf_capture_t c;unsigned rows=0;
             assert(!rf_capture_pixel(&c,3)&&!rf_capture_pixel(&c,4)&&!rf_capture_pixel(&c,5));}
     }
     assert(rows==39&&c.seq==39);
+    wf_t w;uint32_t consumed=37;
+    assert(wf_reset(&w,c.first,c.step));
+    assert(rf_capture_to_history(&c,&w,&consumed)&&consumed==39&&w.count==2);
+    assert(wf_pixel(&w,0,1)==15&&!wf_pixel(&w,1,1));
+    assert(!rf_capture_to_history(&c,&w,&consumed));
+    c.seq+=100;
+    assert(rf_capture_to_history(&c,&w,&consumed)&&w.count==WF_ROWS);
+    assert(wf_pixel(&w,0,1)==15&&!wf_pixel(&w,31,1));
+    consumed=UINT32_MAX;c.seq=0;
+    assert(rf_capture_to_history(&c,&w,&consumed)&&consumed==0);
+    assert(!rf_capture_to_history(&c,&w,&consumed));
+    assert(wf_reset(&w,446000000,6250));
+    ++c.seq;assert(!rf_capture_to_history(&c,&w,&consumed));
     assert(rf_capture_reset(&c,446000000,6250)&&!rf_capture_pixel(&c,1));
     printf("RF capture: %u rows, skipped bins, weak RSSI, stale/rollover tune IDs passed; state %zu B\n",rows,sizeof c);return 0;
 }
