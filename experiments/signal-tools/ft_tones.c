@@ -28,6 +28,42 @@ bool ft_init(ft_bank_t *s, ft_mode_t mode, const int32_t *coef)
     return true;
 }
 
+/* Generate tone-bank coefficients without libm on the target.
+ * A 50 Hz cosine lookup with linear interpolation covers 0..4 kHz.
+ * Frequency input is millihertz to preserve FT8 and FT4 spacing. */
+static int32_t ft_coefficient(unsigned mhz)
+{
+    static const int32_t table[81]={
+        2097152, 2095535, 2090687, 2082616, 2071333, 2056856, 2039208, 2018415, 1994510,
+        1967530, 1937516, 1904514, 1868576, 1829757, 1788116, 1743718, 1696632, 1646929,
+        1594687, 1539986, 1482910, 1423548, 1361991, 1298334, 1232675, 1165115, 1095759,
+        1024713, 952087, 877993, 802545, 725860, 648056, 569252, 489570, 409134,
+        328067, 246494, 164541, 82334, 0, -82334, -164541, -246494, -328067,
+        -409134, -489570, -569252, -648056, -725860, -802545, -877993, -952087, -1024713,
+        -1095759, -1165115, -1232675, -1298334, -1361991, -1423548, -1482910, -1539986, -1594687,
+        -1646929, -1696632, -1743718, -1788116, -1829757, -1868576, -1904514, -1937516, -1967530,
+        -1994510, -2018415, -2039208, -2056856, -2071333, -2082616, -2090687, -2095535, -2097152
+    };
+    unsigned index=mhz/50000u,rem=mhz%50000u;
+    if(index>=80u)return table[80];
+    return table[index]+(int32_t)(((int64_t)(table[index+1]-table[index])*rem)/50000);
+}
+bool ft_coefficients(ft_mode_t mode,unsigned base_mhz,int32_t out[8])
+{
+    if(!out||(mode!=FT_MODE_8&&mode!=FT_MODE_4&&mode!=FT_MODE_2))return false;
+    unsigned tones=mode==FT_MODE_8?8u:4u;
+    unsigned length=mode==FT_MODE_8?1280u:mode==FT_MODE_4?384u:192u;
+    if(base_mhz<200000u||base_mhz>3500000u)return false;
+    int32_t temp[8]={0};
+    for(unsigned k=0;k<tones;++k){
+        unsigned f=base_mhz+(8000000u*k+length/2u)/length;
+        temp[k]=ft_coefficient(f);
+        if(temp[k]<-FT_COEF_LIMIT||temp[k]>FT_COEF_LIMIT)return false;
+    }
+    for(unsigned k=0;k<8;++k)out[k]=temp[k];
+    return true;
+}
+
 /* Caller supplies output storage for 8 bins. Reset state on a stream gap.
  * Input scaling bounds recurrence; split cross-product avoids int64 overflow. */
 bool ft_feed(ft_bank_t *s, int16_t pcm, uint64_t out[FT_MAX])
@@ -80,6 +116,24 @@ int main(void)
             for(unsigned i=0;i<n;++i) assert(ft_feed(&s,i&1?32767:-32768,p)==(i==n-1));
         }
     }
+    /* Quantify interpolation error against host double precision. */
+    unsigned maxerr=0;
+    for(unsigned m=0;m<3;++m)for(unsigned base=300000;base<=3400000;base+=7319){
+        int32_t generated[8];assert(ft_coefficients((ft_mode_t)m,base,generated));
+        unsigned tones=m==0?8u:4u;
+        for(unsigned k=0;k<tones;++k){
+            double hz=base/1000.0+k*8000.0/lengths[m];
+            int32_t exact=(int32_t)lround(2*cos(2*pi*hz/8000)*FT_Q);
+            int32_t delta=generated[k]-exact;
+            unsigned err=(unsigned)(delta<0?-delta:delta);
+            if(err>maxerr)maxerr=err;
+        }
+        for(unsigned k=tones;k<8;++k)assert(!generated[k]);
+    }
+    assert(maxerr<410u);
+    int32_t generated[8];assert(!ft_coefficients(FT_MODE_8,0,generated));
+    assert(!ft_coefficients(FT_MODE_8,4000000,generated));
+    printf("FT coefficient interpolation max error %u Q20 units\\n",maxerr);
     ft_bank_t s={0}; int32_t c[8]={FT_COEF_LIMIT+1}; uint64_t p[8];
     assert(!ft_init(&s,FT_MODE_8,c)); assert(!ft_feed(&s,0,p));
     printf("FT tone bank: %u noisy tone cases passed; state %zu bytes; output %zu bytes\n",cases,sizeof s,sizeof p);
