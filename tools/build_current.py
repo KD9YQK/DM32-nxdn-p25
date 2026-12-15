@@ -687,9 +687,6 @@ def main():
 			'transfer_data[SATELLITE_STORE_MAX_RECORDS * TEST_RECORD_MAX]')
 		sat_source = sat_source.replace('get16(output + 2) == 10 &&',
 			'get16(output + 2) == SATELLITE_STORE_MAX_RECORDS &&')
-		# Overflow is an expected refused transaction, not a success.
-		sat_source = sat_source.replace('install(extra,extra_len,1u,false,false,false)',
-			'install(extra,extra_len,1u,false,false,true)')
 		sat_source = sat_source.replace('put16(begin + 1, 11);', 'put16(begin + 1, SATELLITE_STORE_MAX_RECORDS + 1u);')
 		sat_source = sat_source.replace('put16(begin + 3, 11u * 144u);', 'put16(begin + 3, (SATELLITE_STORE_MAX_RECORDS + 1u) * 144u);')
 		sat_source = sat_source.replace('int main(void)\n{', '''
@@ -715,7 +712,13 @@ static void test_expanded_inventory(void)
     /* A twenty-first record must not evict or corrupt the installed set. */
     uint8_t extra[TEST_RECORD_MAX];
     uint16_t extra_len=make_record(extra,31000u,"OVERFLOW","26315.50000000");
-    CHECK(!install(extra,extra_len,1u,false,false,false));
+    uint16_t transaction=0, next=0;
+    uint32_t crc=storage_crc32(0u,extra,extra_len);
+    CHECK(satellite_store_transfer_begin(1u,extra_len,crc,false,&transaction)==SATELLITE_STORE_TRANSFER_OK);
+    CHECK(satellite_store_transfer_data(transaction,0u,extra,extra_len,&next)==SATELLITE_STORE_TRANSFER_OK);
+    CHECK(next==extra_len);
+    CHECK(satellite_store_transfer_commit(transaction,crc)==SATELLITE_STORE_TRANSFER_REFUSED);
+    CHECK(satellite_store_transfer_abort(transaction)==SATELLITE_STORE_TRANSFER_OK);
     sim_flash_power_on();
     CHECK(storage_init());
     CHECK(satellite_store_count()==SATELLITE_STORE_MAX_RECORDS);
