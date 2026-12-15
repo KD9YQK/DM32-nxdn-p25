@@ -408,21 +408,21 @@ static const ui_scr_def_t signal_tools_screen = {''')
 
 static void pc_menu_access_test(const sim_geom_t *screen)
 {
-    static const struct { const char *label, *expect; } entries[] = {
-        {"Frequency Scan", "expect:screen=monitor-scan"},
-        {"Morse", "expect:screen=morse"},
-        {"DTMF receive", "expect:screen=dtmf_rx"},
-        {"RTTY receive", "expect:screen=rtty_rx"},
-        {"PSK31 (experimental)", "expect:screen=psk_rx"},
-        {"SSTV Robot36", "expect:screen=vis_rx"},
-        {"FT8 receive", "expect:screen=ft8_rx"},
-        {"FT4 receive", "expect:screen=ft4_rx"},
-        {"Audio waterfall", "expect:screen=audio_fft"},
-        {"POCSAG alpha", "expect:screen=paging_alpha"},
-        {"POCSAG numeric", "expect:screen=paging_numeric"},
-        {"FT2 receive", "expect:screen=ft2_rx"},
+    static const struct { const char *label; ui_scr_t screen; } entries[] = {
+        {"Frequency Scan", SCR_MONITOR_SCAN},
+        {"Morse", SCR_MORSE},
+        {"DTMF receive", SCR_DTMF_RX},
+        {"RTTY receive", SCR_RTTY_RX},
+        {"PSK31 (experimental)", SCR_PSK_RX},
+        {"SSTV Robot36", SCR_VIS_RX},
+        {"FT8 receive", SCR_FT8_RX},
+        {"FT4 receive", SCR_FT4_RX},
+        {"Audio waterfall", SCR_AUDIO_FFT},
+        {"POCSAG alpha", SCR_PAGING_ALPHA},
+        {"POCSAG numeric", SCR_PAGING_NUMERIC},
+        {"FT2 receive", SCR_FT2_RX},
 #if CONFIG_APRS_RX
-        {"iMet radiosonde", "expect:screen=aprs-sonde"},
+        {"iMet radiosonde", SCR_APRS_SONDE},
 #endif
     };
     for (unsigned n=0; n<sizeof entries/sizeof entries[0]; ++n) {
@@ -433,7 +433,9 @@ static void pc_menu_access_test(const sim_geom_t *screen)
         if (!found || !run("expect:screen=signal-tools")) continue;
         found = select_named_tool(SCR_SIGNAL_TOOLS, entries[n].label);
         CHECK(found);
-        if (!found || !run(entries[n].expect)) continue;
+        if (!found) continue;
+        CHECK(ui_frame()->scr == entries[n].screen);
+        if (ui_frame()->scr != entries[n].screen) continue;
         CHECK(sim_rec.tx_count == 0);
         CHECK(run("back expect:screen=signal-tools"));
         CHECK(sim_rec.tx_count == 0);
