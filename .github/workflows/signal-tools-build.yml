@@ -92,6 +92,12 @@ jobs:
           for t in radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest satelliteStoreTest satelliteServiceTest satelliteOrbitTest satelliteChannelsTest; do
             (cd "$T" && ./"$t")
           done 2>&1 | tee build-check/monitor-tests.log
+      - name: Package regression-passed experimental image
+        run: |
+          set -euo pipefail
+          T="$PWD/build/check-modem-free"
+          python3 "$T/tools/release.py" --board dm32 --version "signal-tools-${GITHUB_SHA:0:8}" --bin "$T/build/dm32/rfoundry_dm32.bin" --out "$PWD/build-check/experimental-package" --git "$GITHUB_SHA" --features "" --toolchain "$(toolchain/bin/csky-elf-gcc --version | head -n1)"
+          printf '%s\n' 'Experimental modem-free DM32 image; host regressions passed, physical radio testing pending. Codec not included. Not an automatic update or public release.' > build-check/experimental-package/README.txt
       - name: Retain logs and unvalidated build artifacts
         if: always()
         uses: actions/upload-artifact@v4
