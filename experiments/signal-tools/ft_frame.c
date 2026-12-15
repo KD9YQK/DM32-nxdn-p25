@@ -388,6 +388,47 @@ ff_result ft_candidate_feed(ft_candidate_t *s,int16_t pcm,bool gap)
     return r;
 }
 
+/* Continuous PCM receiver at a selected base audio frequency and
+ * symbol phase. No audio history allocation. Acquisition searches
+ * the Costas block continuously; decoding remains a task-level operation.
+ * Caller consumes FF_READY immediately, before the next acquisition. */
+typedef struct {
+    ft_bank_t bank;
+    ft_stream_t stream;
+    uint8_t energy_shift;
+    bool configured;
+} ft_pcm_stream_t;
+bool ft_pcm_stream_start(ft_pcm_stream_t *s,ft_mode_t mode,unsigned base_mhz,
+                         unsigned energy_shift,unsigned soft_shift)
+{
+    int32_t coef[8];
+    if(!s||(mode!=FT_MODE_8&&mode!=FT_MODE_4)||
+       energy_shift>63u||soft_shift>31u||
+       !ft_coefficients(mode,base_mhz,coef))return false;
+    if(!ft_init(&s->bank,mode,coef)||
+       !ft_stream_start(&s->stream,s->bank.tones,soft_shift))return false;
+    s->energy_shift=(uint8_t)energy_shift;
+    s->configured=true;
+    return true;
+}
+void ft_pcm_stream_gap(ft_pcm_stream_t *s)
+{
+    if(!s||!s->configured)return;
+    for(unsigned k=0;k<8;++k)s->bank.a[k]=s->bank.b[k]=0;
+    s->bank.n=0;
+    ft_stream_gap(&s->stream);
+}
+ff_result ft_pcm_stream_feed(ft_pcm_stream_t *s,int16_t pcm)
+{
+    uint64_t raw[8];uint32_t energy[8];bool clipped;
+    if(!s||!s->configured)return FF_REJECT;
+    if(!ft_feed(&s->bank,pcm,raw))return FF_MORE;
+    if(!ft_energy_scale(raw,energy,s->bank.tones,s->energy_shift,&clipped)||clipped){
+        ft_pcm_stream_gap(s);return FF_REJECT;
+    }
+    return ft_stream_feed(&s->stream,energy);
+}
+
 #ifdef FF_SELFTEST
 #include <assert.h>
 #include <stdio.h>
@@ -585,6 +626,33 @@ int main(void){
         assert(ft_candidate_feed(&c,0,false)==FF_REJECT);
         assert(!ft_candidate_start(&c,FT_MODE_2,coef,0,4));
     }
+    /* Continuous PCM reception following silence, then a second frame. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        ft_pcm_stream_t rx={0};
+        unsigned n=tones==8u?1280u:384u,len=tones==8u?79u:105u;
+        ft_mode_t mode=tones==8u?FT_MODE_8:FT_MODE_4;
+        assert(ft_pcm_stream_start(&rx,mode,1000000u,0,4));
+        for(unsigned trial=0;trial<2;++trial){
+            for(unsigned i=0;i<n*2u;++i)assert(ft_pcm_stream_feed(&rx,0)==FF_MORE);
+            for(unsigned p=0;p<len;++p){
+                int sync=ff_sync(tones,p);
+                unsigned k=sync>=0?(unsigned)sync:0u;
+                for(unsigned i=0;i<n;++i){
+                    double angle=6.283185307179586*(1000.0+k*8000.0/n)*i/8000;
+                    int16_t x=(int16_t)lround(6000*sin(angle));
+                    assert(ft_pcm_stream_feed(&rx,x)==(p+1u==len&&i+1u==n?FF_READY:FF_MORE));
+                }
+            }
+            assert(rx.stream.frame.used==174u);
+            if(tones==8u)assert(ft_adaptive_message(&rx.stream.frame,msg,12)==FT_MSG_TEXT);
+            for(unsigned i=0;i<n/2u;++i)assert(ft_pcm_stream_feed(&rx,100)==FF_MORE);
+            ft_pcm_stream_gap(&rx);
+            assert(!rx.bank.n&&!rx.stream.collecting&&!rx.stream.search.used);
+        }
+        assert(!ft_pcm_stream_start(&rx,FT_MODE_2,1000000u,0,4));
+        assert(rx.configured&&rx.bank.tones==tones);
+    }
+    printf("FT PCM stream state %zu bytes\\n",sizeof(ft_pcm_stream_t));
     printf("FT frame: %u valid and %u silent frames; %u soft-bit checks; state %zu bytes\n",count,count,count*174,sizeof(ft_frame_t));return 0;
 }
 #endif
