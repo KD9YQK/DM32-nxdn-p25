@@ -74,6 +74,14 @@ jobs:
           PY
           fi
           exit "$rc"
+      - name: Check candidate monitor and radio ownership regressions
+        run: |
+          set -eu
+          T=build/check-modem-free/tests/host
+          make -C "$T" -j4 radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest
+          for t in radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest; do
+            (cd "$T" && ./"$t")
+          done 2>&1 | tee build-check/monitor-tests.log
       - name: Retain logs and unvalidated build artifacts
         if: always()
         uses: actions/upload-artifact@v4
