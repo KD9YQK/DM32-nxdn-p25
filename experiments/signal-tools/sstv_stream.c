@@ -21,6 +21,9 @@ int ss36_frequency(ss36_t *s, uint16_t hz, r36_pixel_t draw, void *ctx)
 {
     if(s->finished || !draw)return 0;
     uint32_t t=s->tick++;
+    /* VIS may be false or the transmission may stop before the first line.
+     * Bound acquisition to two seconds at 8 kHz so the session can rearm. */
+    if(!s->synced && t>=16000u){s->finished=true;return -1;}
     if(hz>=1100u && hz<=1300u){if(s->run<UINT16_MAX)++s->run;s->transition=0;}
     else if(s->run>=40u && hz>1300u && hz<1400u && s->transition<12u){++s->transition;}
     else {
@@ -80,6 +83,15 @@ int main(void){ss36_t s;ss36_reset(&s);clear();
     ss36_reset(&s);clear();
     for(unsigned y=0;y<8;++y)for(unsigned i=0;i<1200;++i)ss36_frequency(&s,y==3?0:line_hz(i,y),draw,0);
     assert(rows[0]==240&&rows[1]==240&&rows[2]==0&&rows[3]==0&&rows[4]==240&&rows[5]==240&&rows[6]==240&&rows[7]==240);
+    ss36_reset(&s);clear();
+    for(unsigned i=0;i<16000u;++i)assert(ss36_frequency(&s,0,draw,0)==0);
+    assert(ss36_frequency(&s,0,draw,0)==-1&&s.finished&&!pixels);
+    assert(ss36_frequency(&s,1200,draw,0)==0);
+    ss36_reset(&s);clear();
+    for(unsigned i=0;i<1200;++i)ss36_frequency(&s,line_hz(i,0),draw,0);
+    assert(s.synced&&!s.finished);
+    for(unsigned i=0;i<6000;++i)ss36_frequency(&s,0,draw,0);
+    assert(s.finished&&!pixels);
     ss36_reset(&s);clear();double phase=.17;
     for(unsigned i=0;i<240;++i){phase+=6.283185307179586*1200/8000;ss36_feed(&s,(int16_t)lround(16000*sin(phase)),draw,0);}
     for(unsigned y=0;y<8;++y)for(unsigned i=0;i<1200;++i){phase+=6.283185307179586*line_hz(i,120+(y&1u))/8000;
