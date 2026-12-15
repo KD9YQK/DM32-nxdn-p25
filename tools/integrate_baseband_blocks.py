@@ -146,6 +146,91 @@ static inline bool hal_baseband_paging_ready(const hal_baseband_t *b)
     edits[p]='#include "radio/pc_paging_types.h"\n'+p.read_text()
     edit('core/radio/radio.h','uint8_t audio_fft_row[32], audio_fft_seq;',
          'uint8_t audio_fft_row[32], audio_fft_seq;\n\t\tpaging_pa_view_t paging;')
+    # Keep paging capture separate from the speaker-audio consumer.
+    # Existing CW tool cancellation handles PTT, retuning and navigation.
+    edit('core/radio/radio_sm.h','bool cw_capture;',
+         'bool cw_capture, paging_capture;')
+    p='core/radio/radio_sm.c'
+    edit(p,'#include "radio/pc_aw_impl.inc"',
+         '#include "radio/pc_aw_impl.inc"\n#include "hal_baseband.h"\n#include "radio/pc_paging_impl.inc"')
+    edit(p,'static void cw_receive_stop(radio_sm_t *sm)\n{\n',
+         'static void cw_receive_stop(radio_sm_t *sm)\n{\n'
+         '\tif (sm->paging_capture) {\n'
+         '\t\tsm->paging_capture = false;\n'
+         '\t\tboard.baseband->rx_stop();\n'
+         '\t\tpaging_pa_gap(&sm->paging_rx, paging_pa_view_emit, &sm->view.cw.paging);\n'
+         '\t}\n')
+    edit(p,'static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)\n{',
+         '''/* Bound discriminator drain to the existing audio task budget.
+ * Never join PCM across hardware gaps; stop capture on invalid provider
+ * output or prolonged absence instead of decoding stale samples. */
+static void paging_receive_tick(radio_sm_t *sm, uint32_t now_ms)
+{
+    const hal_baseband_t *b=board.baseband;
+    int16_t samples[128];
+    for(unsigned budget=1024u;budget;){
+        unsigned max=budget<128u?budget:128u;
+        uint32_t stamp=0,seq=sm->view.cw.paging.seq;
+        bool gap=false;
+        uint16_t n=b->rx_block(samples,(uint16_t)max,&stamp,&gap);
+        if(n>max){
+            cw_receive_stop(sm);sm->view.cw.refused=true;changed(sm);return;
+        }
+        if(!n)break;
+        budget-=n;sm->cw_sample_last_ms=now_ms;
+        (void)paging_pa_view_block(&sm->paging_rx,&sm->view.cw.paging,
+                                  true,b->rx_rate_hz,samples,n,stamp,gap);
+        if(seq!=sm->view.cw.paging.seq)changed(sm);
+    }
+    if(now_ms-sm->cw_sample_last_ms>CW_AUDIO_STALL_MS){
+        cw_receive_stop(sm);sm->view.cw.refused=true;changed(sm);
+    }
+}
+
+static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+{''')
+    edit(p,'if (sm->cw_capture) {\n\t\tcw_receive_audio(sm, now_ms);',
+         'if (sm->paging_capture) {\n\t\tpaging_receive_tick(sm, now_ms);\n\t\treturn;\n\t}\n'
+         '\tif (sm->cw_capture) {\n\t\tcw_receive_audio(sm, now_ms);')
+    edit('core/radio/radio.h','CW_RX_FT4_START, CW_RX_AUDIO_FFT_START\n',
+         'CW_RX_FT4_START, CW_RX_AUDIO_FFT_START, CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC\n')
+    edit('core/radio/radio_task.c','action <= CW_RX_AUDIO_FFT_START',
+         'action <= CW_RX_PAGING_NUMERIC')
+    edit(p,'case CW_RX_AUDIO_FFT_START:\n\tcase CW_RX_RF_START:',
+         'case CW_RX_AUDIO_FFT_START:\n\tcase CW_RX_PAGING_ALPHA:\n\tcase CW_RX_PAGING_NUMERIC:\n\tcase CW_RX_RF_START:')
+    edit(p,'if (!sm->view.cw.rf_envelope) {\n\t\t\t\tconst hal_afsk_t *h = board.afsk;',
+         '''if ((uint8_t)control == CW_RX_PAGING_ALPHA || (uint8_t)control == CW_RX_PAGING_NUMERIC) {
+                const hal_baseband_t *b=board.baseband;
+                if(!hal_baseband_paging_ready(b)){
+                    sm->view.cw.refused=true;break;
+                }
+#if CONFIG_APRS_RX
+                aprs_rx_stop();
+#endif
+#if RADIO_MDC_RX
+                mdc_rx_stop(sm);
+#endif
+                activity(sm, now_ms);
+#if CONFIG_BATTERY_SAVE
+                if(sm->save_asleep && board.radio->rx_sleep != NULL)
+                    board.radio->rx_sleep(false);
+                sm->save_on=sm->save_asleep=sm->view.rx_sleeping=false;
+#endif
+                if(!b->rx_start()){
+                    sm->view.cw.refused=true;break;
+                }
+                sm->paging_capture=true;
+            } else if (!sm->view.cw.rf_envelope) {
+                const hal_afsk_t *h = board.afsk;''')
+    edit(p,'(uint8_t)control == CW_RX_AUDIO_FFT_START ? 7 : 0;',
+         '(uint8_t)control == CW_RX_AUDIO_FFT_START ? 7 : (uint8_t)control == CW_RX_PAGING_ALPHA ? 8 : (uint8_t)control == CW_RX_PAGING_NUMERIC ? 9 : 0;')
+    edit(p,'cw_receive_reset(sm);\n\t\t\tsm->cw_sample_last_ms = now_ms;',
+         '''cw_receive_reset(sm);
+            if(sm->paging_capture){
+                paging_pa_reset(&sm->paging_rx, sm->view.cw.data_rx==9);
+                memset(&sm->view.cw.paging,0,sizeof sm->view.cw.paging);
+            }
+            sm->cw_sample_last_ms = now_ms;''')
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 
