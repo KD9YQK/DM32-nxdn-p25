@@ -304,6 +304,66 @@ static uint8_t audio_hist[24][32]''')
          'SCR_FT4_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};')
     edit(p,'[SCR_AUDIO_FFT] = &audio_fft_screen,',
          '[SCR_AUDIO_FFT] = &audio_fft_screen,\n\t[SCR_PAGING_ALPHA] = &paging_alpha_screen,\n\t[SCR_PAGING_NUMERIC] = &paging_numeric_screen,')
+    # FT2 shares FT8/FT4's existing receiver state; keep paging mode IDs stable.
+    edit('core/radio/radio.h','CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC\n',
+         'CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC, CW_RX_FT2_START\n')
+    edit('core/radio/radio_task.c','action <= CW_RX_PAGING_NUMERIC',
+         'action <= CW_RX_FT2_START')
+    p='core/radio/radio_sm.c'
+    edit(p,'case CW_RX_PAGING_NUMERIC:\n\tcase CW_RX_RF_START:',
+         'case CW_RX_PAGING_NUMERIC:\n\tcase CW_RX_FT2_START:\n\tcase CW_RX_RF_START:')
+    edit(p,'(uint8_t)control == CW_RX_PAGING_NUMERIC ? 9 : 0;',
+         '(uint8_t)control == CW_RX_PAGING_NUMERIC ? 9 : (uint8_t)control == CW_RX_FT2_START ? 10 : 0;')
+    edit(p,'if (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6)\n'
+         '\t\t(void)pc_ft_ft_auto_start(&sm->ft_rx, sm->view.cw.data_rx == 5 ? 8u : 4u, 0, 4);',
+         'if (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6 || sm->view.cw.data_rx == 10)\n'
+         '\t\t(void)pc_ft_ft_auto_start_mode(&sm->ft_rx, sm->view.cw.data_rx == 10 ? pc_ft_FT_MODE_2 :\n'
+         '\t\t\tsm->view.cw.data_rx == 5 ? pc_ft_FT_MODE_8 : pc_ft_FT_MODE_4, 0, 4);')
+    edit(p,'case 5: case 6:\n',
+         'case 5: case 6: case 10:\n')
+    # Expose a real receive screen only, not a promise of decoded FT2 messages.
+    edit('core/ui/ui_nav.h','SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC,',
+         'SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC, SCR_FT2_RX,')
+    p='core/ui/ui_menus.c'
+    edit(p,'#undef PC_DATA_SCREEN',
+         'PC_DATA_SCREEN(ft2_rx, 10, CW_RX_FT2_START, "FT2 receive", "Experimental FT2 audio")\n'
+         '#undef PC_DATA_SCREEN')
+    edit(p,'(CONFIG_CW ? 10u : 0u)','(CONFIG_CW ? 11u : 0u)')
+    ui=tree/p
+    if edits[ui].count('signal_tools_count() - 9u')!=4:
+        raise RuntimeError('FT2 menu offset mismatch')
+    edits[ui]=edits[ui].replace('signal_tools_count() - 9u','signal_tools_count() - 10u')
+    edit(p,'"POCSAG alpha", "POCSAG numeric"};',
+         '"POCSAG alpha", "POCSAG numeric", "FT2 receive"};')
+    edit(p,'SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};',
+         'SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC, SCR_FT2_RX};')
+    edit(p,'[SCR_PAGING_NUMERIC] = &paging_numeric_screen,',
+         '[SCR_PAGING_NUMERIC] = &paging_numeric_screen,\n\t[SCR_FT2_RX] = &ft2_rx_screen,')
+    # Verify the actual generated menu enumerates and selects the FT2 screen.
+    edit('tests/host/uiSignalToolsTest.c','int main(void)\n{',
+         '''static void ft2_menu_access_test(const sim_geom_t *screen)
+{
+    sim_reset(screen, SIM_MAP_K);
+    ui_push(SCR_SIGNAL_TOOLS, 0);
+    const ui_scr_def_t *tools = ui_scr[SCR_SIGNAL_TOOLS];
+    bool found = false;
+    for (uint16_t i = 0; i < tools->count(); ++i) {
+        ui_item_t item = {0};
+        tools->item(i, &item);
+        if (strcmp(item.label, "FT2 receive") != 0) continue;
+        found = true;
+        tools->select(i, false);
+        CHECK(run("expect:screen=ft2_rx"));
+        CHECK(sim_rec.tx_count == 0);
+        break;
+    }
+    CHECK(found);
+}
+
+int main(void)
+{''')
+    edit('tests/host/uiSignalToolsTest.c','signal_tools_access_test(screen);',
+         'signal_tools_access_test(screen);\n\tft2_menu_access_test(screen);')
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 
