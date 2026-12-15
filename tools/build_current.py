@@ -493,6 +493,8 @@ def main():
 	ap.add_argument('--extension', action='append', default=[], choices=(
 		'units', 'saver', 'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'networks', 'repeaters'),
 		help='opt-in feature for a custom image, repeatable within the same family')
+	ap.add_argument('--modem-free', action='store_true',
+	                help='experimental Full image without MMDVM host modem; keep serial CPS, voice and satellite')
 	ap.add_argument('--lto', action='store_true', help='enable link-time optimization for the firmware image')
 	ap.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
 	ap.add_argument('--variant', choices=RELEASE_VARIANTS, default='full', help='firmware preset')
@@ -524,6 +526,10 @@ def main():
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
 	args = ap.parse_args()
+	if args.modem_free and args.variant != 'full':
+		ap.error('--modem-free requires the full variant')
+	if args.modem_free and (args.without or not args.dstar or args.no_m17 or args.no_mdc1200):
+		ap.error('--modem-free preserves the Full voice and application modules')
 	if args.p25_phase2_calibration and not args.p25_phase2:
 		ap.error('--p25-phase2-calibration requires --p25-phase2')
 	if args.p25_phase2 and 'p25' in args.without:
@@ -536,7 +542,7 @@ def main():
 	disabled = set(args.without)
 	if not args.dstar or args.variant != 'full' or 'p25' in disabled:
 		disabled.add('dstar')
-	if 'satellite' in args.with_modules:
+	if 'satellite' in args.with_modules and not args.modem_free:
 		disabled.update(('dstar', 'm17'))
 	if args.no_m17 or args.variant != 'full' or {'p25', 'nxdn', 'ysf'} <= disabled:
 		disabled.add('m17')
@@ -548,6 +554,8 @@ def main():
 	build_tree = 'p25-phase2' if args.p25_phase2 else 'current'
 	if args.dstar_tx_gmsk:
 		build_tree += '-dstar-gmsk'
+	if args.modem_free:
+		build_tree += '-modem-free'
 	tree = (args.tree or ROOT / 'build' / build_tree).resolve()
 	# Release presets share the same prepared source tree; CONFIG_DSTAR selects what is compiled.
 	# --lang selects the catalogs to compile; English is always built. The start language is English unless
@@ -667,7 +675,7 @@ def main():
 		version += '-bench-1p25m'
 	custom = (args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options
 	          or args.p25_phase2 or args.dstar_tx_gmsk or args.lang or args.default_lang or args.lto or extra)
-	preset = 'custom' if custom else args.variant
+	preset = 'custom' if custom or args.modem_free else args.variant
 	options = {name: 'n' for key, name in OPTIONAL_MODULES.items() if key in disabled}
 	options['M17'] = 'n' if 'm17' in disabled else 'y'
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
@@ -687,8 +695,11 @@ def main():
 	                else 'n' for key, name in EXPERIMENTAL_MODULES.items()})
 	# The published Full image has a satellite store. Keep the dedicated
 	# --with satellite preset and custom/Phase 2 configurations independent.
-	if preset == 'full':
+	if preset == 'full' or args.modem_free:
 		options['SATELLITE_TLE'] = 'y'
+	if args.modem_free:
+		# Remove PC modem protocol only, not the shared serial programming link.
+		options.update(HOTSPOT='n', HOTSPOT_SPLIT='n', HOTSPOT_M17='n')
 	for feature in sorted(caller):
 		options[feature.upper().replace('-', '_')] = 'y'
 	if 'units' in extra:
