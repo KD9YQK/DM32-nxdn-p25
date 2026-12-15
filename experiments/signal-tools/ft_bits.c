@@ -153,7 +153,8 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
         for(unsigned x=0;x<10;++x)for(unsigned y=0;y<10;++y){
             unsigned value=((a*18u+b)*10u+x)*10u+y;
             assert(ft_grid4(value,grid));
-            assert(grid[0]=='A'+a&&grid[1]=='A'+b&&grid[2]=='0'+x&&grid[3]=='0'+y&&!grid[4]);
+            assert(grid[0]==(char)('A'+a)&&grid[1]==(char)('A'+b)&&
+                   grid[2]==(char)('0'+x)&&grid[3]==(char)('0'+y)&&!grid[4]);
         }
     assert(!ft_grid4(32400,grid)&&!ft_grid4(32767,grid));
     assert(!ft_grid4(0,0));
