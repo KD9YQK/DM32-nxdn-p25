@@ -229,6 +229,81 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
          '\t\t\t\tpaging_pa_reset(&sm->paging_rx, (uint8_t)control == CW_RX_PAGING_NUMERIC);\n'
          '\t\t\t\tmemset(&sm->view.cw.paging,0,sizeof sm->view.cw.paging);\n'
          '\t\t\t}\n\t\t\tsm->view.cw.data_rx = (uint8_t)control == CW_RX_DTMF_START')
+    # POCSAG receive screens share the existing tool navigation and
+    # stop action. Keep numeric/alpha explicit rather than guessing.
+    edit('core/ui/ui_nav.h','SCR_FT4_RX, SCR_AUDIO_FFT,',
+         'SCR_FT4_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC,')
+    p='core/ui/ui_menus.c'
+    edit(p,'static uint8_t audio_hist[24][32]', '''static void paging_alpha_enter(void)
+{
+    radio_req_cw(CW_RX_PAGING_ALPHA,0,0);
+}
+static void paging_numeric_enter(void)
+{
+    radio_req_cw(CW_RX_PAGING_NUMERIC,0,0);
+}
+static bool paging_alpha_key(const input_event_t *ev)
+{
+    return data_rx_key(ev,8,CW_RX_PAGING_ALPHA);
+}
+static bool paging_numeric_key(const input_event_t *ev)
+{
+    return data_rx_key(ev,9,CW_RX_PAGING_NUMERIC);
+}
+static void paging_draw(bool numeric)
+{
+    const radio_view_t *v=ui_view();
+    const paging_pa_view_t *m=&v->cw.paging;
+    gfx_clear(ui_col.bg);
+    int y=ui_draw_top(v,&ui_st,numeric?"POCSAG numeric":"POCSAG alpha",NULL)+3;
+    const font_t *f=ui_layout.tiny;
+    unsigned mode=numeric?9u:8u;
+    gfx_text(f,2,y,v->cw.refused?"Capture unavailable":
+        v->cw.active && v->cw.data_rx==mode?"Auto 512/1200/2400":"Stopped",ui_col.fg);
+    y+=f->h+3;
+    if(m->seq && !!(m->flags & paging_PA_VIEW_NUMERIC)==numeric){
+        char id[16]="ID ";
+        uint32_t cap=m->capcode;
+        for(unsigned i=0;i<7u;++i){id[9u-i]=(char)('0'+cap%10u);cap/=10u;}
+        id[10]=' ';id[11]='F';id[12]=(char)('0'+(m->function&3u));id[13]=0;
+        gfx_text(f,2,y,id,ui_col.rx);y+=f->h+2;
+        if(m->flags & (paging_PA_VIEW_DAMAGED|paging_PA_VIEW_TRUNCATED)){
+            gfx_text(f,2,y,(m->flags & paging_PA_VIEW_DAMAGED)?"Incomplete message":"Truncated message",ui_col.dim);
+            y+=f->h+2;
+        }
+        for(unsigned off=0;off<m->length && off<80u && y<ui_layout.hint_y-f->h;){
+            char line[17];unsigned n=0;
+            while(n<16u && off<m->length && off<80u)line[n++]=m->text[off++];
+            line[n]=0;gfx_text(f,2,y,line,ui_col.fg);y+=f->h+1;
+        }
+    }else{
+        gfx_text(f,2,y,"Waiting for page",ui_col.dim);
+    }
+    ui_draw_bottom(&ui_st,"OK start/stop  Back");
+    ui_draw_banner(&ui_st);
+}
+static void paging_alpha_draw(void){paging_draw(false);}
+static void paging_numeric_draw(void){paging_draw(true);}
+static const ui_scr_def_t paging_alpha_screen={
+    .name="paging_alpha",.flags=SF_FIELD,.draw=paging_alpha_draw,
+    .key=paging_alpha_key,.enter=paging_alpha_enter,.leave=data_rx_stop,
+};
+static const ui_scr_def_t paging_numeric_screen={
+    .name="paging_numeric",.flags=SF_FIELD,.draw=paging_numeric_draw,
+    .key=paging_numeric_key,.enter=paging_numeric_enter,.leave=data_rx_stop,
+};
+static uint8_t audio_hist[24][32]''')
+    edit(p,'(CONFIG_CW ? 8u : 0u)','(CONFIG_CW ? 10u : 0u)')
+    ui=tree/p
+    if edits[ui].count('signal_tools_count() - 7u')!=4:
+        raise RuntimeError('Paging menu offset mismatch')
+    edits[ui]=edits[ui].replace('signal_tools_count() - 7u','signal_tools_count() - 9u')
+    edit(p,'"FT4 receive", "Audio waterfall"};',
+         '"FT4 receive", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"};')
+    edit(p,'SCR_FT4_RX, SCR_AUDIO_FFT};',
+         'SCR_FT4_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};')
+    edit(p,'[SCR_AUDIO_FFT] = &audio_fft_screen,',
+         '[SCR_AUDIO_FFT] = &audio_fft_screen,\n\t[SCR_PAGING_ALPHA] = &paging_alpha_screen,\n\t[SCR_PAGING_NUMERIC] = &paging_numeric_screen,')
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 
