@@ -113,11 +113,12 @@ jobs:
           m = json.loads(manifests[0].read_text())
           cfg = dict(x.split('=', 1) for x in Path('build-check/modem-free.config').read_text().split() if '=' in x)
           enabled = {k for k,v in cfg.items() if v == 'y'}
+          print('Resolved modem and retained application switches:', {k:cfg.get(k) for k in ('HOTSPOT','HOTSPOT_SPLIT','HOTSPOT_M17','DMR','DSTAR','M17','CW','MONITOR_SCAN','SATELLITE_TLE')})
           assert enabled == set(m['features'].split(','))
           for key in ('HOTSPOT', 'HOTSPOT_SPLIT', 'HOTSPOT_M17'):
-              assert cfg.get('CONFIG_'+key) == 'n', key
+              assert cfg.get(key) == 'n', key
           for key in ('DMR', 'DSTAR', 'M17', 'CW', 'MONITOR_SCAN', 'SATELLITE_TLE'):
-              assert cfg.get('CONFIG_'+key) == 'y', key
+              assert cfg.get(key) == 'y', key
           assert m['board'] == 'dm32' and m['git_full'] == os.environ['GITHUB_SHA']
           assert m['codec']['included'] is False
           assert not set(m['sectors']) & set(m['codec']['sectors'])
