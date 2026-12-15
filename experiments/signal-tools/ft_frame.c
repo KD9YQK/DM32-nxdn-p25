@@ -263,6 +263,19 @@ ft_msg_kind ft_corrected_message(const ft_frame_t *s,char out[25],unsigned budge
     if(!ft_correct_word(s->soft,word,budget))return FT_MSG_INVALID;
     return ft_decode91(word,s->tones==4,out);
 }
+/* Try the inexpensive hard/bit-flip path first, then soft min-sum.
+ * Both paths validate parity and CRC before unpacking. */
+ft_msg_kind ft_adaptive_message(const ft_frame_t *s,char out[25],unsigned rounds)
+{
+    if(!s||!out||rounds>32u||(s->tones!=4&&s->tones!=8)||s->used!=174u||
+       s->pos!=(s->tones==8?79u:105u)||
+       s->total!=(s->tones==8?21u:16u)||s->hits*4u<s->total*3u)
+        return FT_MSG_INVALID;
+    uint8_t word[22];
+    if(!ft_correct_word(s->soft,word,rounds<4u?rounds:4u)&&
+       !ft_minsum_word(s->soft,word,rounds))return FT_MSG_INVALID;
+    return ft_decode91(word,s->tones==4,out);
+}
 /* Aligned PCM candidate pipeline. A gap invalidates the entire candidate:
  * never concatenate symbols across dropped audio blocks. */
 #include "ft_tones.c"
@@ -378,6 +391,19 @@ int main(void){
         hard.soft[0]=-100;hard.soft[j]=-100;++paired;
     }
     assert(paired>100);
+    unsigned recovered=0,fast=0;
+    for(unsigned trial=0;trial<128;++trial){
+        for(unsigned i=0;i<174;++i)hard.soft[i]=-100;
+        for(unsigned i=0;i<6;++i)hard.soft[(trial*13u+i*29u)%174u]=1;
+        if(ft_corrected_message(&hard,msg,4)==FT_MSG_TEXT)++fast;
+        if(ft_adaptive_message(&hard,msg,12)==FT_MSG_TEXT){
+            assert(!strcmp(msg,"             "));++recovered;
+        }
+    }
+    assert(recovered>=fast&&recovered>0);
+    printf("FT six-error synthetic cases: fast %u/128, adaptive %u/128\\n",fast,recovered);
+    for(unsigned i=0;i<174;++i)hard.soft[i]=-100;
+    assert(ft_adaptive_message(&hard,msg,33)==FT_MSG_INVALID);
     uint8_t corrected[22];
     for(unsigned i=0;i<174;++i){
         hard.soft[i]=1;
