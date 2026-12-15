@@ -1,0 +1,48 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* FT8/FT4 soft symbol demapping and 77+14 bit CRC, MSB first.
+ * Positive metric means bit 1; input tone energies must be comparable.
+ * FT4 payload is still whitened at CRC validation time. No LDPC here. */
+#include <stdint.h>
+#include <stdbool.h>
+static unsigned getbit(const uint8_t *p,unsigned i){return (p[i/8]>>(7-i%8))&1u;}
+uint16_t ft_crc77(const uint8_t p[10])
+{
+    unsigned r=0;
+    for(unsigned i=0;i<82;++i){unsigned top=(r>>13)^(i<77?getbit(p,i):0u);r=(r<<1)&0x3fffu;if(top)r^=0x2757u;}
+    return (uint16_t)r;
+}
+bool ft_check91(const uint8_t p[12])
+{
+    unsigned got=0;for(unsigned i=77;i<91;++i)got=(got<<1)|getbit(p,i);
+    return got==ft_crc77(p);
+}
+/* Max-log energy difference, not a calibrated likelihood. Fixed shared
+ * scale over a frame should be chosen by the caller, not per symbol. */
+bool ft_soft_bits(const uint32_t *e,unsigned tones,unsigned shift,int8_t *out)
+{
+    static const uint8_t gray8[]={0,1,3,2,5,6,4,7};
+    if(!e||!out||(tones!=4 && tones!=8)||shift>31)return false;
+    unsigned bits=tones==8?3:2;
+    for(unsigned b=0;b<bits;++b){uint32_t m[2]={0,0};
+        for(unsigned k=0;k<tones;++k){unsigned v=(k>>(bits-1-b))&1u;uint32_t x=e[gray8[k]];if(x>m[v])m[v]=x;}
+        uint32_t diff=(m[1]>m[0]?m[1]-m[0]:m[0]-m[1])>>shift;
+        int8_t q=(int8_t)(diff>127?127:diff);out[b]=m[1]>=m[0]?q:-q;
+    }
+    return true;
+}
+#ifdef FT_BITS_SELFTEST
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+static void setbit(uint8_t *p,unsigned i,unsigned b){if(b)p[i/8]|=128u>>(i%8);else p[i/8]&=~(128u>>(i%8));}
+/* Independent long division of 82 source bits followed by 14 zero bits. */
+static unsigned reference(const uint8_t *p){uint8_t a[96]={0};for(unsigned i=0;i<77;++i)a[i]=getbit(p,i);for(unsigned i=0;i<82;++i)if(a[i])for(unsigned j=0;j<15;++j)a[i+j]^=(0x6757u>>(14-j))&1u;unsigned r=0;for(unsigned i=82;i<96;++i)r=(r<<1)|a[i];return r;}
+int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
+    for(unsigned n=0;n<256;++n){memset(p,0,sizeof p);for(unsigned i=0;i<77;++i){rng=rng*1664525u+1013904223u;setbit(p,i,rng>>31);}unsigned r=ft_crc77(p);assert(r==reference(p));for(unsigned i=0;i<14;++i)setbit(p,77+i,(r>>(13-i))&1u);assert(ft_check91(p));++cases;
+        for(unsigned i=0;i<91;++i){p[i/8]^=128u>>(i%8);assert(!ft_check91(p));p[i/8]^=128u>>(i%8);++cases;}
+        p[11]^=31;assert(ft_check91(p));}
+    const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
+    for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
+    uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
+    printf("CRC: %u valid/corrupted cases; soft demapping: %u symbol cases passed\n",cases,symbols);return 0;}
+#endif
