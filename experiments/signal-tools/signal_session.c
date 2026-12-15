@@ -9,14 +9,18 @@
 #include "sstv_vis.c"
 #include "pocsag_pcm.c"
 #include "ft_frame.c"
-typedef enum { ST_OFF, ST_WATERFALL, ST_DTMF, ST_RTTY, ST_PSK31, ST_VIS, ST_POCSAG, ST_FT8, ST_FT4 } st_mode;
+#include "sstv_stream.c"
+#include "sstv_mailbox.c"
+typedef enum { ST_OFF, ST_WATERFALL, ST_DTMF, ST_RTTY, ST_PSK31, ST_VIS, ST_POCSAG, ST_FT8, ST_FT4, ST_SSTV } st_mode;
 typedef enum { ST_AF, ST_DISCRIMINATOR } st_route;
 typedef void (*st_event)(void *ctx, st_mode mode, uint32_t value, const ps_event_t *paging);
-typedef union { aw_t aw; dtmf_rx_t dtmf; rt_t rtty; psk_t psk; vis_t vis; pc_rx_t paging; ft_candidate_t ft; } st_workspace;
+typedef union { aw_t aw; dtmf_rx_t dtmf; rt_t rtty; psk_t psk; vis_t vis; pc_rx_t paging; ft_candidate_t ft; struct { ss36_t stream; vis_t vis; bool armed; } sstv; } st_workspace;
 static st_workspace st;
 static st_mode active;
 static unsigned rate;
 static bool reversed;
+static sm_mail_t sstv_mail;
+const sm_mail_t *st_sstv_view(void){return active==ST_SSTV?&sstv_mail:0;}
 /* FT candidates require an externally acquired frequency and symbol boundary. */
 bool st_ft_start(st_mode mode,const int32_t *coef,unsigned energy_shift,unsigned soft_shift)
 {
@@ -33,8 +37,9 @@ const int8_t *st_ft_soft(void)
 /* Invalid requests leave the previous session unchanged. */
 bool st_start(st_mode mode,unsigned baud,bool reverse)
 {
-    if(mode<ST_OFF || mode>ST_POCSAG || (mode==ST_POCSAG && baud!=512 && baud!=1200 && baud!=2400))return false;
+    if(mode<ST_OFF || (mode>ST_POCSAG && mode!=ST_SSTV) || (mode==ST_POCSAG && baud!=512 && baud!=1200 && baud!=2400))return false;
     __builtin_memset(&st,0,sizeof st);active=mode;rate=baud;reversed=reverse;
+    if(mode==ST_SSTV)sm_mail_reset(&sstv_mail);
     if(mode==ST_RTTY)st.rtty.reverse=reverse;
     if(mode==ST_POCSAG)pc_reset(&st.paging,baud,0,700);
     return true;
@@ -59,6 +64,17 @@ bool st_feed(st_route route,unsigned sample_rate,const int16_t *pcm,size_t n,st_
         case ST_PSK31:v=psk31_feed(&st.psk,pcm[i]);break;
         case ST_VIS:v=sstv_vis_feed(&st.vis,pcm[i]);break;
         case ST_POCSAG:if(pc_feed(&st.paging,pcm[i],&e)!=PS_NONE)emit(ctx,active,0,&e);break;
+        case ST_SSTV:
+            if(!st.sstv.armed){
+                int code=sstv_vis_feed(&st.sstv.vis,pcm[i]);
+                if(code==8){sm_mail_reset(&sstv_mail);ss36_reset(&st.sstv.stream);st.sstv.armed=true;v=8;}
+            }else{
+                unsigned seq=sstv_mail.seq;
+                ss36_feed(&st.sstv.stream,pcm[i],sm_mail_pixel,&sstv_mail);
+                if(sstv_mail.seq!=seq)v=256+sstv_mail.seq;
+                if(st.sstv.stream.finished){st.sstv.armed=false;__builtin_memset(&st.sstv.vis,0,sizeof st.sstv.vis);}
+            }
+            break;
         case ST_FT8:case ST_FT4:
             if(st.ft.active){ff_result result=ft_candidate_feed(&st.ft,pcm[i],false);if(result==FF_READY)v=174;else if(result==FF_REJECT)st.ft.frame.used=0;}
             break;
@@ -100,6 +116,11 @@ int main(void){int16_t pcm[1024]={0};
     assert(events==1&&last==174&&st_ft_soft());
     for(unsigned i=0;i<174;++i)assert(st_ft_soft()[i]<0);
     st_gap();assert(!st_ft_soft());
-    assert(st_start(ST_OFF,0,false));assert(!st_feed(ST_AF,8000,pcm,1,event,0));
+    assert(st_start(ST_SSTV,0,false));assert(st_sstv_view()&&!st_sstv_view()->seq);
+    uint32_t generation=st_sstv_view()->generation;
+    st.sstv.armed=true;
+    assert(!st_feed(ST_DISCRIMINATOR,8000,pcm,1,event,0));
+    assert(!st.sstv.armed&&st_sstv_view()->generation==generation+1);
+    assert(st_start(ST_OFF,0,false));assert(!st_sstv_view());assert(!st_feed(ST_AF,8000,pcm,1,event,0));
     printf("Session tests passed; shared workspace %zu bytes, sum of standalone states %zu bytes\n",sizeof st,sizeof(aw_t)+sizeof(dtmf_rx_t)+sizeof(rt_t)+sizeof(psk_t)+sizeof(vis_t)+sizeof(pc_rx_t));return 0;}
 #endif
