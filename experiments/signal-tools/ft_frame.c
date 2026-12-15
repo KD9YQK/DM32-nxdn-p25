@@ -513,6 +513,26 @@ ff_result ft_phase_feed(ft_phase_rx_t *s,int16_t pcm)
     return FF_MORE;
 }
 
+/* Retune a selected-frequency receiver from a captured tone peak.
+ * The initial Costas tone can occupy any expected sync position;
+ * the caller selects the hypothesis. A successful retune resets timing.
+ * Reject changes during collection so a partial codeword cannot mix
+ * frequencies. This is acquisition plumbing, not a blind band scan. */
+bool ft_phase_retune_peak(ft_phase_rx_t *s,unsigned peak_mhz,unsigned sync_pos)
+{
+    if(!s||!s->configured||s->locked>=0||s->ready>=0)return false;
+    unsigned tones=s->bank[0].tones;
+    if(sync_pos>=(tones==8u?7u:4u))return false;
+    unsigned k=(unsigned)ff_sync(tones,sync_pos+(tones==4u?1u:0u));
+    unsigned offset=(8000000u*k+s->length/2u)/s->length;
+    if(peak_mhz<offset)return false;
+    unsigned base=peak_mhz-offset;
+    ft_mode_t mode=tones==8u?FT_MODE_8:FT_MODE_4;
+    int32_t coef[8];
+    if(!ft_coefficients(mode,base,coef))return false;
+    return ft_phase_start(s,mode,base,s->energy_shift,s->soft_shift);
+}
+
 #ifdef FF_SELFTEST
 #include <assert.h>
 #include <stdio.h>
@@ -769,6 +789,28 @@ int main(void){
             ft_phase_gap(&rx);
             assert(rx.locked<0&&rx.ready<0);
         }
+    }
+    /* Retune using a known sync tone position at several frequencies. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        ft_phase_rx_t rx={0};
+        ft_mode_t mode=tones==8u?FT_MODE_8:FT_MODE_4;
+        assert(ft_phase_start(&rx,mode,1000000u,0,4));
+        for(unsigned base=450000u;base<=2450000u;base+=500000u){
+            for(unsigned p=0;p<(tones==8u?7u:4u);++p){
+                unsigned k=(unsigned)ff_sync(tones,p+(tones==4u?1u:0u));
+                unsigned peak=base+(8000000u*k+rx.length/2u)/rx.length;
+                int32_t expected[8];
+                assert(ft_coefficients(mode,base,expected));
+                assert(ft_phase_retune_peak(&rx,peak,p));
+                for(unsigned lane=0;lane<4;++lane)
+                    for(unsigned j=0;j<tones;++j)assert(rx.bank[lane].c[j]==expected[j]);
+                assert(rx.locked<0&&rx.ready<0);
+            }
+        }
+        assert(!ft_phase_retune_peak(&rx,0,0));
+        assert(!ft_phase_retune_peak(&rx,1000000u,7));
+        rx.locked=0;
+        assert(!ft_phase_retune_peak(&rx,1000000u,0));
     }
     assert(sizeof(ft_phase_rx_t)+500u<4u*sizeof(ft_pcm_stream_t));
     printf("FT four-phase acquisition state %zu bytes\\n",sizeof(ft_phase_rx_t));
