@@ -53,6 +53,24 @@ bool ft_free_text(const uint8_t payload[10],char out[14])
     for(unsigned j=0;j<14;++j)out[j]=decoded[j];
     return true;
 }
+/* Type 0.5 telemetry: 71 payload bits represented by 18 hexadecimal
+ * digits, with the high digit restricted to 0..7. */
+bool ft_telemetry(const uint8_t payload[10],char out[19])
+{
+    static const char hex[]="0123456789ABCDEF";
+    if(!payload||!out)return false;
+    unsigned type=0;
+    for(unsigned i=71;i<77;++i)type=(type<<1)|getbit(payload,i);
+    if(type!=40u)return false; /* n3=5, i3=0 */
+    unsigned bit=0;
+    for(unsigned j=0;j<18;++j){
+        unsigned v=0;
+        for(unsigned k=0;k<(j?4u:3u);++k)v=(v<<1)|getbit(payload,bit++);
+        out[j]=hex[v];
+    }
+    out[18]=0;
+    return true;
+}
 /* Max-log energy difference, not a calibrated likelihood. Fixed shared
  * scale over a frame should be chosen by the caller, not per symbol. */
 bool ft_soft_bits(const uint32_t *e,unsigned tones,unsigned shift,int8_t *out)
@@ -110,6 +128,15 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
     }
     uint8_t invalid[10]={255,255,255,255,255,255,255,255,254,0};char rejected[14];
     assert(!ft_free_text(invalid,rejected));
+    uint8_t telem[10]={0};char hexout[19];
+    setbit(telem,71,1);setbit(telem,73,1);
+    assert(ft_telemetry(telem,hexout)&&!strcmp(hexout,"000000000000000000"));
+    for(unsigned i=0;i<71;++i)setbit(telem,i,1);
+    assert(ft_telemetry(telem,hexout)&&!strcmp(hexout,"7FFFFFFFFFFFFFFFFF"));
+    for(unsigned i=0;i<71;++i)setbit(telem,i,i%2);
+    assert(ft_telemetry(telem,hexout));
+    assert(!strcmp(hexout,"2AAAAAAAAAAAAAAAAA"));
+    setbit(telem,76,1);assert(!ft_telemetry(telem,hexout));
     const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
     uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
