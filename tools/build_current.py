@@ -658,6 +658,7 @@ def main():
 	if args.modem_free:
 		run('python3', ROOT / 'tools/upgrade_signal_scope.py', tree, cwd=tree)
 		run('python3', ROOT / 'tools/integrate_rf_capture.py', tree, cwd=tree)
+		run('python3', ROOT / 'tools/integrate_dtmf_rx.py', tree, cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
