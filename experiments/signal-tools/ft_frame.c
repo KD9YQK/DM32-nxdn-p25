@@ -212,6 +212,46 @@ bool ft_correct_word(const int8_t soft[174],uint8_t out[22],unsigned budget)
         word[best/8]^=(uint8_t)(128u>>(best%8));
     }
 }
+/* Layered normalized min-sum: signed confidence is positive for bit 1.
+ * One signed message per check edge, one posterior per variable.
+ * No floating point, allocation or persistent storage. */
+bool ft_minsum_word(const int8_t soft[174],uint8_t out[22],unsigned rounds)
+{
+    if(!soft||!out||rounds>32u)return false;
+    int16_t posterior[174];
+    int8_t message[83][7]={0};
+    uint8_t word[22];
+    for(unsigned i=0;i<174;++i)posterior[i]=soft[i];
+    for(unsigned pass=0;;++pass){
+        for(unsigned i=0;i<22;++i)word[i]=0;
+        for(unsigned i=0;i<174;++i)
+            if(posterior[i]>0)word[i/8]|=(uint8_t)(128u>>(i%8));
+        if(!ft_syndrome(word)&&ft_check91(word)){
+            for(unsigned i=0;i<22;++i)out[i]=word[i];
+            return true;
+        }
+        if(pass>=rounds)return false;
+        for(unsigned r=0;r<83;++r){
+            int q[7];unsigned count=0;
+            for(;count<7&&ft_checks[r][count];++count){
+                unsigned v=ft_checks[r][count]-1u;
+                q[count]=posterior[v]-message[r][count];
+            }
+            for(unsigned j=0;j<count;++j){
+                unsigned mag=127,parity=0;
+                for(unsigned k=0;k<count;++k)if(k!=j){
+                    unsigned a=(unsigned)(q[k]<0?-q[k]:q[k]);
+                    if(a<mag)mag=a;
+                    parity^=q[k]>0;
+                }
+                int m=(int)(mag*3u/4u);
+                if(!parity)m=-m;
+                message[r][j]=(int8_t)m;
+                posterior[ft_checks[r][j]-1u]=(int16_t)(q[j]+m);
+            }
+        }
+    }
+}
 /* Decode a synchronized candidate with bounded correction. */
 ft_msg_kind ft_corrected_message(const ft_frame_t *s,char out[25],unsigned budget)
 {
@@ -338,6 +378,19 @@ int main(void){
         hard.soft[0]=-100;hard.soft[j]=-100;++paired;
     }
     assert(paired>100);
+    uint8_t corrected[22];
+    for(unsigned i=0;i<174;++i){
+        hard.soft[i]=1;
+        assert(ft_minsum_word(hard.soft,corrected,4));
+        assert(!ft_syndrome(corrected)&&ft_check91(corrected));
+        hard.soft[i]=-100;
+    }
+    assert(!ft_minsum_word(hard.soft,corrected,33));
+    for(unsigned i=0;i<22;++i)corrected[i]=0xa5;
+    hard.soft[0]=1;
+    assert(!ft_minsum_word(hard.soft,corrected,0));
+    for(unsigned i=0;i<22;++i)assert(corrected[i]==0xa5);
+    hard.soft[0]=-100;
     assert(ft_corrected_message(&hard,msg,33)==FT_MSG_INVALID);
     hard.pos=78;
     assert(ft_corrected_message(&hard,msg,2)==FT_MSG_INVALID);
