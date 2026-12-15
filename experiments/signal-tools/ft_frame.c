@@ -50,10 +50,51 @@ ff_result ff_feed(ft_frame_t *s,const uint32_t *energy)
     /* Candidate gate only. CRC and LDPC must validate the payload. */
     return s->used==174u && s->hits*4u>=s->total*3u?FF_READY:FF_REJECT;
 }
+/* Aligned PCM candidate pipeline. A gap invalidates the entire candidate:
+ * never concatenate symbols across dropped audio blocks. */
+#include "ft_tones.c"
+#include "ft_energy_scale.c"
+typedef struct {
+    ft_bank_t bank;
+    ft_frame_t frame;
+    uint8_t energy_shift;
+    bool active;
+} ft_candidate_t;
+
+bool ft_candidate_start(ft_candidate_t *s, ft_mode_t mode,
+                        const int32_t *coef, unsigned energy_shift,
+                        unsigned soft_shift)
+{
+    if(!s)return false;
+    s->active=false;
+    if((mode!=FT_MODE_8 && mode!=FT_MODE_4)||energy_shift>63)return false;
+    if(!ft_init(&s->bank,mode,coef) ||
+       !ff_start(&s->frame,s->bank.tones,soft_shift))return false;
+    s->energy_shift=(uint8_t)energy_shift;
+    s->active=true;
+    return true;
+}
+ff_result ft_candidate_feed(ft_candidate_t *s,int16_t pcm,bool gap)
+{
+    uint64_t raw[8];
+    uint32_t energy[8];
+    bool clipped;
+    if(!s||!s->active)return FF_REJECT;
+    if(gap){s->active=false;return FF_REJECT;}
+    if(!ft_feed(&s->bank,pcm,raw))return FF_MORE;
+    if(!ft_energy_scale(raw,energy,s->bank.tones,s->energy_shift,&clipped)||clipped){
+        s->active=false;return FF_REJECT;
+    }
+    ff_result r=ff_feed(&s->frame,energy);
+    if(r!=FF_MORE)s->active=false;
+    return r;
+}
+
 #ifdef FF_SELFTEST
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 static uint32_t rng=42;
 static uint32_t next(void){rng=rng*1664525u+1013904223u;return rng;}
 int main(void){
@@ -78,6 +119,32 @@ int main(void){
         for(unsigned i=0;i<174;++i)assert((s.soft[i]>0)==expected[i]);
         uint32_t e[8]={0};assert(ff_feed(&s,e)==FF_REJECT);++count;
         assert(ff_start(&s,tones,0));for(unsigned p=0;p<len;++p)assert(ff_feed(&s,e)==(p+1==len?FF_REJECT:FF_MORE));
+    }
+    /* Exercise the entire PCM-to-frame chain with aligned synthetic tones. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        ft_candidate_t c;
+        const double pi=3.141592653589793;
+        unsigned n=tones==8?1280:384,len=tones==8?79:105;
+        int32_t coef[8]={0};
+        for(unsigned k=0;k<tones;++k)coef[k]=(int32_t)lround(2*cos(2*pi*(1000.0+k*8000.0/n)/8000)*1048576);
+        ft_mode_t mode=tones==8?FT_MODE_8:FT_MODE_4;
+        assert(ft_candidate_start(&c,mode,coef,0,4));
+        for(unsigned p=0;p<len;++p){
+            int sync=ff_sync(tones,p);
+            unsigned k=sync>=0?(unsigned)sync:0;
+            for(unsigned i=0;i<n;++i){
+                int16_t x=(int16_t)lround(6000*sin(2*pi*(1000.0+k*8000.0/n)*i/8000));
+                assert(ft_candidate_feed(&c,x,false)==(p+1==len&&i+1==n?FF_READY:FF_MORE));
+            }
+        }
+        assert(c.frame.used==174);
+        for(unsigned i=0;i<174;++i)assert(c.frame.soft[i]<0);
+        assert(ft_candidate_feed(&c,0,false)==FF_REJECT);
+        assert(ft_candidate_start(&c,mode,coef,0,4));
+        assert(ft_candidate_feed(&c,0,false)==FF_MORE);
+        assert(ft_candidate_feed(&c,0,true)==FF_REJECT);
+        assert(ft_candidate_feed(&c,0,false)==FF_REJECT);
+        assert(!ft_candidate_start(&c,FT_MODE_2,coef,0,4));
     }
     printf("FT frame: %u valid and %u silent frames; %u soft-bit checks; state %zu bytes\n",count,count,count*174,sizeof(ft_frame_t));return 0;
 }
