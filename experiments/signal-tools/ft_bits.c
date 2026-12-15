@@ -82,6 +82,28 @@ bool ft_grid4(unsigned value,char out[5])
     out[0]=(char)('A'+value);out[4]=0;
     return true;
 }
+/* Standard 28-bit base callsign. Tokens and hashed calls are deliberately
+ * excluded: they need separate handling, not a fabricated callsign. */
+bool ft_basecall(uint32_t value,char out[7])
+{
+    const uint32_t offset=2063592u+4194304u;
+    static const char first[]=" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    static const char second[]="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    static const char tail[]=" ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if(!out||value<offset||value-offset>=37u*36u*10u*27u*27u*27u)return false;
+    value-=offset;
+    char call[7];call[6]=0;
+    for(unsigned i=6;i>3;--i){call[i-1]=tail[value%27u];value/=27u;}
+    call[2]=(char)('0'+value%10u);value/=10u;
+    call[1]=second[value%36u];value/=36u;
+    call[0]=first[value];
+    unsigned lo=call[0]==' '?1u:0u,hi=6;
+    while(hi>lo&&call[hi-1]==' ')--hi;
+    for(unsigned i=lo;i<hi;++i)if(call[i]==' ')return false;
+    for(unsigned i=lo;i<hi;++i)out[i-lo]=call[i];
+    out[hi-lo]=0;
+    return true;
+}
 /* Max-log energy difference, not a calibrated likelihood. Fixed shared
  * scale over a frame should be chosen by the caller, not per symbol. */
 bool ft_soft_bits(const uint32_t *e,unsigned tones,unsigned shift,int8_t *out)
@@ -158,6 +180,23 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
         }
     assert(!ft_grid4(32400,grid)&&!ft_grid4(32767,grid));
     assert(!ft_grid4(0,0));
+    const char *calls[]={"WG5EEK"," K1ABC","W9XYZ "," 2E0XX"};
+    const char *expected_calls[]={"WG5EEK","K1ABC","W9XYZ",0};
+    const char *a1=" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const char *a2="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const char *a3=" ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    char callout[7];
+    for(unsigned j=0;j<3;++j){
+        const char *s=calls[j];
+        uint32_t v=(uint32_t)(strchr(a1,s[0])-a1);
+        v=v*36u+(uint32_t)(strchr(a2,s[1])-a2);
+        v=v*10u+(uint32_t)(s[2]-'0');
+        for(unsigned k=3;k<6;++k)v=v*27u+(uint32_t)(strchr(a3,s[k])-a3);
+        assert(ft_basecall(v+2063592u+4194304u,callout));
+        assert(!strcmp(callout,expected_calls[j]));
+    }
+    assert(!ft_basecall(0,callout)&&!ft_basecall(2063592u,callout));
+    assert(!ft_basecall(0x0fffffffu,callout));
     const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
     uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
