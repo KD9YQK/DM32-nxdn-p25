@@ -40,10 +40,14 @@ def add_scope_shortcuts(tree, files):
     start = s.index('static void tools_select(uint16_t row, bool hold)\n{')
     end = s.index('static const ui_scr_def_t tools_screen', start)
     selection = s[start:end]
-    selection = replace(selection, 'switch (tools_row(row)) {',
-                        'switch (tools_row(row)) {\n'
+    # The final overlay may dispatch using a local tool ID or tools_row(row)
+    # directly. Hook the function entry, not the internal switch expression.
+    selection = replace(selection, 'static void tools_select(uint16_t row, bool hold)\n{',
+                        'static void tools_select(uint16_t row, bool hold)\n{\n'
                         '#if CONFIG_APRS_RX\n'
-                        '\tcase T_AUDIO_WATERFALL: ui_push(SCR_APRS_SCOPE, 0); break;\n'
+                        '\tif (tools_row(row) == T_AUDIO_WATERFALL) {\n'
+                        '\t\tui_push(SCR_APRS_SCOPE, 0);\n'
+                        '\t\treturn;\n\t}\n'
                         '#endif')
     files[p] = s[:start] + selection + s[end:]
 
