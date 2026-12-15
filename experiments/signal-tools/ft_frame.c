@@ -373,7 +373,7 @@ bool ft_candidate_start(ft_candidate_t *s, ft_mode_t mode,
 {
     if(!s)return false;
     s->active=false;
-    if((mode!=FT_MODE_8 && mode!=FT_MODE_4)||energy_shift>63)return false;
+    if((mode!=FT_MODE_8 && mode!=FT_MODE_4 && mode!=FT_MODE_2)||energy_shift>63)return false;
     if(!ft_init(&s->bank,mode,coef) ||
        !ff_start(&s->frame,s->bank.tones,soft_shift))return false;
     s->energy_shift=(uint8_t)energy_shift;
@@ -410,7 +410,7 @@ bool ft_pcm_stream_start(ft_pcm_stream_t *s,ft_mode_t mode,unsigned base_mhz,
                          unsigned energy_shift,unsigned soft_shift)
 {
     int32_t coef[8];
-    if(!s||(mode!=FT_MODE_8&&mode!=FT_MODE_4)||
+    if(!s||(mode!=FT_MODE_8&&mode!=FT_MODE_4&&mode!=FT_MODE_2)||
        energy_shift>63u||soft_shift>31u||
        !ft_coefficients(mode,base_mhz,coef))return false;
     if(!ft_init(&s->bank,mode,coef)||
@@ -455,7 +455,7 @@ bool ft_phase_start(ft_phase_rx_t *s,ft_mode_t mode,unsigned base_mhz,
     int32_t coef[8];
     if(!s)return false;
     s->configured=false;
-    if((mode!=FT_MODE_8&&mode!=FT_MODE_4)||energy_shift>63u||soft_shift>31u||
+    if((mode!=FT_MODE_8&&mode!=FT_MODE_4&&mode!=FT_MODE_2)||energy_shift>63u||soft_shift>31u||
        !ft_coefficients(mode,base_mhz,coef))return false;
     for(unsigned k=0;k<4;++k){
         if(!ft_init(&s->bank[k],mode,coef)||
@@ -666,6 +666,30 @@ static uint32_t rng=42;
 static uint32_t next(void){rng=rng*1664525u+1013904223u;return rng;}
 int main(void){
     const char *sync8="3140652",*sync4="0132102323103201";
+    /* FT2 uses the FT4 frame at twice its symbol rate (WSJT-X Improved
+     * FT2 specification and interoperable Decodium waveform).
+     * Verify the aligned PCM path, including all 105 symbols. */
+    {
+        ft_candidate_t rx;
+        int32_t coef[8];
+        assert(ft_coefficients(FT_MODE_2,1500000u,coef));
+        assert(ft_candidate_start(&rx,FT_MODE_2,coef,0,4));
+        double phase=0;
+        for(unsigned p=0;p<105u;++p){
+            int sync=ff_sync(4u,p);
+            unsigned tone=sync>=0?(unsigned)sync:0u;
+            double delta=6.283185307179586*(1500.0+tone*8000.0/192.0)/8000.0;
+            for(unsigned i=0;i<192u;++i){
+                int16_t pcm=(int16_t)lround(6000*sin(phase));
+                phase+=delta;
+                if(phase>6.283185307179586)phase-=6.283185307179586;
+                ff_result r=ft_candidate_feed(&rx,pcm,false);
+                assert(r==((p==104u&&i==191u)?FF_READY:FF_MORE));
+            }
+        }
+        assert(rx.frame.used==174u && rx.frame.hits==16u);
+        puts("FT2 aligned PCM: complete 105-symbol FT4-compatible frame collected");
+    }
     const unsigned map[]={0,1,3,2,5,6,4,7};
     unsigned count=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned trial=0;trial<128;++trial){
