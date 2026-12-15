@@ -626,10 +626,11 @@ typedef struct {
     uint8_t tones,energy_shift,soft_shift;
     bool collecting;
 } ft_auto_rx_t;
-bool ft_auto_start(ft_auto_rx_t *s,unsigned tones,unsigned energy_shift,unsigned soft_shift)
+bool ft_auto_start_mode(ft_auto_rx_t *s,ft_mode_t mode,unsigned energy_shift,unsigned soft_shift)
 {
-    if(!s||(tones!=4u&&tones!=8u)||energy_shift>63u||soft_shift>31u)return false;
-    s->tones=(uint8_t)tones;s->length=tones==8u?1280u:384u;
+    if(!s||(mode!=FT_MODE_8&&mode!=FT_MODE_4&&mode!=FT_MODE_2)||energy_shift>63u||soft_shift>31u)return false;
+    unsigned tones=mode==FT_MODE_8?8u:4u;
+    s->tones=(uint8_t)tones;s->length=mode==FT_MODE_8?1280u:mode==FT_MODE_4?384u:192u;
     s->energy_shift=(uint8_t)energy_shift;s->soft_shift=(uint8_t)soft_shift;
     s->collecting=false;
     for(unsigned k=0;k<4;++k){
@@ -639,16 +640,22 @@ bool ft_auto_start(ft_auto_rx_t *s,unsigned tones,unsigned energy_shift,unsigned
     }
     return true;
 }
+bool ft_auto_start(ft_auto_rx_t *s,unsigned tones,unsigned energy_shift,unsigned soft_shift)
+{
+    if(tones!=4u&&tones!=8u)return false;
+    return ft_auto_start_mode(s,tones==8u?FT_MODE_8:FT_MODE_4,energy_shift,soft_shift);
+}
 ff_result ft_auto_feed(ft_auto_rx_t *s,int16_t pcm)
 {
     if(!s||(s->tones!=4u&&s->tones!=8u))return FF_REJECT;
+    ft_mode_t mode=s->length==192u?FT_MODE_2:s->tones==8u?FT_MODE_8:FT_MODE_4;
     if(s->collecting){
         if(s->rx.ready<0){
             ff_result r=ft_phase_feed(&s->rx,pcm);
-            if(r==FF_REJECT)(void)ft_auto_start(s,s->tones,s->energy_shift,s->soft_shift);
+            if(r==FF_REJECT)(void)ft_auto_start_mode(s,mode,s->energy_shift,s->soft_shift);
             return r;
         }
-        (void)ft_auto_start(s,s->tones,s->energy_shift,s->soft_shift);
+        (void)ft_auto_start_mode(s,mode,s->energy_shift,s->soft_shift);
     }
     for(unsigned k=0;k<4;++k){
         if(s->delay[k]){--s->delay[k];continue;}
@@ -656,8 +663,15 @@ ff_result ft_auto_feed(ft_auto_rx_t *s,int16_t pcm)
         (void)ft_cross_feed(&s->cross[k],pcm,s->length,&peak);
         if(++s->tick[k]!=s->length)continue;
         s->tick[k]=0;
-        if(ft_freq_search_feed(&s->search[k],peak,&base)&&
-           ft_phase_acquired(&s->rx,s->tones==8u?FT_MODE_8:FT_MODE_4,
+        ft_freq_search_t *search=&s->search[k];
+        unsigned n=s->tones==8u?7u:4u;
+        if(search->used==n){
+            for(unsigned j=1;j<n;++j)search->peaks[j-1]=search->peaks[j];
+            --search->used;
+        }
+        search->peaks[search->used++]=peak;
+        if(search->used==n&&ft_sync_base_mode(mode,search->peaks,&base)&&
+           ft_phase_acquired(&s->rx,mode,
                              base,s->energy_shift,s->soft_shift)){
             s->collecting=true;break;
         }
@@ -697,6 +711,26 @@ int main(void){
         }
         assert(rx.frame.used==174u && rx.frame.hits==16u);
         puts("FT2 aligned PCM: complete 105-symbol FT4-compatible frame collected");
+        ft_auto_rx_t auto_rx;
+        assert(ft_auto_start_mode(&auto_rx,FT_MODE_2,0,4));
+        phase=0;
+        for(unsigned i=0;i<384u;++i)assert(ft_auto_feed(&auto_rx,0)==FF_MORE);
+        unsigned ready=0;
+        for(unsigned p=0;p<105u;++p){
+            int sync=ff_sync(4u,p);
+            unsigned tone=sync>=0?(unsigned)sync:0u;
+            double delta=6.283185307179586*(1500.0+tone*8000.0/192.0)/8000.0;
+            for(unsigned i=0;i<192u;++i){
+                int16_t pcm=(int16_t)lround(6000*sin(phase));
+                phase+=delta;
+                if(phase>6.283185307179586)phase-=6.283185307179586;
+                if(ft_auto_feed(&auto_rx,pcm)==FF_READY)++ready;
+            }
+        }
+        assert(ready==1u);
+        assert(auto_rx.rx.frame.used==174u);
+        puts("FT2 automatic acquisition: complete frame after silence");
+
     }
     const unsigned map[]={0,1,3,2,5,6,4,7};
     unsigned count=0;
