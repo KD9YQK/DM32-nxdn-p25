@@ -24,7 +24,7 @@ TESTS = {
 # These TUs are tested independently: the session includes several decoders,
 # and the smoke runtime intentionally defines libc/compiler helper names.
 EXTRA_TESTS = {'signal_session': 'ST_SELFTEST', 'ck803s_smoke_runtime': 'CK_SMOKE_SELFTEST',
-               'aprs_scope_fft': 'AF_SCOPE_SELFTEST', 'rf_scan_capture': 'RF_CAPTURE_SELFTEST', 'sstv_stream': 'SS36_SELFTEST'}
+               'aprs_scope_fft': 'AF_SCOPE_SELFTEST', 'rf_scan_capture': 'RF_CAPTURE_SELFTEST', 'sstv_stream': 'SS36_SELFTEST', 'sstv_preview': 'SP_SELFTEST'}
 
 def run(*args):
     subprocess.run([str(a) for a in args], check=True)
