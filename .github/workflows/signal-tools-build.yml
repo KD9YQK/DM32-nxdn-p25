@@ -19,7 +19,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Dependencies
         run: |
-          sudo apt-get update
+          # Only Ubuntu packages are needed; avoid unrelated third-party mirror failures.
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 update
           sudo apt-get install -y --no-install-recommends build-essential bison flex texinfo zlib1g-dev libgmp-dev libmpfr-dev libmpc-dev clang python3 nlohmann-json3-dev
       - name: Restore C-SKY toolchain
         id: toolchain
