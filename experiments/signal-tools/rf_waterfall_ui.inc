@@ -9,6 +9,7 @@ static uint32_t rf_ui_seq;
 static bool rf_ui_seen;
 static uint32_t rf_ui_first, rf_ui_step;
 static uint8_t rf_ui_bins;
+static bool rf_ui_full;
 static void rf_ui_enter(void)
 {
     rf_ui_next=rf_ui_count=0;
@@ -55,6 +56,8 @@ static bool rf_ui_key(const input_event_t *ev)
     if(!monitor_active()||m->restore_fault)return false;
     if(ev->action==ACT_DIGIT_1){
         radio_req_monitor_scan(RADIO_MONITOR_SPECTRUM);
+    }else if(ev->action==ACT_DIGIT_2){
+        rf_ui_full=!rf_ui_full;
     }else if(ev->action==ACT_SELECT){
         monitor_select(MS_PAUSE,false);
     }else if(ev->action==ACT_NAV_UP){
@@ -72,7 +75,7 @@ static void rf_ui_draw(void)
     const font_t *f=ui_layout.tiny;
     char line[40];sbuf_t b;
     gfx_clear(ui_col.bg);
-    int top=ui_draw_top(ui_view(),&ui_st,"RF waterfall",NULL)+2;
+    int top=ui_draw_top(ui_view(),&ui_st,rf_ui_full?"Full waterfall":"RF waterfall",NULL)+2;
     int w=gfx_width(), bottom=ui_layout.hint_y-f->h-2;
     if(!monitor_active()||m->restore_fault||m->spectrum_bins<2||m->spectrum_bins>64){
         rf_ui_enter();
@@ -84,7 +87,9 @@ static void rf_ui_draw(void)
         gfx_text(f,2,top,line,ui_col.fg);top+=f->h+2;
         int h=bottom-top;
         if(h>=32 && w>=64){
-            int trace=h/3,base=top+trace-1,water=top+trace+2,wh=bottom-water;
+            int trace=rf_ui_full?0:h/3,base=top+trace-1;
+            int water=rf_ui_full?top:top+trace+2,wh=bottom-water;
+            if(!rf_ui_full){
             gfx_hline(0,base,w,ui_col.line);
             for(unsigned bin=0;bin<m->spectrum_bins;++bin){
                 int x0=(int)bin*w/m->spectrum_bins,x1=(int)(bin+1u)*w/m->spectrum_bins;
@@ -93,6 +98,7 @@ static void rf_ui_draw(void)
                     int bh=(int)level*(trace-1)/15;
                     if(bh>0)gfx_fill(x0,base-bh,x1-x0,bh,ui_col.rx);
                 }
+            }
             }
             /* Coalesce adjacent bins of the same displayed color. The LCD
              * still receives a complete redraw, but fewer fill calls. */
@@ -118,7 +124,7 @@ static void rf_ui_draw(void)
             gfx_text(f,2,bottom,line,ui_col.dim);
         }
     }
-    ui_draw_bottom(&ui_st,"1 sweep  OK pause  Back");
+    ui_draw_bottom(&ui_st,"1 sweep  2 view  OK pause");
     ui_draw_banner(&ui_st);
 }
 static const ui_scr_def_t rf_waterfall_screen={
