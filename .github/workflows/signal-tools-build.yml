@@ -84,6 +84,28 @@ jobs:
           PY
           fi
           exit "$rc"
+      - name: Archive prepared source for offline local builds
+        if: always()
+        run: |
+          set -euo pipefail
+          T="$PWD/build/check-modem-free"
+          if [[ ! -f "$T/Makefile" ]]; then
+            echo "Prepared source not available"
+            exit 0
+          fi
+          mkdir -p build-check
+          tar -C "$T" --exclude='./.git' --exclude='./build' --exclude='./tests/host/out' --exclude='./toolchain' -czf build-check/dm32-prepared-source.tar.gz .
+          sha256sum build-check/dm32-prepared-source.tar.gz > build-check/dm32-prepared-source.sha256
+      - name: Retain prepared source for offline local builds
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dm32-prepared-source
+          path: |
+            build-check/dm32-prepared-source.tar.gz
+            build-check/dm32-prepared-source.sha256
+            build-check/modem-free.log
+          if-no-files-found: warn
       - name: Check candidate monitor and radio ownership regressions
         run: |
           set -euo pipefail
