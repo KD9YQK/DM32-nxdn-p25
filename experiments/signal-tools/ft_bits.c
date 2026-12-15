@@ -104,6 +104,35 @@ bool ft_basecall(uint32_t value,char out[7])
     out[hi-lo]=0;
     return true;
 }
+/* Decode the standard 15-bit grid/report field. For grid locators the
+ * separate reply bit represents an R prefix; for numeric reports it
+ * represents an R acknowledgement. Reserved report values are rejected.
+ * Maximum output: "R FN20" plus terminator. */
+bool ft_report15(unsigned value,bool reply,char out[7])
+{
+    if(!out||value>32767u)return false;
+    if(value<32400u){
+        if(reply){out[0]='R';out[1]=' ';return ft_grid4(value,out+2);}
+        return ft_grid4(value,out);
+    }
+    unsigned report=value-32400u;
+    if(report==0u)return false;
+    if(report==1u){out[0]=0;return true;}
+    if(report>=2u&&report<=4u){
+        const char *s=report==2u?"RRR":report==3u?"RR73":"73";
+        unsigned i=0;do{out[i]=s[i];}while(s[i++]);return true;
+    }
+    /* Wire report is SNR + 35; conventional range -30..+49. */
+    if(report<5u||report>84u)return false;
+    int snr=(int)report-35;
+    unsigned mag=(unsigned)(snr<0?-snr:snr),i=0;
+    if(reply)out[i++]='R';
+    out[i++]=snr<0?'-':'+';
+    out[i++]=(char)('0'+mag/10u);
+    out[i++]=(char)('0'+mag%10u);
+    out[i]=0;
+    return true;
+}
 /* Max-log energy difference, not a calibrated likelihood. Fixed shared
  * scale over a frame should be chosen by the caller, not per symbol. */
 bool ft_soft_bits(const uint32_t *e,unsigned tones,unsigned shift,int8_t *out)
@@ -204,6 +233,19 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
     assert(!ft_basecall(UINT32_MAX,callout));
     assert(!ft_basecall(6257895u,callout));
     assert(ft_basecall(6257896u,callout)&&!strcmp(callout,"00"));
+    char reportout[7];
+    assert(ft_report15(0,false,reportout)&&!strcmp(reportout,"AA00"));
+    assert(ft_report15(32399,true,reportout)&&!strcmp(reportout,"R RR99"));
+    assert(!ft_report15(32400,false,reportout));
+    assert(ft_report15(32401,false,reportout)&&!strcmp(reportout,""));
+    assert(ft_report15(32402,false,reportout)&&!strcmp(reportout,"RRR"));
+    assert(ft_report15(32403,false,reportout)&&!strcmp(reportout,"RR73"));
+    assert(ft_report15(32404,false,reportout)&&!strcmp(reportout,"73"));
+    assert(ft_report15(32405,false,reportout)&&!strcmp(reportout,"-30"));
+    assert(ft_report15(32435,true,reportout)&&!strcmp(reportout,"R+00"));
+    assert(ft_report15(32484,true,reportout)&&!strcmp(reportout,"R+49"));
+    assert(!ft_report15(32485,false,reportout));
+    assert(!ft_report15(32768,false,reportout));
     const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
     uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
