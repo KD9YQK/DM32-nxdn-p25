@@ -339,31 +339,112 @@ static uint8_t audio_hist[24][32]''')
          'SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC, SCR_FT2_RX};')
     edit(p,'[SCR_PAGING_NUMERIC] = &paging_numeric_screen,',
          '[SCR_PAGING_NUMERIC] = &paging_numeric_screen,\n\t[SCR_FT2_RX] = &ft2_rx_screen,')
-    # Verify the actual generated menu enumerates and selects the FT2 screen.
-    edit('tests/host/uiSignalToolsTest.c','int main(void)\n{',
-         '''static void ft2_menu_access_test(const sim_geom_t *screen)
+    # The VFO quick-context shortcut remains, but expose the same menu from
+    # the ordinary Tools list too. Append, keeping every existing row stable.
+    edit('core/ui/ui_menus.c','static const ui_scr_def_t tools_screen = {',
+         '''#if CONFIG_MONITOR_SCAN || CONFIG_CW
+static uint16_t pc_tools_count(void) { return tools_count() + 1u; }
+static void pc_tools_item(uint16_t row, ui_item_t *it)
 {
-    sim_reset(screen, SIM_MAP_K);
-    ui_push(SCR_SIGNAL_TOOLS, 0);
-    const ui_scr_def_t *tools = ui_scr[SCR_SIGNAL_TOOLS];
-    bool found = false;
+    if (row < tools_count()) { tools_item(row, it); return; }
+    if (row == tools_count()) {
+        str_copy(it->label, sizeof it->label, TR(SIGNAL_TOOLS_TITLE, "Signal tools"));
+        item_num(it, row + 1u);
+    }
+}
+static void pc_tools_select(uint16_t row, bool hold)
+{
+    if (row < tools_count()) tools_select(row, hold);
+    else if (row == tools_count()) ui_push(SCR_SIGNAL_TOOLS, 0);
+}
+#endif
+static const ui_scr_def_t tools_screen = {''')
+    edit('core/ui/ui_menus.c','.count = tools_count, .item = tools_item, .select = tools_select,',
+         '''#if CONFIG_MONITOR_SCAN || CONFIG_CW
+    .count = pc_tools_count, .item = pc_tools_item, .select = pc_tools_select,
+#else
+    .count = tools_count, .item = tools_item, .select = tools_select,
+#endif''')
+    # Reuse the existing APRS-owned iMet telemetry screen. It already
+    # enforces RX-only FM on 400.15-406 MHz and reports valid GPS/PTU data.
+    # Do not add another capture owner or modify its receive restrictions.
+    edit('core/ui/ui_menus.c','static const ui_scr_def_t signal_tools_screen = {',
+         '''#if CONFIG_APRS_RX
+static uint16_t pc_signal_count(void) { return signal_tools_count() + 1u; }
+static void pc_signal_item(uint16_t row, ui_item_t *it)
+{
+    if (row < signal_tools_count()) signal_tools_item(row, it);
+    else if (row == signal_tools_count())
+        str_copy(it->label, sizeof it->label, "iMet radiosonde");
+}
+static void pc_signal_select(uint16_t row, bool hold)
+{
+    if (row < signal_tools_count()) signal_tools_select(row, hold);
+    else if (row == signal_tools_count()) ui_push(SCR_APRS_SONDE, 0);
+}
+#endif
+static const ui_scr_def_t signal_tools_screen = {''')
+    edit('core/ui/ui_menus.c','.count = signal_tools_count, .item = signal_tools_item,\n\t.select = signal_tools_select,',
+         '''#if CONFIG_APRS_RX
+    .count = pc_signal_count, .item = pc_signal_item, .select = pc_signal_select,
+#else
+    .count = signal_tools_count, .item = signal_tools_item, .select = signal_tools_select,
+#endif'''.replace('#if CONFIG_APRS_RX','\n#if CONFIG_APRS_RX',1))
+    # Test the ordinary Tools entry and every existing decoder selection.
+    # Enter each screen from a fresh simulator so no receiver state leaks.
+    edit('tests/host/uiSignalToolsTest.c','int main(void)\n{',
+         '''static bool select_named_tool(ui_scr_t screen, const char *label)
+{
+    const ui_scr_def_t *tools = ui_scr[screen];
     for (uint16_t i = 0; i < tools->count(); ++i) {
         ui_item_t item = {0};
         tools->item(i, &item);
-        if (strcmp(item.label, "FT2 receive") != 0) continue;
-        found = true;
+        if (strcmp(item.label, label) != 0) continue;
         tools->select(i, false);
-        CHECK(run("expect:screen=ft2_rx"));
-        CHECK(sim_rec.tx_count == 0);
-        break;
+        return true;
     }
-    CHECK(found);
+    return false;
+}
+
+static void pc_menu_access_test(const sim_geom_t *screen)
+{
+    static const struct { const char *label, *expect; } entries[] = {
+        {"Frequency Scan", "expect:screen=monitor-scan"},
+        {"Morse", "expect:screen=morse"},
+        {"DTMF receive", "expect:screen=dtmf_rx"},
+        {"RTTY receive", "expect:screen=rtty_rx"},
+        {"PSK31 (experimental)", "expect:screen=psk_rx"},
+        {"SSTV Robot36", "expect:screen=vis_rx"},
+        {"FT8 receive", "expect:screen=ft8_rx"},
+        {"FT4 receive", "expect:screen=ft4_rx"},
+        {"Audio waterfall", "expect:screen=audio_fft"},
+        {"POCSAG alpha", "expect:screen=paging_alpha"},
+        {"POCSAG numeric", "expect:screen=paging_numeric"},
+        {"FT2 receive", "expect:screen=ft2_rx"},
+#if CONFIG_APRS_RX
+        {"iMet radiosonde", "expect:screen=aprs-sonde"},
+#endif
+    };
+    for (unsigned n=0; n<sizeof entries/sizeof entries[0]; ++n) {
+        sim_reset(screen, SIM_MAP_K);
+        ui_push(SCR_TOOLS, 0);
+        bool found = select_named_tool(SCR_TOOLS, "Signal tools");
+        CHECK(found);
+        if (!found || !run("expect:screen=signal-tools")) continue;
+        found = select_named_tool(SCR_SIGNAL_TOOLS, entries[n].label);
+        CHECK(found);
+        if (!found || !run(entries[n].expect)) continue;
+        CHECK(sim_rec.tx_count == 0);
+        CHECK(run("back expect:screen=signal-tools"));
+        CHECK(sim_rec.tx_count == 0);
+    }
+    puts("Signal Tools menu reachability and Back tested");
 }
 
 int main(void)
 {''')
     edit('tests/host/uiSignalToolsTest.c','signal_tools_access_test(screen);',
-         'signal_tools_access_test(screen);\n\tft2_menu_access_test(screen);')
+         'signal_tools_access_test(screen);\n\tpc_menu_access_test(screen);')
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 
