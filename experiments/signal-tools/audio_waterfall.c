@@ -62,6 +62,44 @@ bool aw_feed(aw_t *s, int16_t pcm)
     aw_append(s);
     return true;
 }
+/* Compact native radio adapter: FFT scratch and one packed row only.
+ * LCD owns its history; do not duplicate it inside radio-view snapshots.
+ * Sequence counts rows modulo 256. Zero row marks discontinuity. */
+typedef struct {
+    af_fft_t fft;
+    uint8_t row[32],pending[32],seq;
+    uint16_t samples;
+    uint8_t blocks;
+} aw_live_t;
+void aw_live_reset(aw_live_t *s)
+{
+    __builtin_memset(s,0,sizeof *s);
+}
+void aw_live_gap(aw_live_t *s)
+{
+    s->samples=s->blocks=0;
+    __builtin_memset(s->row,0,sizeof s->row);
+    __builtin_memset(s->pending,0,sizeof s->pending);
+    ++s->seq;
+}
+bool aw_live_feed(aw_live_t *s,int16_t pcm)
+{
+    unsigned i=s->samples,gain=i<128u?i:255u-i;
+    s->fft.re[i]=(int16_t)((int32_t)pcm*(int32_t)gain/127);
+    s->fft.im[i]=0;
+    if(++s->samples<AF_N)return false;
+    s->samples=0;af_transform(&s->fft);
+    for(unsigned b=0;b<64u;++b){
+        uint32_t p=af_power(&s->fft,2u*b+1u),q=af_power(&s->fft,2u*b+2u);
+        unsigned l=aw_level(p>q?p:q),shift=(b&1u)*4u;
+        uint8_t *v=&s->pending[b/2u];
+        if(l>((*v>>shift)&15u))*v=(uint8_t)((*v&~(15u<<shift))|(l<<shift));
+    }
+    if(++s->blocks<AW_BLOCKS)return false;
+    __builtin_memcpy(s->row,s->pending,sizeof s->row);
+    __builtin_memset(s->pending,0,sizeof s->pending);
+    s->blocks=0;++s->seq;return true;
+}
 #ifdef AW_SELFTEST
 #include <assert.h>
 #include <math.h>
@@ -96,6 +134,23 @@ int main(void)
     for(unsigned b=0;b<WF_BINS;++b) assert(wf_pixel(&s.view,0,b)==0);
     for(unsigned n=0;n<AW_BLOCKS;++n) block(&s,0,0,n==AW_BLOCKS-1u);
     assert(wf_pixel(&s.view,0,39)==1 && wf_pixel(&s.view,1,39)==0);
+    /* The native row publisher must match the original history exactly. */
+    aw_live_t live;aw_live_reset(&live);aw_reset(&s);
+    for(unsigned k=1;k<=128;++k){
+        for(unsigned j=0;j<AF_N*AW_BLOCKS;++j){
+            int16_t x=(int16_t)lround(24000*cos(6.283185307179586*k*j/AF_N));
+            bool a=aw_feed(&s,x),b=aw_live_feed(&live,x);
+            assert(a==b);
+            if(a)for(unsigned bin=0;bin<64u;++bin)
+                assert(wf_pixel(&s.view,0,bin)==((live.row[bin/2u]>>((bin&1u)*4u))&15u));
+        }
+    }
+    assert(live.seq==128u);
+    for(unsigned i=0;i<300u;++i){aw_feed(&s,1234);aw_live_feed(&live,1234);}
+    aw_gap(&s);aw_live_gap(&live);
+    assert(live.seq==129u&&!live.samples&&!live.blocks);
+    for(unsigned i=0;i<32u;++i)assert(!live.row[i]&&!live.pending[i]);
+    assert(sizeof(aw_live_t)+900u<sizeof(aw_t));
     printf("Audio waterfall: 128 tone bins, peak pooling, silence, gap and rollover tests passed; state %zu B\n",sizeof s);
     return 0;
 }
