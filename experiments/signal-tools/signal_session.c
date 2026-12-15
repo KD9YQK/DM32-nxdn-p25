@@ -7,19 +7,32 @@
 #include "rtty_rx.c"
 #include "psk31_rx.c"
 #include "sstv_vis.c"
-#include "pocsag_pcm.c"
+#include "pocsag_auto.c"
 #include "ft_frame.c"
 #include "sstv_stream.c"
 #include "sstv_mailbox.c"
-typedef enum { ST_OFF, ST_WATERFALL, ST_DTMF, ST_RTTY, ST_PSK31, ST_VIS, ST_POCSAG, ST_FT8, ST_FT4, ST_SSTV } st_mode;
+typedef enum { ST_OFF, ST_WATERFALL, ST_DTMF, ST_RTTY, ST_PSK31, ST_VIS, ST_POCSAG, ST_FT8, ST_FT4, ST_SSTV, ST_POCSAG_AUTO } st_mode;
 typedef enum { ST_AF, ST_DISCRIMINATOR } st_route;
 typedef void (*st_event)(void *ctx, st_mode mode, uint32_t value, const ps_event_t *paging);
-typedef union { aw_t aw; dtmf_rx_t dtmf; rt_t rtty; psk_t psk; vis_t vis; pc_rx_t paging; ft_candidate_t ft; struct { ss36_t stream; vis_t vis; bool armed; } sstv; } st_workspace;
+typedef union { aw_t aw; dtmf_rx_t dtmf; rt_t rtty; psk_t psk; vis_t vis; pc_rx_t paging; pa_t auto_page; ft_candidate_t ft; struct { ss36_t stream; vis_t vis; bool armed; } sstv; } st_workspace;
 static st_workspace st;
 static st_mode active;
 static unsigned rate;
 static bool reversed;
 static sm_mail_t sstv_mail;
+/* Automatic paging uses timestamped discriminator blocks, not AF. */
+bool st_paging_start(bool numeric)
+{
+    __builtin_memset(&st,0,sizeof st);pa_reset(&st.auto_page,numeric);
+    active=ST_POCSAG_AUTO;rate=0;reversed=numeric;return true;
+}
+bool st_paging_block(st_route route,unsigned sample_rate,const int16_t *pcm,
+                     unsigned n,uint32_t first_us,bool gap,pm_emit_t emit,void *ctx)
+{
+    if(active!=ST_POCSAG_AUTO||!emit)return false;
+    if(route!=ST_DISCRIMINATOR||sample_rate!=8000){pa_gap(&st.auto_page,emit,ctx);return false;}
+    return pa_block(&st.auto_page,pcm,n,first_us,gap,emit,ctx);
+}
 const sm_mail_t *st_sstv_view(void){return active==ST_SSTV?&sstv_mail:0;}
 /* FT candidates require an externally acquired frequency and symbol boundary. */
 bool st_ft_start(st_mode mode,const int32_t *coef,unsigned energy_shift,unsigned soft_shift)
@@ -48,13 +61,14 @@ void st_gap(void)
 {
     if(active==ST_WATERFALL)aw_gap(&st.aw);
     else if(active==ST_FT8||active==ST_FT4){st.ft.active=false;st.ft.frame.used=0;}
+    else if(active==ST_POCSAG_AUTO)pa_reset(&st.auto_page,reversed);
     else st_start(active,rate,reversed);
 }
 /* Samples are contiguous 8 kHz signed mono PCM. Wrong route or rate rejects
  * entire block; resets partial data to prevent accidental cross-route decode. */
 bool st_feed(st_route route,unsigned sample_rate,const int16_t *pcm,size_t n,st_event emit,void *ctx)
 {
-    if(active==ST_OFF || !emit || (!pcm && n))return false;
+    if(active==ST_OFF || active==ST_POCSAG_AUTO || !emit || (!pcm && n))return false;
     if(sample_rate!=8000 || route!=(active==ST_POCSAG?ST_DISCRIMINATOR:ST_AF)){st_gap();return false;}
     for(size_t i=0;i<n;++i){int v=-1;ps_event_t e;
         switch(active){
@@ -89,6 +103,8 @@ uint8_t st_pixel(unsigned age,unsigned bin){return active==ST_WATERFALL?wf_pixel
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+static unsigned page_events;
+static void page_event(void *ctx,const pm_t *m){(void)ctx;assert(m->damaged&&m->numeric);++page_events;}
 static unsigned events;static uint32_t last;
 static void event(void *ctx,st_mode mode,uint32_t value,const ps_event_t *p){(void)ctx;assert(mode==active);assert(!p);++events;last=value;}
 int main(void){int16_t pcm[1024]={0};
@@ -121,6 +137,18 @@ int main(void){int16_t pcm[1024]={0};
     st.sstv.armed=true;
     assert(!st_feed(ST_DISCRIMINATOR,8000,pcm,1,event,0));
     assert(!st.sstv.armed&&st_sstv_view()->generation==generation+1);
+    assert(st_paging_start(true));assert(st.auto_page.message.numeric);
+    assert(!st_feed(ST_DISCRIMINATOR,8000,pcm,1,event,0));
+    assert(st_paging_block(ST_DISCRIMINATOR,8000,pcm,1,1000,false,page_event,0));
+    ps_event_t addr={.kind=PS_ADDRESS,.data=123};
+    pm_event(&st.auto_page.message,&addr,page_event,0);
+    assert(!st_paging_block(ST_AF,8000,pcm,1,1125,false,page_event,0));
+    assert(page_events==1&&!st.auto_page.locked&&!st.auto_page.have_time);
+    assert(st_paging_block(ST_DISCRIMINATOR,8000,pcm,1,1250,false,page_event,0));
+    pm_event(&st.auto_page.message,&addr,page_event,0);
+    assert(st_paging_block(ST_DISCRIMINATOR,8000,pcm,0,1375,true,page_event,0));
+    assert(page_events==2&&!st.auto_page.have_time);
+    st_gap();assert(st.auto_page.message.numeric);
     assert(st_start(ST_OFF,0,false));assert(!st_sstv_view());assert(!st_feed(ST_AF,8000,pcm,1,event,0));
     printf("Session tests passed; shared workspace %zu bytes, sum of standalone states %zu bytes\n",sizeof st,sizeof(aw_t)+sizeof(dtmf_rx_t)+sizeof(rt_t)+sizeof(psk_t)+sizeof(vis_t)+sizeof(pc_rx_t));return 0;}
 #endif
