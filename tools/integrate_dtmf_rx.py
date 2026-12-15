@@ -297,6 +297,93 @@ static uint16_t signal_tools_count(void)''')
          '\t\t\t\t\t}\n'
          '\t\t\t\t\tbreak;\n'
          '\t\t\t\tcase 5: case 6:')
+    # Activate the audio FFT application. History belongs to the UI.
+    edit('core/radio/radio.h','CW_RX_FT8_START, CW_RX_FT4_START\n',
+         'CW_RX_FT8_START, CW_RX_FT4_START, CW_RX_AUDIO_FFT_START\n')
+    edit('core/radio/radio_task.c','action <= CW_RX_FT4_START',
+         'action <= CW_RX_AUDIO_FFT_START')
+    edit('core/radio/radio_sm.c','case CW_RX_FT4_START:\n\tcase CW_RX_RF_START:',
+         'case CW_RX_FT4_START:\n\tcase CW_RX_AUDIO_FFT_START:\n\tcase CW_RX_RF_START:')
+    edit('core/radio/radio_sm.c','(uint8_t)control == CW_RX_FT4_START ? 6 : 0;',
+         '(uint8_t)control == CW_RX_FT4_START ? 6 : (uint8_t)control == CW_RX_AUDIO_FFT_START ? 7 : 0;')
+    edit('core/ui/ui_nav.h','SCR_FT8_RX, SCR_FT4_RX,',
+         'SCR_FT8_RX, SCR_FT4_RX, SCR_AUDIO_FFT,')
+    edit('core/ui/ui_menus.c','#undef PC_DATA_SCREEN',
+         '''#undef PC_DATA_SCREEN
+static uint8_t audio_hist[24][32], audio_next, audio_count, audio_seq;
+static void audio_fft_enter(void)
+{
+    memset(audio_hist, 0, sizeof audio_hist);
+    audio_next = audio_count = 0;
+    audio_seq = ui_view()->cw.audio_fft_seq;
+    radio_req_cw(CW_RX_AUDIO_FFT_START, 0, 0);
+}
+static bool audio_fft_key(const input_event_t *ev)
+{
+    return data_rx_key(ev, 7, CW_RX_AUDIO_FFT_START);
+}
+static void audio_fft_draw(void)
+{
+    const radio_view_t *v = ui_view();
+    if (v->cw.data_rx == 7) {
+        unsigned delta = (uint8_t)(v->cw.audio_fft_seq - audio_seq);
+        if (delta) {
+            unsigned rows = delta > 24u ? 24u : delta;
+            for (unsigned i=0; i<rows; ++i) {
+                if (i+1u == rows) memcpy(audio_hist[audio_next], v->cw.audio_fft_row, 32);
+                else memset(audio_hist[audio_next], 0, 32);
+                audio_next = (uint8_t)((audio_next+1u)%24u);
+                if (audio_count<24u) ++audio_count;
+            }
+            audio_seq = v->cw.audio_fft_seq;
+        }
+    }
+    gfx_clear(ui_col.bg);
+    int top = ui_draw_top(v, &ui_st, "Audio waterfall", NULL)+2;
+    const font_t *f = ui_layout.tiny;
+    gfx_text(f, 2, top, v->cw.refused ? "FM capture unavailable" :
+        v->cw.active && v->cw.data_rx==7 ? "0 - 4 kHz  Relative level" : "Stopped", ui_col.fg);
+    top += f->h+3;
+    int w=gfx_width(), h=ui_layout.hint_y-top-2;
+    if (w>0 && h>0) {
+        for (unsigned y=0; y<audio_count; ++y) {
+            const uint8_t *row=audio_hist[(audio_next+23u-y)%24u];
+            int y0=top+(int)y*h/24, y1=top+(int)(y+1u)*h/24;
+            if(y1<=y0)continue;
+            unsigned start=0, prev=row[0]&15u;
+            for(unsigned x=1;x<=64u;++x){
+                unsigned next=x<64u?(row[x/2u]>>((x&1u)*4u))&15u:16u;
+                if(next==prev)continue;
+                int x0=(int)start*w/64, x1=(int)x*w/64;
+                /* RGB565 thermal ramp: black, blue, cyan, yellow, red. */
+                unsigned r=prev>7u?(prev-7u)*31u/8u:0u;
+                unsigned g=prev>8u?(15u-prev)*63u/7u:prev*63u/8u;
+                unsigned b=prev<8u?prev*31u/7u:(15u-prev)*31u/7u;
+                uint16_t color=(uint16_t)((r<<11)|(g<<5)|b);
+                if(x1>x0)gfx_fill(x0,y0,x1-x0,y1-y0,color);
+                start=x;prev=next;
+            }
+        }
+    }
+    ui_draw_bottom(&ui_st, "OK start/stop  Back");
+    ui_draw_banner(&ui_st);
+}
+static const ui_scr_def_t audio_fft_screen={
+    .name="audio_fft", .flags=SF_FIELD, .draw=audio_fft_draw,
+    .key=audio_fft_key, .enter=audio_fft_enter, .leave=data_rx_stop,
+};''')
+    edit('core/ui/ui_menus.c','(CONFIG_CW ? 7u : 0u)',
+         '(CONFIG_CW ? 8u : 0u)')
+    p=tree/'core/ui/ui_menus.c'
+    if files[p].count('signal_tools_count() - 6u')!=4:
+        raise RuntimeError('Audio FFT menu offset mismatch')
+    files[p]=files[p].replace('signal_tools_count() - 6u','signal_tools_count() - 7u')
+    edit('core/ui/ui_menus.c','"FT8 receive", "FT4 receive"};',
+         '"FT8 receive", "FT4 receive", "Audio waterfall"};')
+    edit('core/ui/ui_menus.c','SCR_FT8_RX, SCR_FT4_RX};',
+         'SCR_FT8_RX, SCR_FT4_RX, SCR_AUDIO_FFT};')
+    edit('core/ui/ui_menus.c','[SCR_FT4_RX] = &ft4_rx_screen,',
+         '[SCR_FT4_RX] = &ft4_rx_screen,\n\t[SCR_AUDIO_FFT] = &audio_fft_screen,')
     for p, content in files.items():
         p.write_text(content)
     print('Modem-free: DTMF/RTTY/PSK31/SSTV VIS share existing FM audio session')
