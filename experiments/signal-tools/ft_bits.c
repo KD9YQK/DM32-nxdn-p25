@@ -180,14 +180,15 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
         }
     assert(!ft_grid4(32400,grid)&&!ft_grid4(32767,grid));
     assert(!ft_grid4(0,0));
-    const char *calls[]={"WG5EEK"," K1ABC","W9XYZ "," 2E0XX"};
-    const char *expected_calls[]={"WG5EEK","K1ABC","W9XYZ",0};
+    const char *calls[]={"WG5EEK"," K1ABC"," W9XYZ","2E0XX "," N0A  "};
+    const char *expected_calls[]={"WG5EEK","K1ABC","W9XYZ","2E0XX","N0A"};
     const char *a1=" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const char *a2="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const char *a3=" ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     char callout[7];
-    for(unsigned j=0;j<3;++j){
+    for(unsigned j=0;j<sizeof calls/sizeof calls[0];++j){
         const char *s=calls[j];
+        assert(s[2]>='0'&&s[2]<='9');
         uint32_t v=(uint32_t)(strchr(a1,s[0])-a1);
         v=v*36u+(uint32_t)(strchr(a2,s[1])-a2);
         v=v*10u+(uint32_t)(s[2]-'0');
