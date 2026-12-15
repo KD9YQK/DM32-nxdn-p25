@@ -178,25 +178,12 @@ static uint16_t signal_tools_count(void)''')
          '[SCR_MORSE] = &morse_screen,\n\t[SCR_DTMF_RX] = &dtmf_rx_screen,\n\t[SCR_RTTY_RX] = &rtty_rx_screen,\n\t[SCR_PSK_RX] = &psk_rx_screen,\n\t[SCR_VIS_RX] = &vis_rx_screen,')
     from integrate_sstv_image import integrate_sstv_image
     integrate_sstv_image(tree, files)
-    # Prepare a private FT implementation with its types extracted for the
-    # shared radio-state union. Keep this generated code opt-in until
-    # native audio scheduling and stack budgets are validated.
-    ft_types = []
+    # Generate private FT source, not yet connected to the radio task.
     ft_impl = []
-    for name, macro in (('ft_bits','FT_BITS_SELFTEST'), ('ft_tones','FT_SELFTEST'),
-                        ('ft_energy_scale','FT_ENERGY_SELFTEST'), ('ft_frame','FF_SELFTEST')):
+    for name in ('ft_bits','ft_tones','ft_energy_scale','ft_frame'):
         src = (ROOT/'experiments/signal-tools'/f'{name}.c').read_text()
-        # All test sections follow the production implementation.
         src = re.split(r'^#ifdef [A-Z0-9_]*SELFTEST', src, maxsplit=1, flags=re.M)[0]
-        src = re.sub(r'^#include "[^"]+"\s*
-        p.write_text(content)
-    print('Modem-free: DTMF/RTTY/PSK31/SSTV VIS share existing FM audio session')
-
-if __name__ == '__main__':
-    integrate(Path(sys.argv[1]).resolve())
-, '', src, flags=re.M)
-        # Prefix every declared function/type and macro, including private
-        # helpers, while leaving local variables and standard C untouched.
+        src = re.sub(r'^#include "[^"]+"\s*$', '', src, flags=re.M)
         ft_impl.append(src)
     joined = '\n'.join(ft_impl)
     names = set(re.findall(r'^(?:static\s+)?(?:bool|void|unsigned|int|int32_t|uint32_t|ft_msg_kind|ff_result)\s+(\w+)\s*\(', joined, re.M))
@@ -209,15 +196,7 @@ if __name__ == '__main__':
     required = ('pc_ft_ft_phase_rx_t','pc_ft_ft_frame_t','pc_ft_ft_bank_t')
     if not all(any(t.endswith(n+';') for t in ft_types) for n in required):
         raise RuntimeError('FT generated type extraction failed')
-    # Array dimensions in extracted types are literal in the current source.
-    # Retain any compile-time macros needed by the types.
-    macros = '\n'.join(re.findall(r'^#define pc_ft_.*
-        p.write_text(content)
-    print('Modem-free: DTMF/RTTY/PSK31/SSTV VIS share existing FM audio session')
-
-if __name__ == '__main__':
-    integrate(Path(sys.argv[1]).resolve())
-, joined, re.M))
+    macros = '\n'.join(re.findall(r'^#define pc_ft_.*$', joined, re.M))
     files[tree/'core/radio/pc_ft_types.h'] = (
         '#ifndef PC_FT_TYPES_H\n#define PC_FT_TYPES_H\n#include <stdint.h>\n#include <stdbool.h>\n'
         +macros+'\n'+'\n'.join(ft_types)+'\n#endif\n')
