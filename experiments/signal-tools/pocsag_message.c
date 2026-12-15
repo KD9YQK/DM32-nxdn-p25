@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Explicit alphanumeric POCSAG assembly, 7-bit characters LSB first across
- * 20-bit payload words. Caller selects alpha interpretation; function bits
+/* Explicit POCSAG assembly, 7-bit alpha or 4-bit numeric characters LSB first
+ * across 20-bit payload words (ITU-R M.584-2). Caller selects interpretation; function bits
  * alone are not a reliable indication of message encoding. RX only.
  * A bad word or sync loss closes the message as incomplete, not as valid text.
  */
@@ -9,7 +9,7 @@ enum { PM_MAX = 80 };
 typedef struct {
     uint32_t capcode;
     uint8_t function, length, partial, bits;
-    bool active, truncated, damaged;
+    bool active, truncated, damaged, numeric;
     char text[PM_MAX+1];
 } pm_t;
 typedef void (*pm_emit_t)(void *, const pm_t *);
@@ -17,8 +17,14 @@ static void pm_finish(pm_t *m, bool damaged, pm_emit_t emit, void *ctx)
 {
     if(!m->active)return;
     m->damaged |= damaged;
+    if(m->numeric)while(m->length && m->text[m->length-1u]==32)m->text[--m->length]=0;
     if(emit)emit(ctx,m);
     m->active=false;
+}
+bool pm_set_numeric(pm_t *m,bool numeric)
+{
+    if(!m||m->active)return false;
+    m->numeric=numeric;return true;
 }
 void pm_gap(pm_t *m,pm_emit_t emit,void *ctx){pm_finish(m,true,emit,ctx);}
 void pm_event(pm_t *m,const ps_event_t *e,pm_emit_t emit,void *ctx)
@@ -26,18 +32,21 @@ void pm_event(pm_t *m,const ps_event_t *e,pm_emit_t emit,void *ctx)
     switch(e->kind){
     case PS_ADDRESS:
         pm_finish(m,false,emit,ctx);
-        *m=(pm_t){0};m->active=true;m->capcode=e->data;m->function=e->function;
+        *m=(pm_t){.numeric=m->numeric};m->active=true;m->capcode=e->data;m->function=e->function;
         break;
     case PS_MESSAGE:
         if(!m->active)break;
         for(int i=19;i>=0;--i){
             m->partial|=(uint8_t)(((e->data>>i)&1u)<<m->bits++);
-            if(m->bits!=7)continue;
+            if(m->bits!=(m->numeric?4u:7u))continue;
             unsigned c=m->partial;m->bits=m->partial=0;
-            /* NUL and EOT are padding/control, not printable text. */
-            if(c==0||c==4)continue;
-            if(c==10||c==13)c=' ';
-            if(c<32||c>126)c='?';
+            if(m->numeric)c=(unsigned char)"0123456789*U -)("[c];
+            else {
+                /* NUL and EOT are padding/control, not printable text. */
+                if(c==0||c==4)continue;
+                if(c==10||c==13)c=' ';
+                if(c<32||c>126)c='?';
+            }
             if(m->length<PM_MAX){m->text[m->length++]=(char)c;m->text[m->length]=0;}
             else m->truncated=true;
         }
@@ -69,5 +78,21 @@ int main(void){pm_t m={0};event(&m,PS_MESSAGE,0xfffff,0);assert(!calls);
     for(unsigned i=0;i<3;++i)append(enc(0x100000u|words[i])^(i==1?0x81u:0));
     for(unsigned i=4;i<16;++i)append(PS_IDLE);
     unsigned cases=0,rates[]={512,1200,2400};for(unsigned r=0;r<3;++r)for(unsigned inv=0;inv<2;++inv){pc_rx_t rx;assert(pc_reset(&rx,rates[r],0,700));m=(pm_t){0};calls=0;uint32_t rng=7;for(uint32_t t=0;t/8000u<n;t+=rates[r]){rng=rng*1664525u+1013904223u;int16_t x=(int16_t)(((stream[t/8000u]^inv)?8000:-8000)+(int)(rng>>16)%601-300);ps_event_t e;if(pc_feed(&rx,x,&e)!=PS_NONE)pm_event(&m,&e,got,0);}assert(calls==1&&!last.damaged&&!last.truncated&&last.capcode==(0x12345u<<3)&&!strcmp(last.text,txt));++cases;}
-    printf("POCSAG alpha: boundaries, overflow, gap and %u PCM streams passed; message state %zu B\n",cases,sizeof m);return 0;}
+    /* Independent numeric packing using ITU bit order and all 16 symbols.
+     * Use numeric codes directly rather than the receiver's lookup table. */
+    m=(pm_t){0};calls=0;assert(pm_set_numeric(&m,true));
+    event(&m,PS_ADDRESS,7,0);assert(!pm_set_numeric(&m,false));
+    for(unsigned j=0;j<20;j+=5){uint32_t w=0;for(unsigned k=0;k<5;++k){unsigned d=j+k<16?j+k:12;for(unsigned b=0;b<4;++b)w=(w<<1)|((d>>b)&1u);}event(&m,PS_MESSAGE,w,0);}
+    event(&m,PS_IDLE_WORD,0,0);assert(calls==1&&last.numeric&&!strcmp(last.text,"0123456789*U -)("));
+    event(&m,PS_ADDRESS,8,0);event(&m,PS_MESSAGE,0,0);event(&m,PS_IDLE_WORD,0,0);assert(calls==2&&last.numeric&&!strcmp(last.text,"00000"));
+    assert(pm_set_numeric(&m,false));event(&m,PS_ADDRESS,9,3);message(&m,"TEST");event(&m,PS_IDLE_WORD,0,0);assert(calls==3&&!last.numeric&&!strcmp(last.text,"TEST"));
+    /* Numeric PCM: two words, a periodic sync in between, BCH correction. */
+    n=0;for(unsigned i=0;i<576;++i)stream[n++]=i&1u;
+    append(PS_SYNC);for(unsigned i=0;i<14;++i)append(PS_IDLE);
+    append(enc((0x12345u<<2)|0u));
+    uint32_t first=0,second=0;for(unsigned i=0;i<5;++i)for(unsigned b=0;b<4;++b){first=(first<<1)|((i>>b)&1u);second=(second<<1)|(((i+5u)>>b)&1u);}
+    append(enc(0x100000u|first));append(PS_SYNC);append(enc(0x100000u|second)^0x81u);for(unsigned i=1;i<16;++i)append(PS_IDLE);
+    unsigned numeric_cases=0;
+    for(unsigned r=0;r<3;++r)for(unsigned inv=0;inv<2;++inv){pc_rx_t rx;assert(pc_reset(&rx,rates[r],0,700));m=(pm_t){0};assert(pm_set_numeric(&m,true));calls=0;uint32_t rng=7;for(uint32_t t=0;t/8000u<n;t+=rates[r]){rng=rng*1664525u+1013904223u;int16_t x=(int16_t)(((stream[t/8000u]^inv)?8000:-8000)+(int)(rng>>16)%601-300);ps_event_t e;if(pc_feed(&rx,x,&e)!=PS_NONE)pm_event(&m,&e,got,0);}assert(calls==1&&!last.damaged&&!last.truncated&&last.numeric&&last.capcode==((0x12345u<<3)|7u)&&!strcmp(last.text,"0123456789"));++numeric_cases;}
+    printf("POCSAG alpha/numeric: %u alpha + %u numeric PCM streams, all numeric symbols, batch continuity and format selection passed; state %zu B\n",cases,numeric_cases,sizeof m);return 0;}
 #endif
