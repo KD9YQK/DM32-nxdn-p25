@@ -202,6 +202,33 @@ static uint16_t signal_tools_count(void)''')
         +macros+'\n'+'\n'.join(ft_types)+'\n#endif\n')
     files[tree/'core/radio/pc_ft_impl.inc'] = (
         '#include "radio/pc_ft_types.h"\n'+type_rx.sub('',joined))
+    # Native FT8/FT4 uses the same mutually exclusive FM capture session.
+    # Start at a fixed 1 kHz audio base; automatic timing is independent.
+    # Compile-time check the shared state without enabling menu entry yet.
+    edit('core/radio/radio_sm.h',
+         'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; };',
+         'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; pc_ft_ft_phase_rx_t ft_rx; };')
+    p = tree/'core/radio/radio_sm.h'
+    files[p] = '#include "radio/pc_ft_types.h"\n' + files[p]
+    edit('core/radio/radio_sm.c', '#include "radio/pc_sstv_radio.inc"',
+         '#include "radio/pc_sstv_radio.inc"\n#include "radio/pc_ft_impl.inc"')
+    edit('core/radio/radio_sm.c',
+         'if (sm->view.cw.data_rx == 4) pc_sm_mail_reset(&sm->view.cw.sstv_rows);',
+         'if (sm->view.cw.data_rx == 4) pc_sm_mail_reset(&sm->view.cw.sstv_rows);\n'
+         '\tif (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6)\n'
+         '\t\t(void)pc_ft_ft_phase_start(&sm->ft_rx, sm->view.cw.data_rx == 5 ? pc_ft_FT_MODE_8 : pc_ft_FT_MODE_4, 1000000u, 0, 4);')
+    edit('core/radio/radio_sm.c',
+         '\t\t\t\tcase 3: d = pc_rx_psk31_feed(&sm->data_detector.psk, samples[i]); break;',
+         '\t\t\t\tcase 3: d = pc_rx_psk31_feed(&sm->data_detector.psk, samples[i]); break;\n'
+         '\t\t\t\tcase 5: case 6:\n'
+         '\t\t\t\t\tif (pc_ft_ft_phase_feed(&sm->ft_rx, samples[i]) == pc_ft_FF_READY) {\n'
+         '\t\t\t\t\t\tchar msg[25];\n'
+         '\t\t\t\t\t\tif (pc_ft_ft_adaptive_message(&sm->ft_rx.frame, msg, 12) != pc_ft_FT_MSG_INVALID) {\n'
+         '\t\t\t\t\t\t\tfor (unsigned j = 0; j < sizeof msg && msg[j]; ++j) cw_receive_char(sm, msg[j]);\n'
+         '\t\t\t\t\t\t\tcw_receive_char(sm, 32);\n'
+         '\t\t\t\t\t\t}\n'
+         '\t\t\t\t\t}\n'
+         '\t\t\t\t\tbreak;')
     for p, content in files.items():
         p.write_text(content)
     print('Modem-free: DTMF/RTTY/PSK31/SSTV VIS share existing FM audio session')
