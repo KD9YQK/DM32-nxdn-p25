@@ -28,6 +28,25 @@ bool wf_spectrum(const wf_t *w, unsigned width, unsigned height,
     return true;
 }
 
+/* Combined view: spectrum above history, with a shared horizontal scale.
+ * Palette mapping reserves index 8 for the spectrum trace. No framebuffer
+ * or persistent state is allocated here. Caller serializes the snapshot. */
+typedef struct { wf_fill_t fill; void *ctx; unsigned top; } wf_combined_ctx;
+static void wf_combined_history(void *ctx,unsigned x,unsigned y,unsigned w,unsigned h,uint8_t p)
+{
+    wf_combined_ctx *v=ctx;
+    v->fill(v->ctx,x,y+v->top,w,h,wf_display_level(p));
+}
+bool wf_combined(const wf_t *w,unsigned width,unsigned height,unsigned spectrum_height,
+                 wf_fill_t fill,void *ctx)
+{
+    if(!w||!fill||!width||width>320||height>320||
+       !spectrum_height||spectrum_height>=height)return false;
+    wf_combined_ctx v={fill,ctx,spectrum_height};
+    if(!wf_spectrum(w,width,spectrum_height,fill,ctx))return false;
+    return wf_render(w,width,height-spectrum_height,wf_combined_history,&v);
+}
+
 #ifdef WF_SPECTRUM_SELFTEST
 #include <assert.h>
 #include <stdio.h>
@@ -66,6 +85,19 @@ int main(void)
     assert(wf_display_level(0)==0 && wf_display_level(1)==1 && wf_display_level(15)==7);
     assert(!wf_spectrum(&s,0,80,fill,NULL));
     assert(!wf_spectrum(&s,240,321,fill,NULL));
+    W=240;H=128;
+    memset(screen,255,sizeof screen);
+    assert(wf_combined(&s,W,H,32,fill,NULL));
+    for(unsigned y=0;y<H;++y)for(unsigned x=0;x<W;++x){
+        unsigned b=((x+1u)*WF_BINS-1u)/W;
+        uint8_t p=wf_pixel(&s,0,b);
+        unsigned h=p?1u+((unsigned)p-1u)*31u/14u:0;
+        uint8_t expected=y<32?(!h||y<32-h?0:y==32-h?8:wf_display_level(p)):
+            wf_display_level(wf_pixel(&s,((y-32+1u)*WF_ROWS-1u)/96u,b));
+        assert(screen[y][x]==expected);
+    }
+    assert(!wf_combined(&s,W,H,0,fill,NULL));
+    assert(!wf_combined(&s,W,H,H,fill,NULL));
     printf("spectrum tests passed; state %zu bytes\n",sizeof s);
     return 0;
 }
