@@ -20,6 +20,15 @@ static st_mode active;
 static unsigned rate;
 static bool reversed;
 static sm_mail_t sstv_mail;
+/* Task-owned last validated FT message; UI copies the snapshot rather
+ * than accessing the live frame. Sequence changes only on valid decode. */
+typedef struct { uint32_t seq; ft_msg_kind kind; char text[25]; } st_ft_view_t;
+static st_ft_view_t ft_view;
+bool st_ft_view_copy(st_ft_view_t *out)
+{
+    if(!out||(active!=ST_FT8_AUTO&&active!=ST_FT4_AUTO)||!ft_view.kind)return false;
+    *out=ft_view;return true;
+}
 /* Automatic paging uses timestamped discriminator blocks, not AF. */
 bool st_paging_configure(bool numeric,int16_t center,unsigned hysteresis)
 {
@@ -58,6 +67,7 @@ bool st_ft_auto_start(st_mode mode,unsigned base_mhz,unsigned energy_shift,unsig
     if(!ft_coefficients(m,base_mhz,coef))return false;
     __builtin_memset(&st,0,sizeof st);
     if(!ft_phase_start(&st.phase,m,base_mhz,energy_shift,soft_shift))return false;
+    __builtin_memset(&ft_view,0,sizeof ft_view);
     active=mode;rate=0;reversed=false;return true;
 }
 ft_msg_kind st_ft_auto_message(char out[25],unsigned rounds)
@@ -118,7 +128,15 @@ bool st_feed(st_route route,unsigned sample_rate,const int16_t *pcm,size_t n,st_
             }
             break;
         case ST_FT8_AUTO:case ST_FT4_AUTO:
-            if(ft_phase_feed(&st.phase,pcm[i])==FF_READY)v=174;
+            if(ft_phase_feed(&st.phase,pcm[i])==FF_READY){
+                char decoded[25]={0};
+                ft_msg_kind kind=ft_adaptive_message(&st.phase.frame,decoded,12);
+                if(kind!=FT_MSG_INVALID){
+                    __builtin_memcpy(ft_view.text,decoded,sizeof decoded);
+                    ft_view.kind=kind;++ft_view.seq;
+                    v=174;
+                }
+            }
             break;
         case ST_FT8:case ST_FT4:
             if(st.ft.active){ff_result result=ft_candidate_feed(&st.ft,pcm[i],false);if(result==FF_READY)v=174;else if(result==FF_REJECT)st.ft.frame.used=0;}
@@ -178,9 +196,18 @@ int main(void){int16_t pcm[1024]={0};
     for(unsigned i=0;i<1280&&!events;++i){int16_t z=0;assert(st_feed(ST_AF,8000,&z,1,event,0));}
     assert(events==1&&last==174);
     assert(st_ft_auto_message(msg,12)==FT_MSG_TEXT);
+    st_ft_view_t view;
+    assert(st_ft_view_copy(&view)&&view.seq==1&&view.kind==FT_MSG_TEXT);
+    assert(!__builtin_strcmp(view.text,"             "));
+    {int16_t z=0;assert(st_feed(ST_AF,8000,&z,1,event,0));}
+    assert(st_ft_auto_message(msg,12)==FT_MSG_INVALID);
+    assert(st_ft_view_copy(&view)&&view.seq==1);
     assert(!st_feed(ST_DISCRIMINATOR,8000,pcm,1,event,0));
     assert(st_ft_auto_message(msg,12)==FT_MSG_INVALID);
     assert(st.phase.locked<0&&st.phase.ready<0);
+    assert(st_ft_view_copy(&view)&&view.seq==1);
+    assert(st_ft_auto_start(ST_FT4_AUTO,1000000u,0,4));
+    assert(!st_ft_view_copy(&view));
     assert(st_start(ST_SSTV,0,false));assert(st_sstv_view()&&!st_sstv_view()->seq);
     assert((void *)&st.sstv.stream==(void *)&st.sstv.vis);
     ss36_reset(&st.sstv.stream);st.sstv.armed=true;
