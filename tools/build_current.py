@@ -681,8 +681,35 @@ def main():
 		# Host limit rejection must follow the advertised capacity.
 		sat_test = tree / 'tests/host/satelliteStoreTest.c'
 		sat_source = sat_test.read_text()
-		sat_source = sat_source.replace('put16(begin + 1, 11u);', 'put16(begin + 1, SATELLITE_STORE_MAX_RECORDS + 1u);')
+		sat_source = sat_source.replace('put16(begin + 1, 11);', 'put16(begin + 1, SATELLITE_STORE_MAX_RECORDS + 1u);')
 		sat_source = sat_source.replace('put16(begin + 3, 11u * 144u);', 'put16(begin + 3, (SATELLITE_STORE_MAX_RECORDS + 1u) * 144u);')
+		sat_source = sat_source.replace('int main(void)\n{', '''
+static void test_expanded_inventory(void)
+{
+    sim_flash_create(FLASH_SIZE, &map);
+    CHECK(storage_init());
+    static uint8_t data[SATELLITE_STORE_MAX_RECORDS * TEST_RECORD_MAX];
+    uint16_t length=0;
+    for(unsigned i=0;i<SATELLITE_STORE_MAX_RECORDS;++i)
+        length += make_record(data+length, 30000u+i,
+            "012345678901234567890123456789012345678901234567",
+            "26315.50000000");
+    CHECK(install(data,length,SATELLITE_STORE_MAX_RECORDS,false,false,false));
+    sim_flash_power_on();
+    CHECK(storage_init());
+    CHECK(satellite_store_count()==SATELLITE_STORE_MAX_RECORDS);
+    for(unsigned i=0;i<SATELLITE_STORE_MAX_RECORDS;++i){
+        satellite_record_t record;
+        CHECK(satellite_store_get(i,&record));
+        CHECK(record.catalog_id==30000u+i && record.name_length==48u);
+    }
+    CHECK(sim_flash_violations()==0);
+}
+
+int main(void)
+{''')
+		sat_source = sat_source.replace('\ttest_first_install_recovery();',
+			'\ttest_first_install_recovery();\n\ttest_expanded_inventory();')
 		sat_test.write_text(sat_source)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
