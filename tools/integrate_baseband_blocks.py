@@ -119,6 +119,33 @@ static inline bool hal_baseband_paging_ready(const hal_baseband_t *b)
 
 #endif
 ''')
+    # Generate the paging implementation from the tested decoder chain.
+    # Compile in a private translation unit namespace before enabling ownership.
+    import re
+    root=Path(__file__).resolve().parents[1]/'experiments/signal-tools'
+    src='\n'.join(re.split(r'^#ifdef [A-Z0-9_]*SELFTEST',
+                 (root/(name+'.c')).read_text(),maxsplit=1,flags=re.M)[0]
+                 for name in ('pocsag_bch','pocsag_frame','pocsag_pcm','pocsag_message','pocsag_auto'))
+    src=re.sub(r'^#include "[^"]+"\s*$', '',src,flags=re.M)
+    names=re.compile(r'\b(?:ps_|pc_|pm_|pa_|PS_|PC_|PM_|PA_)[A-Za-z0-9_]+\b')
+    src=names.sub(lambda m:'paging_'+m.group(),src)
+    type_rx=re.compile(r'^(?:typedef (?:struct|enum)\s*\{[^}]*\}\s+\w+;|typedef void \(\*\w+\)[^;]+;|enum\s*\{[^}]*\};)',re.M)
+    types='\n'.join(m.group() for m in type_rx.finditer(src))
+    edits[tree/'core/radio/pc_paging_types.h']=(
+        '#ifndef PC_PAGING_TYPES_H\n#define PC_PAGING_TYPES_H\n#include <stdint.h>\n#include <stdbool.h>\n'
+        +types+'\n#endif\n')
+    edits[tree/'core/radio/pc_paging_impl.inc']=(
+        '#include "radio/pc_paging_types.h"\n'+type_rx.sub('',src))
+    # Keep decoder and its published view distinct. The decoder shares
+    # the existing audio workspace; no additional live audio buffer.
+    p=tree/'core/radio/radio_sm.h'
+    edits[p]='#include "radio/pc_paging_types.h"\n'+p.read_text()
+    edit('core/radio/radio_sm.h','pc_aw_aw_live_t audio_fft; };',
+         'pc_aw_aw_live_t audio_fft; paging_pa_t paging_rx; };')
+    p=tree/'core/radio/radio.h'
+    edits[p]='#include "radio/pc_paging_types.h"\n'+p.read_text()
+    edit('core/radio/radio.h','uint8_t audio_fft_row[32], audio_fft_seq;',
+         'uint8_t audio_fft_row[32], audio_fft_seq;\n\t\tpaging_pa_view_t paging;')
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 
