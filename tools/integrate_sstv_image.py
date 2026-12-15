@@ -110,10 +110,19 @@ static void vis_rx_draw(void)
             if (!pc_sp_row(&pc_sstv_ui.preview, y, row)) continue;
             int y0 = top + (int)y*ph/pc_SP_H, y1 = top + (int)(y+1u)*ph/pc_SP_H;
             if (y1 <= y0) continue;
-            for (unsigned x = 0; x < pc_SP_W; ++x) {
-                int x0 = left+(int)x*pw/pc_SP_W, x1 = left+(int)(x+1u)*pw/pc_SP_W;
-                unsigned c = (row[x/2u] >> ((x&1u)*4u)) & 15u;
-                if (x1>x0) gfx_fill(x0,y0,x1-x0,y1-y0,pc_sp_color(c));
+            /* Merge identical palette colors into horizontal runs, without
+             * another image buffer or any change to the preview raster. */
+            unsigned start = 0;
+            unsigned prev = row[0] & 15u;
+            for (unsigned x = 1; x <= pc_SP_W; ++x) {
+                unsigned next = x < pc_SP_W ?
+                    (row[x/2u] >> ((x&1u)*4u)) & 15u : 16u;
+                if (next == prev) continue;
+                int x0 = left+(int)start*pw/pc_SP_W;
+                int x1 = left+(int)x*pw/pc_SP_W;
+                if (x1>x0) gfx_fill(x0,y0,x1-x0,y1-y0,pc_sp_color(prev));
+                start = x;
+                prev = next;
             }
         }
     }
