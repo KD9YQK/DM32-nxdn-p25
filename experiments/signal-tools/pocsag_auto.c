@@ -9,16 +9,28 @@ typedef struct {
     uint32_t next_us;
     uint8_t locked; /* 0 = search, 1..3 = 512/1200/2400 */
     bool have_time;
+    int16_t center;
+    uint16_t hysteresis;
 } pa_t;
 static const unsigned pa_rates[3]={512,1200,2400};
 static void pa_search(pa_t *s)
 {
-    for(unsigned i=0;i<3;++i)pc_reset(&s->rx[i],pa_rates[i],0,700);
+    for(unsigned i=0;i<3;++i)pc_reset(&s->rx[i],pa_rates[i],s->center,s->hysteresis);
     s->locked=0;
+}
+/* Configure discriminator calibration without changing baud acquisition.
+ * The caller must configure before receiving, not mid-message. */
+bool pa_configure(pa_t *s,bool numeric,int16_t center,unsigned hysteresis)
+{
+    if(!s||!hysteresis||hysteresis>32767u)return false;
+    *s=(pa_t){0};
+    s->center=center;s->hysteresis=(uint16_t)hysteresis;
+    pm_set_numeric(&s->message,numeric);pa_search(s);
+    return true;
 }
 void pa_reset(pa_t *s,bool numeric)
 {
-    *s=(pa_t){0};pm_set_numeric(&s->message,numeric);pa_search(s);
+    (void)pa_configure(s,numeric,0,700);
 }
 void pa_gap(pa_t *s,pm_emit_t emit,void *ctx)
 {
@@ -68,6 +80,25 @@ int main(void){
         assert(s.locked==r+1u&&calls==1&&last.capcode==(0x12345u<<3)&&!last.damaged&&!strcmp(last.text,txt));
         ps_event_t addr={.kind=PS_ADDRESS,.data=1};pm_event(&s.message,&addr,got,0);assert(pa_block(&s,pcm,1,stamp+32000u,false,got,0));assert(calls==2&&last.damaged&&!s.locked);
         pm_event(&s.message,&addr,got,0);assert(pa_block(&s,pcm,1,stamp+32125u,true,got,0));assert(calls==3&&last.damaged&&!s.locked);++cases;
+    }
+    /* Verify nonzero discriminator bias and calibration retention on gaps. */
+    for(unsigned r=0;r<3;++r)for(unsigned inv=0;inv<2;++inv){
+        pa_t s;calls=0;assert(pa_configure(&s,false,12000,500));
+        uint32_t stamp=0,t=0;int16_t pcm[64];
+        while(t/8000u<nb){
+            unsigned n=0;
+            while(n<64&&t/8000u<nb){
+                pcm[n++]=(int16_t)(12000+((bits[t/8000u]^inv)?3000:-3000));
+                t+=pa_rates[r];
+            }
+            assert(pa_block(&s,pcm,n,stamp,false,got,0));stamp+=n*125u;
+        }
+        assert(s.locked==r+1u&&calls==1&&!strcmp(last.text,txt));
+        pa_gap(&s,got,0);
+        for(unsigned i=0;i<3;++i)assert(s.rx[i].center==12000&&s.rx[i].hysteresis==500);
+        assert(!pa_configure(&s,false,0,0));
+        assert(!pa_configure(&s,false,0,32768));
+        ++cases;
     }
     printf("POCSAG auto: %u streams, baud selection, timestamp wrap, gap and loss recovery; state %zu B\n",cases,sizeof(pa_t));return 0;
 }
