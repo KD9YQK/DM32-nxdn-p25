@@ -16,6 +16,20 @@ bool ft_check91(const uint8_t p[12])
     unsigned got=0;for(unsigned i=77;i<91;++i)got=(got<<1)|getbit(p,i);
     return got==ft_crc77(p);
 }
+/* Extract a CRC-verified information word after LDPC correction.
+ * FT4 whitening is removed only after checking the transmitted CRC.
+ * This is not an LDPC decoder or a message unpacker. */
+bool ft_payload77(const uint8_t info[12], bool ft4, uint8_t payload[10])
+{
+    static const uint8_t whitening[10]={
+        0x4a,0x5e,0x89,0xb4,0xb0,0x8a,0x79,0x55,0xbe,0x28
+    };
+    if(!info||!payload||!ft_check91(info))return false;
+    for(unsigned i=0;i<10;++i)
+        payload[i]=(uint8_t)(info[i]^(ft4?whitening[i]:0u));
+    payload[9]&=0xf8u;
+    return true;
+}
 /* Max-log energy difference, not a calibrated likelihood. Fixed shared
  * scale over a frame should be chosen by the caller, not per symbol. */
 bool ft_soft_bits(const uint32_t *e,unsigned tones,unsigned shift,int8_t *out)
@@ -41,6 +55,21 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
     for(unsigned n=0;n<256;++n){memset(p,0,sizeof p);for(unsigned i=0;i<77;++i){rng=rng*1664525u+1013904223u;setbit(p,i,rng>>31);}unsigned r=ft_crc77(p);assert(r==reference(p));for(unsigned i=0;i<14;++i)setbit(p,77+i,(r>>(13-i))&1u);assert(ft_check91(p));++cases;
         for(unsigned i=0;i<91;++i){p[i/8]^=128u>>(i%8);assert(!ft_check91(p));p[i/8]^=128u>>(i%8);++cases;}
         p[11]^=31;assert(ft_check91(p));}
+    /* Known FT4 whitening vector: a zero payload becomes the mask.
+     * CRC is computed on the whitened information word. */
+    uint8_t info[12]={0x4a,0x5e,0x89,0xb4,0xb0,0x8a,0x79,0x55,0xbe,0x28};
+    uint8_t payload[10];
+    unsigned crc=ft_crc77(info);
+    for(unsigned i=0;i<14;++i)setbit(info,77+i,(crc>>(13-i))&1u);
+    assert(ft_payload77(info,true,payload));
+    for(unsigned i=0;i<10;++i)assert(payload[i]==0);
+    assert(ft_payload77(info,false,payload));
+    for(unsigned i=0;i<9;++i)assert(payload[i]==info[i]);
+    assert(payload[9]==(info[9]&0xf8u));
+    info[0]^=128;
+    memset(payload,0xa5,sizeof payload);
+    assert(!ft_payload77(info,true,payload));
+    for(unsigned i=0;i<10;++i)assert(payload[i]==0xa5);
     const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
     uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
