@@ -96,7 +96,10 @@ jobs:
         run: |
           set -euo pipefail
           T="$PWD/build/check-modem-free"
-          python3 "$T/tools/release.py" --board dm32 --version "signal-tools-${GITHUB_SHA:0:8}" --bin "$T/build/dm32/rfoundry_dm32.bin" --out "$PWD/build-check/experimental-package" --git "$GITHUB_SHA" --features "" --toolchain "$(toolchain/bin/csky-elf-gcc --version | head -n1)"
+          cp "$T/signal-tools-build-config.txt" build-check/modem-free.config
+          features=$(python3 -c 'import sys; print(",".join(x.split("=")[0] for x in open(sys.argv[1]).read().split() if x.endswith("=y")))' "$T/signal-tools-build-config.txt")
+          test -n "$features"
+          python3 "$T/tools/release.py" --board dm32 --version "signal-tools-${GITHUB_SHA:0:8}" --bin "$T/build/dm32/rfoundry_dm32.bin" --out "$PWD/build-check/experimental-package" --git "$GITHUB_SHA" --features "$features" --toolchain "$(toolchain/bin/csky-elf-gcc --version | head -n1)"
           printf '%s\n' 'Experimental modem-free DM32 image; host regressions passed, physical radio testing pending. Codec not included. Not an automatic update or public release.' > build-check/experimental-package/README.txt
       - name: Retain logs and unvalidated build artifacts
         if: always()
