@@ -57,6 +57,36 @@ ff_result ff_feed(ft_frame_t *s,const uint32_t *energy)
     /* Candidate gate only. CRC and LDPC must validate the payload. */
     return s->used==174u && s->hits*4u>=s->total*3u?FF_READY:FF_REJECT;
 }
+/* Streaming search for the initial Costas synchronization sequence.
+ * Input consists of symbol energies at a hypothesized timing/frequency.
+ * Retains only seven tone decisions, with 255 representing ties/silence.
+ * A hit proposes a candidate; subsequent sync, LDPC and CRC must validate it. */
+typedef struct { uint8_t history[7],used,tones; } ft_sync_search_t;
+bool ft_sync_search_start(ft_sync_search_t *s,unsigned tones)
+{
+    if(!s||(tones!=4u&&tones!=8u))return false;
+    s->used=0;s->tones=(uint8_t)tones;return true;
+}
+bool ft_sync_search_feed(ft_sync_search_t *s,const uint32_t *e)
+{
+    if(!s||!e||(s->tones!=4u&&s->tones!=8u))return false;
+    unsigned length=s->tones==8u?7u:4u;
+    unsigned winner=255u;uint32_t best=0;
+    for(unsigned k=0;k<s->tones;++k){
+        if(e[k]>best){best=e[k];winner=k;}
+        else if(e[k]==best)winner=255u;
+    }
+    if(s->used==length){
+        for(unsigned k=1;k<length;++k)s->history[k-1]=s->history[k];
+        --s->used;
+    }
+    s->history[s->used++]=(uint8_t)winner;
+    if(s->used<length)return false;
+    unsigned hits=0;
+    for(unsigned k=0;k<length;++k)
+        if(s->history[k]==(unsigned)ff_sync(s->tones,k+(s->tones==4u?1u:0u)))++hits;
+    return hits==length;
+}
 /* FT8/FT4 protocol parity-check matrix (one-based indices, zero padding).
  * Protocol constants sourced from kgoba/ft8_lib, ft8/constants.c.
  * A syndrome of zero is necessary, not sufficient: CRC also required. */
@@ -421,6 +451,26 @@ int main(void){
     hard.pos=78;
     assert(ft_corrected_message(&hard,msg,2)==FT_MSG_INVALID);
     assert(ft_hard_message(&hard,msg)==FT_MSG_INVALID);
+    /* Search the initial sync pattern after unrelated symbols and silence. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        ft_sync_search_t search;
+        assert(ft_sync_search_start(&search,tones));
+        uint32_t e[8]={0};
+        for(unsigned j=0;j<20;++j)assert(!ft_sync_search_feed(&search,e));
+        unsigned length=tones==8u?7u:4u;
+        for(unsigned j=0;j<length;++j){
+            unsigned k=(unsigned)ff_sync(tones,j+(tones==4u?1u:0u));
+            memset(e,0,sizeof e);e[k]=10000;
+            assert(ft_sync_search_feed(&search,e)==(j+1u==length));
+        }
+        assert(ft_sync_search_start(&search,tones));
+        for(unsigned j=0;j<length;++j){
+            unsigned k=(unsigned)ff_sync(tones,j+(tones==4u?1u:0u));
+            memset(e,0,sizeof e);e[k]=10000;
+            if(j==1u)e[(k+1u)%tones]=10000;
+            assert(!ft_sync_search_feed(&search,e));
+        }
+    }
     /* Exhaust every possible number of initial sync errors and check that
      * early rejection is equivalent to the final synchronization gate. */
     for(unsigned tones=4;tones<=8;tones*=2){
