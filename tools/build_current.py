@@ -813,6 +813,14 @@ int main(void)
 	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *lto_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)
+	if args.modem_free:
+		# Query the exact same make configuration used for the binary, not
+		# the upstream default Full preset.
+		config = out('make', '-s', 'BOARD=dm32', 'CROSS=' + args.cross,
+		             'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *lto_options,
+		             *(f'CONFIG_{name}={value}' for name, value in options.items()),
+		             *dstar_options, *p25_phase2_options, 'print-config', cwd=tree)
+		(tree / 'signal-tools-build-config.txt').write_text(config + '\n')
 
 
 if __name__ == '__main__':
