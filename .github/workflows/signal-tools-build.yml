@@ -35,6 +35,8 @@ jobs:
         run: |
           sh tools/bootstrap_toolchain.sh
           sh tools/bootstrap_newlib.sh
+      - name: Check integration scripts before building
+        run: python3 -m py_compile tools/build_current.py tools/upgrade_signal_scope.py tools/integrate_rf_capture.py tools/integrate_rf_display.py tools/integrate_dtmf_rx.py
       - name: Prototype regression checks
         run: python3 experiments/signal-tools/check_all.py --cross "$PWD/toolchain/bin/csky-elf-gcc"
       - name: Compile normal and modem-free Full images
