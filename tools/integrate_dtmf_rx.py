@@ -176,6 +176,8 @@ static uint16_t signal_tools_count(void)''')
          '\t\tui_push(screens[i - (signal_tools_count() - 4u)], 0);\n\t\treturn;\n\t}\n#endif')
     edit(p, '[SCR_MORSE] = &morse_screen,',
          '[SCR_MORSE] = &morse_screen,\n\t[SCR_DTMF_RX] = &dtmf_rx_screen,\n\t[SCR_RTTY_RX] = &rtty_rx_screen,\n\t[SCR_PSK_RX] = &psk_rx_screen,\n\t[SCR_VIS_RX] = &vis_rx_screen,')
+    from integrate_sstv_image import integrate_sstv_image
+    integrate_sstv_image(tree, files)
     for p, content in files.items():
         p.write_text(content)
     print('Modem-free: DTMF/RTTY/PSK31/SSTV VIS share existing FM audio session')
