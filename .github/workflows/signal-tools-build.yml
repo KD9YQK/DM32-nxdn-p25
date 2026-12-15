@@ -88,8 +88,8 @@ jobs:
         run: |
           set -eu
           T=build/check-modem-free/tests/host
-          make -C "$T" -j4 radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest
-          for t in radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest; do
+          make -C "$T" -j4 radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest satelliteStoreTest satelliteServiceTest satelliteOrbitTest satelliteChannelsTest
+          for t in radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest satelliteStoreTest satelliteServiceTest satelliteOrbitTest satelliteChannelsTest; do
             (cd "$T" && ./"$t")
           done 2>&1 | tee build-check/monitor-tests.log
       - name: Retain logs and unvalidated build artifacts
