@@ -203,8 +203,8 @@ int main(void)
     int32_t generated[8];assert(!ft_coefficients(FT_MODE_8,0,generated));
     assert(!ft_coefficients(FT_MODE_8,4000000,generated));
     printf("FT coefficient interpolation max error %u Q20 units\\n",maxerr);
-    /* Clean single-tone measurement at both FT symbol lengths. */
-    for(unsigned m=0;m<2;++m){
+    /* Clean single-tone measurement at all three experimental symbol lengths. */
+    for(unsigned m=0;m<3;++m){
         for(unsigned hz=300;hz<=3000;hz+=300){
             for(unsigned phase=0;phase<4;++phase){
                 ft_cross_t cross={0};unsigned measured=0;
@@ -222,6 +222,29 @@ int main(void)
             assert(!ft_cross_feed(&cross,0,lengths[m],&measured));
         assert(measured==123);
     }
+    /* FT2 candidate front-end: verify short-window tone discrimination
+     * using generated coefficients, not host-generated exact cosines.
+     * This does not assert compatibility with any FT2 framing protocol. */
+    unsigned short_cases=0;
+    for(unsigned base=400000u;base<=2800000u;base+=400000u){
+        int32_t coef[8];
+        assert(ft_coefficients(FT_MODE_2,base,coef));
+        ft_bank_t bank;
+        assert(ft_init(&bank,FT_MODE_2,coef));
+        for(unsigned k=0;k<4u;++k){
+            for(unsigned phase=0;phase<4u;++phase){
+                uint64_t energy[8];
+                double hz=base/1000.0+k*8000.0/192.0;
+                for(unsigned i=0;i<192u;++i){
+                    int16_t x=(int16_t)lround(5000*sin(2*pi*hz*i/8000+phase*pi/2)+noise()/16);
+                    assert(ft_feed(&bank,x,energy)==(i==191u));
+                }
+                for(unsigned j=0;j<4u;++j)if(j!=k)assert(energy[k]>3u*energy[j]);
+                ++short_cases;
+            }
+        }
+    }
+    printf("Experimental FT2 short-symbol front end: %u generated-coefficient cases passed\n",short_cases);
     int16_t window[1280];
     unsigned peak;uint64_t power;
     unsigned searched=0;
