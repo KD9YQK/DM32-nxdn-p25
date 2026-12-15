@@ -21,10 +21,16 @@ static unsigned rate;
 static bool reversed;
 static sm_mail_t sstv_mail;
 /* Automatic paging uses timestamped discriminator blocks, not AF. */
+bool st_paging_configure(bool numeric,int16_t center,unsigned hysteresis)
+{
+    if(!hysteresis||hysteresis>32767u)return false;
+    __builtin_memset(&st,0,sizeof st);
+    if(!pa_configure(&st.auto_page,numeric,center,hysteresis))return false;
+    active=ST_POCSAG_AUTO;rate=0;reversed=numeric;return true;
+}
 bool st_paging_start(bool numeric)
 {
-    __builtin_memset(&st,0,sizeof st);pa_reset(&st.auto_page,numeric);
-    active=ST_POCSAG_AUTO;rate=0;reversed=numeric;return true;
+    return st_paging_configure(numeric,0,700);
 }
 bool st_paging_block(st_route route,unsigned sample_rate,const int16_t *pcm,
                      unsigned n,uint32_t first_us,bool gap,pm_emit_t emit,void *ctx)
@@ -61,7 +67,11 @@ void st_gap(void)
 {
     if(active==ST_WATERFALL)aw_gap(&st.aw);
     else if(active==ST_FT8||active==ST_FT4){st.ft.active=false;st.ft.frame.used=0;}
-    else if(active==ST_POCSAG_AUTO)pa_reset(&st.auto_page,reversed);
+    else if(active==ST_POCSAG_AUTO){
+        int16_t center=st.auto_page.center;
+        unsigned hysteresis=st.auto_page.hysteresis;
+        (void)pa_configure(&st.auto_page,reversed,center,hysteresis);
+    }
     else st_start(active,rate,reversed);
 }
 /* Samples are contiguous 8 kHz signed mono PCM. Wrong route or rate rejects
@@ -149,6 +159,14 @@ int main(void){int16_t pcm[1024]={0};
     assert(st_paging_block(ST_DISCRIMINATOR,8000,pcm,0,1375,true,page_event,0));
     assert(page_events==2&&!st.auto_page.have_time);
     st_gap();assert(st.auto_page.message.numeric);
+    assert(st_paging_configure(true,12000,500));
+    assert(!st_paging_configure(false,0,0));
+    assert(active==ST_POCSAG_AUTO&&st.auto_page.message.numeric);
+    st_gap();
+    assert(st.auto_page.center==12000&&st.auto_page.hysteresis==500);
+    assert(st.auto_page.message.numeric&&!st.auto_page.have_time);
+    for(unsigned i=0;i<3;++i)assert(st.auto_page.rx[i].center==12000&&st.auto_page.rx[i].hysteresis==500);
+    assert(st_paging_start(false)&&st.auto_page.center==0&&st.auto_page.hysteresis==700);
     assert(st_start(ST_OFF,0,false));assert(!st_sstv_view());assert(!st_feed(ST_AF,8000,pcm,1,event,0));
     printf("Session tests passed; shared workspace %zu bytes, sum of standalone states %zu bytes\n",sizeof st,sizeof(aw_t)+sizeof(dtmf_rx_t)+sizeof(rt_t)+sizeof(psk_t)+sizeof(vis_t)+sizeof(pc_rx_t));return 0;}
 #endif
