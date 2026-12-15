@@ -84,6 +84,37 @@ bool ft_feed(ft_bank_t *s, int16_t pcm, uint64_t out[FT_MAX])
     s->n=0;
     return true;
 }
+/* Coarse frequency search over a caller-owned audio window.
+ * Evaluate up to eight frequencies at a time; reuse the tone bank
+ * workspace. This identifies strong audio tones, not an FT frame.
+ * Call outside the real-time audio ISR. No persistent allocation. */
+bool ft_search_peak(const int16_t *pcm,unsigned n,unsigned first_mhz,
+                    unsigned step_mhz,unsigned bins,
+                    unsigned *peak_mhz,uint64_t *peak_energy)
+{
+    if(!pcm||!peak_mhz||!peak_energy||n<128u||n>1280u||
+       first_mhz<200000u||first_mhz>3500000u||!step_mhz||
+       !bins||bins>128u||bins-1u>(3500000u-first_mhz)/step_mhz)return false;
+    uint64_t best=0;
+    unsigned best_freq=first_mhz;
+    for(unsigned start=0;start<bins;start+=8u){
+        ft_bank_t bank={0};
+        unsigned count=bins-start<8u?bins-start:8u;
+        bank.tones=(uint8_t)count;bank.length=(uint16_t)n;
+        for(unsigned k=0;k<count;++k)
+            bank.c[k]=ft_coefficient(first_mhz+(start+k)*step_mhz);
+        uint64_t energy[8];
+        for(unsigned i=0;i<n;++i)
+            (void)ft_feed(&bank,pcm[i],energy);
+        for(unsigned k=0;k<count;++k)
+            if(energy[k]>best){
+                best=energy[k];best_freq=first_mhz+(start+k)*step_mhz;
+            }
+    }
+    if(!best)return false;
+    *peak_mhz=best_freq;*peak_energy=best;
+    return true;
+}
 #ifdef FT_SELFTEST
 #include <assert.h>
 #include <math.h>
@@ -134,6 +165,21 @@ int main(void)
     int32_t generated[8];assert(!ft_coefficients(FT_MODE_8,0,generated));
     assert(!ft_coefficients(FT_MODE_8,4000000,generated));
     printf("FT coefficient interpolation max error %u Q20 units\\n",maxerr);
+    int16_t window[1280];
+    unsigned peak;uint64_t power;
+    unsigned searched=0;
+    for(unsigned target=300000u;target<=3300000u;target+=300000u){
+        for(unsigned i=0;i<1280;++i)
+            window[i]=(int16_t)(lround(5000*sin(2*pi*(target/1000.0)*i/8000))+noise()/16);
+        assert(ft_search_peak(window,1280,target-50000u,6250u,17,&peak,&power));
+        assert(peak==target&&power>0);++searched;
+    }
+    for(unsigned i=0;i<1280;++i)window[i]=0;
+    assert(!ft_search_peak(window,1280,300000u,6250u,17,&peak,&power));
+    assert(!ft_search_peak(window,1280,3500000u,6250u,2,&peak,&power));
+    assert(!ft_search_peak(window,1280,300000u,0,17,&peak,&power));
+    assert(!ft_search_peak(window,127,300000u,6250u,17,&peak,&power));
+    printf("FT coarse peak acquisition: %u noisy frequency cases passed\\n",searched);
     ft_bank_t s={0}; int32_t c[8]={FT_COEF_LIMIT+1}; uint64_t p[8];
     assert(!ft_init(&s,FT_MODE_8,c)); assert(!ft_feed(&s,0,p));
     printf("FT tone bank: %u noisy tone cases passed; state %zu bytes; output %zu bytes\n",cases,sizeof s,sizeof p);
