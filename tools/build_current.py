@@ -681,6 +681,15 @@ def main():
 		# Host limit rejection must follow the advertised capacity.
 		sat_test = tree / 'tests/host/satelliteStoreTest.c'
 		sat_source = sat_test.read_text()
+		# The legacy simulated transfer helper held only ten records.
+		# Match its buffer and protocol assertion to the new capacity.
+		sat_source = sat_source.replace('transfer_data[10 * TEST_RECORD_MAX]',
+			'transfer_data[SATELLITE_STORE_MAX_RECORDS * TEST_RECORD_MAX]')
+		sat_source = sat_source.replace('get16(output + 2) == 10 &&',
+			'get16(output + 2) == SATELLITE_STORE_MAX_RECORDS &&')
+		# Overflow is an expected refused transaction, not a success.
+		sat_source = sat_source.replace('install(extra,extra_len,1u,false,false,false)',
+			'install(extra,extra_len,1u,false,false,true)')
 		sat_source = sat_source.replace('put16(begin + 1, 11);', 'put16(begin + 1, SATELLITE_STORE_MAX_RECORDS + 1u);')
 		sat_source = sat_source.replace('put16(begin + 3, 11u * 144u);', 'put16(begin + 3, (SATELLITE_STORE_MAX_RECORDS + 1u) * 144u);')
 		sat_source = sat_source.replace('int main(void)\n{', '''
