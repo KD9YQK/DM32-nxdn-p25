@@ -87,6 +87,48 @@ bool ft_sync_search_feed(ft_sync_search_t *s,const uint32_t *e)
         if(s->history[k]==(unsigned)ff_sync(s->tones,k+(s->tones==4u?1u:0u)))++hits;
     return hits==length;
 }
+/* Continuous aligned-symbol acquisition. After detecting the initial
+ * Costas block, seed its already-observed sync counts and collect the
+ * rest of the frame. FT4's leading ramp carries no payload.
+ * The caller must supply consecutive symbols at a fixed frequency.
+ * Copy a completed frame before feeding more symbols. */
+typedef struct {
+    ft_sync_search_t search;
+    ft_frame_t frame;
+    uint8_t shift;
+    bool collecting;
+} ft_stream_t;
+bool ft_stream_start(ft_stream_t *s,unsigned tones,unsigned shift)
+{
+    if(!s||shift>31u||!ft_sync_search_start(&s->search,tones))return false;
+    s->shift=(uint8_t)shift;
+    s->collecting=false;
+    return ff_start(&s->frame,tones,shift);
+}
+void ft_stream_gap(ft_stream_t *s)
+{
+    if(s)(void)ft_stream_start(s,s->search.tones,s->shift);
+}
+ff_result ft_stream_feed(ft_stream_t *s,const uint32_t *energy)
+{
+    if(!s||!energy||(s->search.tones!=4u&&s->search.tones!=8u))return FF_REJECT;
+    if(s->collecting){
+        ff_result r=ff_feed(&s->frame,energy);
+        if(r!=FF_MORE){
+            s->collecting=false;
+            (void)ft_sync_search_start(&s->search,s->search.tones);
+        }
+        return r;
+    }
+    if(ft_sync_search_feed(&s->search,energy)){
+        unsigned n=s->search.tones==8u?7u:4u;
+        (void)ff_start(&s->frame,s->search.tones,s->shift);
+        s->frame.pos=(uint8_t)(n+(s->search.tones==4u?1u:0u));
+        s->frame.hits=s->frame.total=(uint8_t)n;
+        s->collecting=true;
+    }
+    return FF_MORE;
+}
 /* FT8/FT4 protocol parity-check matrix (one-based indices, zero padding).
  * Protocol constants sourced from kgoba/ft8_lib, ft8/constants.c.
  * A syndrome of zero is necessary, not sufficient: CRC also required. */
@@ -469,6 +511,36 @@ int main(void){
             memset(e,0,sizeof e);e[k]=10000;
             if(j==1u)e[(k+1u)%tones]=10000;
             assert(!ft_sync_search_feed(&search,e));
+        }
+    }
+    /* Exercise continuous search -> frame collection -> decode, and
+     * reacquisition after a dropped block, in both modes. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        ft_stream_t stream;
+        assert(ft_stream_start(&stream,tones,4));
+        unsigned len=tones==8u?79u:105u;
+        unsigned first=tones==8u?0u:1u;
+        for(unsigned trial=0;trial<2;++trial){
+            uint32_t e[8]={0};
+            for(unsigned p=0;p<10;++p)
+                assert(ft_stream_feed(&stream,e)==FF_MORE);
+            for(unsigned p=first;p<len;++p){
+                int sync=ff_sync(tones,p);
+                memset(e,0,sizeof e);
+                e[sync>=0?(unsigned)sync:0u]=20000;
+                assert(ft_stream_feed(&stream,e)==(p+1u==len?FF_READY:FF_MORE));
+            }
+            assert(!stream.collecting&&stream.frame.used==174u);
+            for(unsigned i=0;i<174;++i)assert(stream.frame.soft[i]<0);
+            assert(stream.frame.hits==(tones==8u?21u:16u));
+            if(tones==8u)assert(ft_adaptive_message(&stream.frame,msg,12)==FT_MSG_TEXT);
+            for(unsigned p=first;p<first+(tones==8u?7u:4u);++p){
+                memset(e,0,sizeof e);e[ff_sync(tones,p)]=20000;
+                assert(ft_stream_feed(&stream,e)==FF_MORE);
+            }
+            assert(stream.collecting);
+            ft_stream_gap(&stream);
+            assert(!stream.collecting&&!stream.search.used&&!stream.frame.used);
         }
     }
     /* Exhaust every possible number of initial sync errors and check that
