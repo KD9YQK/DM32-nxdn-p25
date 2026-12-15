@@ -309,15 +309,20 @@ bool ft_minsum_word(const int8_t soft[174],uint8_t out[22],unsigned rounds)
                 unsigned v=ft_checks[r][count]-1u;
                 q[count]=posterior[v]-message[r][count];
             }
+            /* Compute the two smallest magnitudes and total sign parity
+             * once per row instead of re-scanning for every edge. Equal
+             * minima deliberately populate both slots. */
+            unsigned min1=127u,min2=127u,which=7u,parity=0;
             for(unsigned j=0;j<count;++j){
-                unsigned mag=127,parity=0;
-                for(unsigned k=0;k<count;++k)if(k!=j){
-                    unsigned a=(unsigned)(q[k]<0?-q[k]:q[k]);
-                    if(a<mag)mag=a;
-                    parity^=q[k]>0;
-                }
+                unsigned a=(unsigned)(q[j]<0?-q[j]:q[j]);
+                parity^=q[j]>0;
+                if(a<min1){min2=min1;min1=a;which=j;}
+                else if(a<min2)min2=a;
+            }
+            for(unsigned j=0;j<count;++j){
+                unsigned mag=j==which?min2:min1;
                 int m=(int)(mag*3u/4u);
-                if(!parity)m=-m;
+                if(!(parity^(q[j]>0)))m=-m;
                 message[r][j]=(int8_t)m;
                 posterior[ft_checks[r][j]-1u]=(int16_t)(q[j]+m);
             }
