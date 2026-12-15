@@ -252,6 +252,30 @@ int main(void)
         }
     }
     printf("Experimental FT2 short-symbol front end: %u generated-coefficient cases passed\n",short_cases);
+    /* Continuous phase, successive short symbols; verify the candidate
+     * can distinguish each tone without resetting the bank between symbols. */
+    unsigned stream_cases=0;
+    for(unsigned base=500000u;base<=2500000u;base+=500000u){
+        int32_t coef[8];
+        ft_bank_t bank;
+        assert(ft_coefficients(FT_MODE_2,base,coef));
+        assert(ft_init(&bank,FT_MODE_2,coef));
+        double phase=0;
+        for(unsigned p=0;p<128u;++p){
+            unsigned k=(p*3u+p/7u)%4u;
+            double delta=2*pi*(base/1000.0+k*8000.0/192.0)/8000.0;
+            uint64_t energy[8];
+            for(unsigned i=0;i<192u;++i){
+                int16_t x=(int16_t)lround(5000*sin(phase)+noise()/16);
+                phase+=delta;
+                if(phase>2*pi)phase-=2*pi;
+                assert(ft_feed(&bank,x,energy)==(i==191u));
+            }
+            for(unsigned j=0;j<4u;++j)if(j!=k)assert(energy[k]>3u*energy[j]);
+            ++stream_cases;
+        }
+    }
+    printf("Experimental short-symbol continuous-phase stream: %u symbols passed\n",stream_cases);
     int16_t window[1280];
     unsigned peak;uint64_t power;
     unsigned searched=0;
