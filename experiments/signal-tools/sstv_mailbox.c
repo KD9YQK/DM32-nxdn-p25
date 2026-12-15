@@ -53,5 +53,19 @@ int main(void){sm_mail_t m={0};sm_ui_t u={0};uint8_t row[SP_STRIDE];sm_mail_rese
     for(unsigned y=0;y<SP_H;++y){assert(sp_row(&u.preview,y,row));for(unsigned x=0;x<SP_W;++x)assert(((row[x/2]>>((x&1)*4))&15)==(x+y)%16);}
     sm_mail_reset(&m);for(unsigned y=0;y<10;++y)send_row(&m,y);sm_mail_read(&u,&m);assert(u.preview.count==4&&!sp_row(&u.preview,5,row)&&sp_row(&u.preview,6,row));
     sm_mail_read(&u,&m);assert(u.preview.count==4);sm_mail_reset(&m);sm_mail_read(&u,&m);assert(!u.preview.count);
+    /* Missing source rows must stay invalid, not shift subsequent image
+     * rows upward. A delayed UI may still recover the latest four rows. */
+    sm_mail_reset(&m);
+    send_row(&m,0);send_row(&m,2);send_row(&m,9);send_row(&m,40);
+    sm_mail_read(&u,&m);
+    assert(u.preview.count==4);
+    assert(!sp_row(&u.preview,1,row)&&!sp_row(&u.preview,8,row));
+    assert(sp_row(&u.preview,40,row));
+    for(unsigned x=0;x<SP_W;++x)assert(((row[x/2]>>((x&1)*4))&15)==(x+40)%16);
+    /* Reject impossible snapshot sequence without replacing valid pixels. */
+    m.seq=SP_H+1;sm_mail_read(&u,&m);assert(u.preview.count==4&&u.seq==4);
+    m.seq=3;sm_mail_read(&u,&m);assert(u.preview.count==4&&u.seq==4);
+    sm_mail_reset(&m);send_row(&m,89);sm_mail_read(&u,&m);
+    assert(u.preview.count==1&&sp_row(&u.preview,89,row)&&!sp_row(&u.preview,40,row));
     printf("SSTV mailbox: 90 rows, delayed reader, repeated read and reset passed; mailbox %zu B, UI %zu B\n",sizeof m,sizeof u);return 0;}
 #endif
