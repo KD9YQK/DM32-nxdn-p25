@@ -46,6 +46,13 @@ ff_result ff_feed(ft_frame_t *s,const uint32_t *energy)
         if(!ft_soft_bits(energy,s->tones,s->shift,s->soft+s->used))return FF_REJECT;
         s->used=(uint8_t)(s->used+n);
     }
+    /* Reject only when even perfect remaining sync cannot satisfy the
+     * final 75% gate. Never discard a candidate that could still pass. */
+    unsigned expected_sync=s->tones==8?21u:16u;
+    unsigned required=(expected_sync*3u+3u)/4u;
+    if(s->hits+expected_sync-s->total<required){
+        s->pos=(uint8_t)len;return FF_REJECT;
+    }
     if(s->pos<len)return FF_MORE;
     /* Candidate gate only. CRC and LDPC must validate the payload. */
     return s->used==174u && s->hits*4u>=s->total*3u?FF_READY:FF_REJECT;
@@ -118,7 +125,27 @@ int main(void){
         assert(n==174&&s.used==174&&s.total==(tones==8?21:16));
         for(unsigned i=0;i<174;++i)assert((s.soft[i]>0)==expected[i]);
         uint32_t e[8]={0};assert(ff_feed(&s,e)==FF_REJECT);++count;
-        assert(ff_start(&s,tones,0));for(unsigned p=0;p<len;++p)assert(ff_feed(&s,e)==(p+1==len?FF_REJECT:FF_MORE));
+        assert(ff_start(&s,tones,0));
+        unsigned rejected=0;
+        for(unsigned p=0;p<len;++p)if(ff_feed(&s,e)==FF_REJECT){rejected=p+1;break;}
+        assert(rejected==(tones==8?6u:35u));
+        assert(ff_feed(&s,e)==FF_REJECT);
+    }
+    /* Exhaust every possible number of initial sync errors and check that
+     * early rejection is equivalent to the final synchronization gate. */
+    for(unsigned tones=4;tones<=8;tones*=2){
+        unsigned total=tones==8?21:16,len=tones==8?79:105;
+        for(unsigned errors=0;errors<=total;++errors){
+            ft_frame_t s;assert(ff_start(&s,tones,0));
+            unsigned seen=0;ff_result result=FF_MORE;
+            for(unsigned p=0;p<len && result==FF_MORE;++p){
+                uint32_t e[8]={0};int sync=ff_sync(tones,p);
+                if(sync>=0){if(seen++>=errors)e[sync]=1000;}
+                else e[0]=1000;
+                result=ff_feed(&s,e);
+            }
+            assert(result==(errors<=total/4?FF_READY:FF_REJECT));
+        }
     }
     /* Exercise the entire PCM-to-frame chain with aligned synthetic tones. */
     for(unsigned tones=4;tones<=8;tones*=2){
