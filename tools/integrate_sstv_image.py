@@ -47,7 +47,7 @@ def integrate_sstv_image(tree, files):
          'uint8_t data_rx; /* 0 Morse, 1 DTMF, 2 RTTY, 3 PSK31, 4 SSTV */\n'
          '\t\tpc_sm_mail_t sstv_rows;\n\t\tbool sstv_receiving;')
     edit('core/radio/radio_sm.h','pc_data_rx_t data_detector;',
-         'pc_data_rx_t data_detector;\n\tpc_ss36_t sstv_stream;\n\tbool sstv_armed;')
+         'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; };\n\tbool sstv_armed;')
     p='core/radio/radio_sm.c'
     edit(p,'#include "radio/pc_dtmf_impl.inc"',
          '#include "radio/pc_dtmf_impl.inc"\n#include "radio/pc_sstv_radio.inc"')
