@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Optional receive-only, gap-aware block API for the existing HRC tap.
+
+The legacy tap_read ABI is unchanged. One call never crosses a physical
+half-buffer boundary. Timestamp and discontinuity belong to the same block.
+No new route acquisition, radio mode, or transmit capability is introduced.
+"""
+import sys
+from pathlib import Path
+
+def integrate(tree):
+    edits = {}
+    def edit(rel, old, new):
+        p=tree/rel
+        s=edits[p] if p in edits else p.read_text()
+        if s.count(old)!=1:
+            raise RuntimeError('Baseband block anchor missing/ambiguous: '+old)
+        edits[p]=s.replace(old,new)
+    p='hal/hal_baseband.h'
+    edit(p,'uint32_t (*rx_time_us)(void);',
+         'uint32_t (*rx_time_us)(void);\n'
+         '\t// Optional read bounded to one contiguous physical block; metadata valid only if return > 0.\n'
+         '\tuint16_t (*rx_block)(int16_t *buf, uint16_t max, uint32_t *first_us, bool *gap);')
+    p='drivers/modem/hrc7000/hrc7000_air.h'
+    edit(p,'uint16_t hrc7000_air_tap_read(hrc7000_air_t *a, int16_t *buf, uint16_t max);',
+         'uint16_t hrc7000_air_tap_read(hrc7000_air_t *a, int16_t *buf, uint16_t max);\n'
+         'uint16_t hrc7000_air_tap_block(hrc7000_air_t *a, int16_t *buf, uint16_t max, uint32_t *first_us, bool *gap);')
+    p='drivers/modem/hrc7000/hrc7000_air.c'
+    edit(p,'a->st.no_half++;\n\t\treturn;',
+         'a->st.no_half++;\n\t\ta->gap = true;\n\t\treturn;')
+    edit(p,'uint32_t hrc7000_air_tap_time(const hrc7000_air_t *a)\n{',
+         '''uint16_t hrc7000_air_tap_block(hrc7000_air_t *a, int16_t *buf, uint16_t max,
+                               uint32_t *first_us, bool *gap)
+{
+    if (!a->tap || !buf || !max || !first_us || !gap) return 0;
+    uint32_t t = a->tail, n = a->head - t;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (!n) return 0;
+    uint32_t left = HALF - t % HALF;
+    if (n > left) n = left;
+    if (n > max) n = max;
+    // Producer cannot recycle this half while tail still points into it.
+    *first_us = sample_time(a, t);
+    *gap = (t % HALF == 0) && a->gap_half[(t / HALF) % 2u];
+    for (uint32_t i = 0; i < n; ++i)
+        buf[i] = a->buf->ring[(t+i) % HRC7000_AIR_RING];
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    a->tail = t+n;
+    return (uint16_t)n;
+}
+
+uint32_t hrc7000_air_tap_time(const hrc7000_air_t *a)
+{''')
+    p='platform/hrc7000/dmr_glue.c'
+    edit(p,'const hal_baseband_t hrc_baseband = {',
+         '''HRC_FLASHFUNC static uint16_t tap_block(int16_t *buf, uint16_t max, uint32_t *first_us, bool *gap)
+{
+    return air_on ? hrc7000_air_tap_block(AIR, buf, max, first_us, gap) : 0;
+}
+
+const hal_baseband_t hrc_baseband = {''')
+    edit(p,'.rx_time_us = tap_time,','.rx_time_us = tap_time, .rx_block = tap_block,')
+    p='tests/host/hrc7000AirTest.c'
+    # Exercise the actual modem implementation with existing simulated interrupts.
+    edit(p,'static void test_rx_session(void)\n{',
+         '''static void test_tap_blocks(void)
+{
+    setup();
+    int16_t out[600];
+    uint32_t stamp = 0;
+    bool gap = false;
+    CHECK(hrc7000_air_tap_block(A, out, 600, &stamp, &gap) == 0);
+    CHECK(hrc7000_air_tap_start(A));
+    copy_half();
+    copy_half();
+    copy_half(); // third half dropped: do not cross into it
+    CHECK(A->st.overruns == 1);
+    CHECK(hrc7000_air_tap_block(A, out, 17, &stamp, &gap) == 17);
+    CHECK(gap && stamp == sample_t[(uint16_t)out[0]]);
+    CHECK(hrc7000_air_tap_block(A, out, 600, &stamp, &gap) == HALF-17);
+    CHECK(!gap && stamp == sample_t[(uint16_t)out[0]]);
+    CHECK(hrc7000_air_tap_block(A, out, 600, &stamp, &gap) == HALF);
+    CHECK(!gap && stamp == sample_t[(uint16_t)out[0]]);
+    CHECK(hrc7000_air_tap_block(A, out, 600, &stamp, &gap) == 0);
+    copy_half();
+    CHECK(hrc7000_air_tap_block(A, out, 600, &stamp, &gap) == HALF);
+    CHECK(gap && stamp == sample_t[(uint16_t)out[0]]);
+    REG(C7_FM_ADDR_SW) = 0;
+    REG(C7_SYS_INTERP_LIST) = C7_SYS_FM_RX;
+    hrc7000_air_isr_sys(A);
+    REG(C7_SYS_INTERP_LIST) = 0;
+    CHECK(A->st.no_half == 1);
+    copy_half();
+    CHECK(hrc7000_air_tap_block(A, out, 600, &stamp, &gap) == HALF);
+    CHECK(gap && stamp == sample_t[(uint16_t)out[0]]);
+    hrc7000_air_tap_stop(A);
+    CHECK(dmr_set_up() && lock_depth == 0 && rf_on == 0);
+    CHECK(hrc7000_air_tap_block(A, out, 600, &stamp, &gap) == 0);
+    printf("Gap-aware baseband block tests passed\\n");
+}
+
+static void test_rx_session(void)
+{''')
+    edit(p,'\ttest_tap();','\ttest_tap();\n\ttest_tap_blocks();')
+    for p,s in edits.items():p.write_text(s)
+    print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
+
+if __name__=='__main__':
+    integrate(Path(sys.argv[1]).resolve())
