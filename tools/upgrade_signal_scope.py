@@ -17,6 +17,43 @@ def replace(s, old, new):
         raise RuntimeError('APRS scope anchor missing/ambiguous: ' + old)
     return s.replace(old, new)
 
+
+def add_scope_shortcuts(tree, files):
+    """Append a Tools row without moving any existing internal tool IDs."""
+    p = tree / 'core/ui/ui_menus.c'
+    s = p.read_text()
+    start = s.index('enum { T_SCAN, T_POSITION, T_HOTSPOT,')
+    end = s.index('};', start)
+    s = s[:start] + replace(s[start:end], 'T_COUNT', 'T_AUDIO_WATERFALL, T_COUNT') + s[end:]
+    s = replace(s, 'static bool tool_shown(uint16_t i)\n{',
+                'static bool tool_shown(uint16_t i)\n{\n\tif (i == T_AUDIO_WATERFALL)\n\t\treturn CONFIG_APRS_RX;')
+    start = s.index('static void tools_item(uint16_t row, ui_item_t *it)\n{')
+    end = s.index('static void tools_select(', start)
+    item = s[start:end]
+    item = replace(item, 'uint16_t i = tools_row(row);',
+                   'uint16_t i = tools_row(row);\n'
+                   '\tif (i == T_AUDIO_WATERFALL) {\n'
+                   '\t\tstr_copy(it->label, sizeof it->label, "Audio waterfall");\n'
+                   '\t\titem_num(it, (uint16_t)(row + 1u));\n'
+                   '\t\treturn;\n\t}')
+    s = s[:start] + item + s[end:]
+    start = s.index('static void tools_select(uint16_t row, bool hold)\n{')
+    end = s.index('static const ui_scr_def_t tools_screen', start)
+    selection = s[start:end]
+    selection = replace(selection, 'switch (tools_row(row)) {',
+                        'switch (tools_row(row)) {\n'
+                        '#if CONFIG_APRS_RX\n'
+                        '\tcase T_AUDIO_WATERFALL: ui_push(SCR_APRS_SCOPE, 0); break;\n'
+                        '#endif')
+    files[p] = s[:start] + selection + s[end:]
+
+    p = tree / 'core/ui/ui_find.c'
+    s = p.read_text()
+    anchor = '{ TRN(APRS_ROW_STATIONS_HEARD, "Stations heard"), "heard", SCR_APRS_HEARD },'
+    files[p] = replace(s, anchor, anchor +
+                       '\n\t{ TRN(APRS_SCOPE_TITLE, "AFSK scope"), "audio waterfall spectrum fft", SCR_APRS_SCOPE },')
+
+
 def upgrade(tree):
     files = {}
     def edit(rel, old, new):
@@ -43,7 +80,10 @@ def upgrade(tree):
                 'scope_fft_row(scope_pcm, scope_water[scope_next]);')
     s = replace(s, 'scope_water[src][bin]', 'scope_fft_pixel(scope_water[src], bin)')
     s = replace(s, '"250 Hz - 4 kHz" : "8 ms"', '"62.5 Hz/bin - 4 kHz" : "32 ms"')
+    s = replace(s, 'scope_seen = scope_waterfall = false;',
+                'scope_seen = false;\n\tscope_waterfall = true;')
     files[p] = s
+    add_scope_shortcuts(tree, files)
     # These are included in ui_aprs.c, not independently compiled by the Makefile.
     # Keep the previously tested algorithm exact except for private linkage.
     fft = (EXPERIMENTS / 'audio_fft.c').read_text()
