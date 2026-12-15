@@ -229,6 +229,34 @@ static uint16_t signal_tools_count(void)''')
          '\t\t\t\t\t\t}\n'
          '\t\t\t\t\t}\n'
          '\t\t\t\t\tbreak;')
+    # Enable the native receive-only menu actions after decoder integration.
+    edit('core/radio/radio.h',
+         'CW_RX_PSK_START, CW_RX_VIS_START\n',
+         'CW_RX_PSK_START, CW_RX_VIS_START, CW_RX_FT8_START, CW_RX_FT4_START\n')
+    edit('core/radio/radio_task.c', 'action <= CW_RX_VIS_START',
+         'action <= CW_RX_FT4_START')
+    edit('core/radio/radio_sm.c', 'case CW_RX_VIS_START:\n\tcase CW_RX_RF_START:',
+         'case CW_RX_VIS_START:\n\tcase CW_RX_FT8_START:\n\tcase CW_RX_FT4_START:\n\tcase CW_RX_RF_START:')
+    edit('core/radio/radio_sm.c', '(uint8_t)control == CW_RX_VIS_START ? 4 : 0;',
+         '(uint8_t)control == CW_RX_VIS_START ? 4 : (uint8_t)control == CW_RX_FT8_START ? 5 : (uint8_t)control == CW_RX_FT4_START ? 6 : 0;')
+    edit('core/ui/ui_nav.h', 'SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX,',
+         'SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX, SCR_FT8_RX, SCR_FT4_RX,')
+    edit('core/ui/ui_menus.c', '#undef PC_DATA_SCREEN',
+         'PC_DATA_SCREEN(ft8_rx, 5, CW_RX_FT8_START, "FT8 receive", "1 kHz audio; experimental")\n'
+         'PC_DATA_SCREEN(ft4_rx, 6, CW_RX_FT4_START, "FT4 receive", "1 kHz audio; experimental")\n'
+         '#undef PC_DATA_SCREEN')
+    edit('core/ui/ui_menus.c', 'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 5u : 0u);',
+         'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 7u : 0u);')
+    p=tree/'core/ui/ui_menus.c'
+    if files[p].count('signal_tools_count() - 4u') != 4:
+        raise RuntimeError('FT menu offset anchor mismatch')
+    files[p]=files[p].replace('signal_tools_count() - 4u','signal_tools_count() - 6u')
+    edit('core/ui/ui_menus.c', '"SSTV Robot36"};',
+         '"SSTV Robot36", "FT8 receive", "FT4 receive"};')
+    edit('core/ui/ui_menus.c', 'SCR_PSK_RX, SCR_VIS_RX};',
+         'SCR_PSK_RX, SCR_VIS_RX, SCR_FT8_RX, SCR_FT4_RX};')
+    edit('core/ui/ui_menus.c', '[SCR_VIS_RX] = &vis_rx_screen,',
+         '[SCR_VIS_RX] = &vis_rx_screen,\n\t[SCR_FT8_RX] = &ft8_rx_screen,\n\t[SCR_FT4_RX] = &ft4_rx_screen,')
     for p, content in files.items():
         p.write_text(content)
     print('Modem-free: DTMF/RTTY/PSK31/SSTV VIS share existing FM audio session')
