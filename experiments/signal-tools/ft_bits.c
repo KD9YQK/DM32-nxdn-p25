@@ -71,6 +71,17 @@ bool ft_telemetry(const uint8_t payload[10],char out[19])
     out[18]=0;
     return true;
 }
+/* Standard four-character Maidenhead locator, encoded as 0..32399.
+ * Values beyond that range encode reports or reserved fields, not grids. */
+bool ft_grid4(unsigned value,char out[5])
+{
+    if(!out||value>=32400u)return false;
+    out[3]=(char)('0'+value%10u);value/=10u;
+    out[2]=(char)('0'+value%10u);value/=10u;
+    out[1]=(char)('A'+value%18u);value/=18u;
+    out[0]=(char)('A'+value);out[4]=0;
+    return true;
+}
 /* Max-log energy difference, not a calibrated likelihood. Fixed shared
  * scale over a frame should be chosen by the caller, not per symbol. */
 bool ft_soft_bits(const uint32_t *e,unsigned tones,unsigned shift,int8_t *out)
@@ -137,6 +148,15 @@ int main(void){uint32_t rng=1;uint8_t p[12];unsigned cases=0;
     assert(ft_telemetry(telem,hexout));
     assert(!strcmp(hexout,"2AAAAAAAAAAAAAAAAA"));
     setbit(telem,76,1);assert(!ft_telemetry(telem,hexout));
+    char grid[5];
+    for(unsigned a=0;a<18;++a)for(unsigned b=0;b<18;++b)
+        for(unsigned x=0;x<10;++x)for(unsigned y=0;y<10;++y){
+            unsigned value=((a*18u+b)*10u+x)*10u+y;
+            assert(ft_grid4(value,grid));
+            assert(grid[0]=='A'+a&&grid[1]=='A'+b&&grid[2]=='0'+x&&grid[3]=='0'+y&&!grid[4]);
+        }
+    assert(!ft_grid4(32400,grid)&&!ft_grid4(32767,grid));
+    assert(!ft_grid4(0,0));
     const unsigned map[]={0,1,3,2,5,6,4,7};unsigned symbols=0;
     for(unsigned tones=4;tones<=8;tones*=2)for(unsigned k=0;k<tones;++k)for(unsigned sh=0;sh<8;++sh){uint32_t e[8]={0};int8_t q[3];e[map[k]]=20000;assert(ft_soft_bits(e,tones,sh,q));unsigned bits=tones==8?3:2;for(unsigned b=0;b<bits;++b)assert((q[b]>0)==!!(k&(1u<<(bits-b-1))));++symbols;}
     uint32_t e[8]={0};int8_t q[3];assert(ft_soft_bits(e,8,0,q)&&!q[0]&&!q[1]&&!q[2]);assert(!ft_soft_bits(e,2,0,q));e[7]=UINT32_MAX;assert(ft_soft_bits(e,8,0,q)&&q[0]==127&&q[1]==127&&q[2]==127);
