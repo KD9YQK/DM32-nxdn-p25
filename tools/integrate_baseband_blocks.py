@@ -468,6 +468,31 @@ static void test_monitor_scan(void)
          'In continuous RF waterfall mode, a valid settled RSSI measurement advances')
 
 
+def reuse_hostlink_view(edit):
+    # The larger audio history made previously stack-local radio snapshots
+    # exceed the host task's budget. Reuse the existing task-owned buffer;
+    # commands and delayed service hooks run serially on that same task.
+    for name in ('crash','watchdog','rx2','hwopt'):
+        p='core/debuglink/debuglink_'+name+'.c'
+        edit(p,'#include "radio/radio.h"','#include "hostlink/hostlink_view.h"')
+        if name=='hwopt':
+            edit(p,'\t\tradio_view_t v;\n\t\tradio_get_view(&v);\n\t\tif (v.state == RS_TX) {',
+                 '\t\tradio_get_view(&hostlink_view);\n\t\tif (hostlink_view.state == RS_TX) {')
+        else:
+            edit(p,'\tradio_view_t v;\n\tradio_get_view(&v);\n\treturn v.state == RS_TX;',
+                 '\tradio_get_view(&hostlink_view);\n\treturn hostlink_view.state == RS_TX;')
+    # Isolated host tests must link the same shared buffer.
+    p='tests/host/Makefile'
+    edit(p,'HWOPTT  := hwoptTest.c $(CORE)/debuglink/debuglink_hwopt.c $(CORE)/debuglink/dl_fmt.c',
+         'HWOPTT  := hwoptTest.c $(CORE)/debuglink/debuglink_hwopt.c $(CORE)/debuglink/dl_fmt.c $(CORE)/hostlink/hostlink_view.c')
+    edit(p,'$(CORE)/ui/ui_svc_crash.c $(CORE)/debuglink/debuglink_crash.c \\\n\t   $(CORE)/debuglink/dl_fmt.c',
+         '$(CORE)/ui/ui_svc_crash.c $(CORE)/debuglink/debuglink_crash.c \\\n\t   $(CORE)/debuglink/dl_fmt.c $(CORE)/hostlink/hostlink_view.c')
+    edit(p,'WDOG    := watchdogTest.c $(CORE)/app/watchdog.c $(CORE)/debuglink/debuglink_watchdog.c $(CORE)/debuglink/dl_fmt.c',
+         'WDOG    := watchdogTest.c $(CORE)/app/watchdog.c $(CORE)/debuglink/debuglink_watchdog.c $(CORE)/debuglink/dl_fmt.c $(CORE)/hostlink/hostlink_view.c')
+    edit(p,'RX2DL   := debuglinkRx2Test.c $(CORE)/debuglink/debuglink_rx2.c',
+         'RX2DL   := debuglinkRx2Test.c $(CORE)/debuglink/debuglink_rx2.c $(CORE)/hostlink/hostlink_view.c')
+
+
 def integrate(tree):
     edits = {}
     def edit(rel, old, new):
@@ -1212,6 +1237,7 @@ int main(void)
          'signal_tools_access_test(screen);\n\tpc_menu_access_test(screen);')
     refine_waterfalls(edit)
     integrate_centered_rf(edit)
+    reuse_hostlink_view(edit)
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 
