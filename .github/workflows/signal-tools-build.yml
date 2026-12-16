@@ -111,8 +111,8 @@ jobs:
         run: |
           set -euo pipefail
           T=build/check-modem-free/tests/host
-          make -C "$T" -j4 radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest satelliteStoreTest satelliteServiceTest satelliteOrbitTest satelliteChannelsTest crashTest watchdogTest debuglinkRx2Test hwoptTest hwoptTestNone
-          for t in radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest satelliteStoreTest satelliteServiceTest satelliteOrbitTest satelliteChannelsTest crashTest watchdogTest debuglinkRx2Test hwoptTest hwoptTestNone; do
+          make -C "$T" -j4 radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest satelliteStoreTest satelliteServiceTest satelliteOrbitTest satelliteChannelsTest gfxTest crashTest watchdogTest debuglinkRx2Test hwoptTest hwoptTestNone
+          for t in radioCoreTestMonitor radioCoreTestMonitorCw radioListenBandsTestMonitor uiSignalToolsTest hrc7000AirTest satelliteStoreTest satelliteServiceTest satelliteOrbitTest satelliteChannelsTest gfxTest crashTest watchdogTest debuglinkRx2Test hwoptTest hwoptTestNone; do
             (cd "$T" && ./"$t")
           done 2>&1 | tee build-check/monitor-tests.log
       - name: Package regression-passed experimental image

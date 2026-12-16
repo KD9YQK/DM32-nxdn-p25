@@ -493,6 +493,107 @@ def reuse_hostlink_view(edit):
          'RX2DL   := debuglinkRx2Test.c $(CORE)/debuglink/debuglink_rx2.c $(CORE)/hostlink/hostlink_view.c')
 
 
+def waterfall_hardware_feedback(edit):
+    p='core/radio/radio.h'
+    edit(p,'bool spectrum_continuous, spectrum_only;',
+         'bool spectrum_continuous, spectrum_only;\n\tint16_t spectrum_peak_dbm;\n\tuint8_t spectrum_peak_bin;')
+    edit('core/radio/radio_sm.h','bool monitor_saved_vfo, monitor_saved_open, monitor_spectrum_starting;',
+         'bool monitor_saved_vfo, monitor_saved_open, monitor_spectrum_starting;\n\tuint8_t monitor_saved_squelch;')
+    p='core/radio/radio_sm.c'
+    edit(p,'sm->monitor_saved_open = sm->view.monitor;',
+         'sm->monitor_saved_open = sm->view.monitor;\n\tsm->monitor_saved_squelch = sm->view.squelch;')
+    edit(p,'v->spectrum_bins = 0;',
+         'v->spectrum_bins = 0;\n\tv->spectrum_peak_dbm=0;v->spectrum_peak_bin=0;')
+    edit(p,'v->spectrum_bins = (uint8_t)(span / cfg->step + 1u);',
+         'v->spectrum_bins = (uint8_t)(span / cfg->step + 1u);\n\tsm->monitor_spectrum.center_bin=(v->spectrum_bins-1u)/2u;')
+    edit(p,'''// Observe only settled, unclassified samples before scanner thresholding.
+\tif (session->owns_rx && scan->state == MC_LISTEN &&
+\t    rf_capture_sample(&sm->monitor_spectrum, scan->hz, sample.tune_id,
+\t                      sample.rssi, true, sample.valid)) {''',
+         '''// In the dedicated panorama qualify each settled bin with the
+    // ORIGINAL noise squelch, never the previous channel's RX state.
+    // Normal Frequency Scan retains its existing ungated RSSI collector.
+    uint8_t sq=sm->monitor_saved_squelch;
+    bool plot_valid=sample.valid && (!scan->cfg.spectrum_only || !sq ||
+        st.noise < radio_sm_squelch_open_below(sq)+fm_squelch_open_margin(sm,sq));
+\tif (session->owns_rx && scan->state == MC_LISTEN &&
+\t    rf_capture_sample(&sm->monitor_spectrum, scan->hz, sample.tune_id,
+\t                      sample.rssi, true, plot_valid)) {''')
+    edit(p,'v->spectrum_seq = sm->monitor_spectrum.seq;',
+         'v->spectrum_seq = sm->monitor_spectrum.seq;\n\t\tv->spectrum_peak_dbm=sm->monitor_spectrum.row_peak;\n\t\tv->spectrum_peak_bin=sm->monitor_spectrum.row_peak_bin;')
+    # Reserve the exact thermal colors before drawing text, which can use
+    # up the LCD's 16-entry indexed palette with AA and status colors.
+    edit('core/ui/gfx.h','void gfx_clear(color_t c);',
+         'void gfx_clear(color_t c);\nvoid gfx_reserve_colors(const color_t *colors, uint8_t count);')
+    edit('core/ui/gfx.c','void gfx_clear(color_t c)\n{',
+         '''void gfx_reserve_colors(const color_t *colors, uint8_t count)
+{
+#if GFX_INDEXED
+    if(bpp==4)
+        for(uint8_t i=0;i<count;++i) (void)pal_index(colors[i]);
+#else
+    (void)colors;(void)count;
+#endif
+}
+
+void gfx_clear(color_t c)
+{''')
+    p='core/ui/ui_menus.c'
+    edit(p,'''    gfx_clear(ui_col.bg);
+    int top = ui_draw_top(v, &ui_st, "Audio FFT", NULL)+2;''',
+         '''    static const color_t heat[8]={0,RGB565(0,0,24),RGB565(0,0,64),RGB565(0,38,145),
+        RGB565(0,145,170),RGB565(35,205,60),RGB565(255,200,0),RGB565(255,35,0)};
+    gfx_clear(ui_col.bg);
+    gfx_reserve_colors(heat,8);
+    int top = ui_draw_top(v, &ui_st, "Audio FFT", NULL)+2;''')
+    edit(p,'''    static const color_t heat[16]={
+        0, RGB565(0,0,20), RGB565(0,0,40), RGB565(0,0,72),
+        RGB565(0,15,108), RGB565(0,42,148), RGB565(0,80,175),
+        RGB565(0,125,180), RGB565(0,185,175), RGB565(0,215,100),
+        RGB565(75,235,35), RGB565(185,245,0), RGB565(255,210,0),
+        RGB565(255,140,0), RGB565(255,65,0), RGB565(255,25,0)
+    };
+''','')
+    edit(p,'gfx_fill(x0,base-bh,x1-x0,bh,heat[q]);',
+         'gfx_fill(x0,base-bh,x1-x0,bh,heat[q>=14u?7u:(q+1u)/2u]);')
+    edit(p,'gfx_fill(x0,y0,x1-x0,y1-y0,heat[prev]);',
+         'gfx_fill(x0,y0,x1-x0,y1-y0,heat[prev>=14u?7u:(prev+1u)/2u]);')
+    p='tests/host/gfxTest.c'
+    edit(p,'// Past 16 colors on the screen a color gets the nearest one already there',
+         '''// Waterfall reserves its heat colors before status and text draw.
+    gfx_clear(0);
+    const color_t heat[]={0,RGB565(0,0,24),RGB565(0,0,64),RGB565(0,38,145),
+        RGB565(0,145,170),RGB565(35,205,60),RGB565(255,200,0),RGB565(255,35,0)};
+    gfx_reserve_colors(heat,8);
+    for(int i=1;i<16;++i)gfx_pixel(i,1,C(i));
+    for(int i=0;i<8;++i){
+        gfx_pixel(i,2,heat[i]);
+        CHECK(gfx_get_pixel(i,2)==heat[i]);
+    }
+    // Past 16 colors on the screen a color gets the nearest one already there''')
+    p='tests/host/radioCoreTest.c'
+    edit(p,'''    CHECK(sm.view.monitor_scan.spectrum_seq>0 && (sm.view.monitor_scan.spectrum_row[32]&15u)!=0);
+    CHECK(sm.view.monitor_scan.state!=MC_HELD && sm.view.monitor_scan.state!=MC_VERIFY);''',
+         '''    CHECK(sm.view.monitor_scan.spectrum_seq>0 && (sm.view.monitor_scan.spectrum_row[32]&15u)!=0);
+    CHECK(sm.view.monitor_scan.spectrum_peak_dbm==-60 && sm.view.monitor_scan.spectrum_peak_bin==32);
+    CHECK(sm.view.monitor_scan.state!=MC_HELD && sm.view.monitor_scan.state!=MC_VERIFY);''')
+    edit(p,'''    CHECK(scan_hw_rx_only && sm.monitor_saved_ch.rx_hz==center);
+    req(RREQ_PTT,1);req(RREQ_PTT,0);''',
+         '''    CHECK(scan_hw_rx_only && sm.monitor_saved_ch.rx_hz==center);
+    // Even high raw RSSI is black when noise squelch rejects every bin.
+    CHECK(sm.monitor_saved_squelch!=0);
+    hw.st.noise=255;hw.st.rssi_dbm=-70;
+    run(3000);
+    CHECK(sm.view.monitor_scan.spectrum_seq>0 && sm.view.monitor_scan.spectrum_peak_dbm==0);
+    for(unsigned i=0;i<33;++i)CHECK(sm.view.monitor_scan.spectrum_row[i]==0);
+    req(RREQ_PTT,1);req(RREQ_PTT,0);''')
+    edit('docs/spec/radio-features.md',
+         'The RF view is a sequential sweep, not an instantaneous FFT.',
+         'The RF view is a sequential sweep, not an instantaneous FFT. With squelch enabled, each dedicated panorama bin must pass the saved noise squelch; off-channel noise is black. Peak frequency and RSSI use the strongest unquantized accepted sample, not the first saturated color. Equal readings prefer the center-nearest measured bin.')
+    edit('docs/user/12-scan.md','Audio FFT remains a separate decoder aid.',
+         'Noise squelch suppresses empty RF bins; the peak label shows actual measured RSSI in dBm. Audio FFT remains a separate decoder aid showing demodulated audio, not carrier strength.')
+
+
 def integrate(tree):
     edits = {}
     def edit(rel, old, new):
@@ -1238,6 +1339,7 @@ int main(void)
     refine_waterfalls(edit)
     integrate_centered_rf(edit)
     reuse_hostlink_view(edit)
+    waterfall_hardware_feedback(edit)
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 

@@ -135,11 +135,12 @@ static bool rf_ui_key(const input_event_t *ev)
 static void rf_ui_draw(void)
 {
     const radio_monitor_view_t *m=&ui_view()->monitor_scan;
-    static const color_t palette[]={0,RGB565(0,0,40),RGB565(0,15,100),RGB565(0,55,155),
-        RGB565(0,140,170),RGB565(40,215,60),RGB565(255,200,0),RGB565(255,35,0)};
+    static const color_t palette[]={0,RGB565(0,0,24),RGB565(0,0,64),RGB565(0,38,145),
+        RGB565(0,145,170),RGB565(35,205,60),RGB565(255,200,0),RGB565(255,35,0)};
     const font_t *f=ui_layout.tiny;
     char line[40];sbuf_t b;
     gfx_clear(ui_col.bg);
+    gfx_reserve_colors(palette,8); // preserve heat colors on 16-color LCD
     int top=ui_draw_top(ui_view(),&ui_st,rf_ui_full?"Full waterfall":"RF waterfall",NULL)+2;
     int w=gfx_width(), bottom=ui_layout.hint_y-f->h-2;
     if(!monitor_active()||m->restore_fault||m->spectrum_bins<2||m->spectrum_bins>65){
@@ -148,11 +149,8 @@ static void rf_ui_draw(void)
             rf_direct?"OK start / select span":"No bounded sweep",ui_col.fg);
     }else{
         rf_ui_collect(m);
-        unsigned peak=0,peak_level=0;
-        for(unsigned i=0;i<m->spectrum_bins;++i){
-            unsigned level=rf_ui_level(0,i);
-            if(level>peak_level){peak_level=level;peak=i;}
-        }
+        unsigned peak=m->spectrum_peak_bin;
+        bool have_peak=rf_ui_count && m->spectrum_peak_dbm<0 && peak<m->spectrum_bins;
         uint32_t center=m->spectrum_first+(m->spectrum_bins-1u)*m->spectrum_step/2u;
         sb_init(&b,line,sizeof line);sb_freq(&b,center);
         sb_str(&b,"  ");
@@ -162,7 +160,7 @@ static void rf_ui_draw(void)
         sb_str(&b,"k");
         gfx_text(f,2,top,line,ui_col.fg);top+=f->h+1;
         sb_init(&b,line,sizeof line);
-        if(peak_level) {sb_str(&b,"Peak ");sb_freq(&b,m->spectrum_first+peak*m->spectrum_step);}
+        if(have_peak) {sb_str(&b,"Pk ");sb_freq(&b,m->spectrum_first+peak*m->spectrum_step);sb_chr(&b,' ');sb_i32(&b,m->spectrum_peak_dbm);sb_str(&b,"dBm");}
         else sb_str(&b,"No peak above floor");
         gfx_text(f,2,top,line,ui_col.fg);top+=f->h+1;
         int h=bottom-top;
@@ -175,16 +173,22 @@ static void rf_ui_draw(void)
                 edges[bin]=(int16_t)((int)bin*w/m->spectrum_bins);
             if(!rf_ui_full){
             gfx_hline(0,base,w,ui_col.line);
+            int last_y=base;
             for(unsigned bin=0;bin<m->spectrum_bins;++bin){
                 int x0=edges[bin],x1=edges[bin+1u];
                 unsigned level=rf_ui_level(0,bin);
-                if(level){
-                    int bh=(int)level*(trace-1)/15;
-                    if(bh>0)gfx_fill(x0,base-bh,x1-x0,bh,palette[(level+1u)/2u>7u?7u:(level+1u)/2u]);
-                }
+                int y=base-(int)level*(trace-1)/15;
+                unsigned q=(level+1u)/2u;if(q>7u)q=7u;
+                color_t c=q?palette[q]:ui_col.line;
+                // Step trace represents measured bin widths; no invented
+                // frequencies, interpolated peaks or giant filled columns.
+                gfx_hline(x0,y,x1-x0,c);
+                if(bin && y!=last_y)gfx_vline(x0,y<last_y?y:last_y,
+                    (y<last_y?last_y-y:y-last_y)+1,c);
+                last_y=y;
             }
             }
-            if(!rf_ui_full && peak_level){
+            if(!rf_ui_full && have_peak){
                 int x=edges[peak]+(edges[peak+1u]-edges[peak])/2;
                 gfx_fill(x-1,top,3,2,RGB565(255,220,0));
             }

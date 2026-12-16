@@ -10,22 +10,23 @@
 typedef struct {
     uint32_t first, step, last_id, seq;
     uint8_t pending[33], row[33];
-    uint8_t last_bin;
+    int16_t pending_peak, row_peak; // 0 means no displayed measurement
+    uint8_t last_bin, pending_peak_bin, row_peak_bin, center_bin;
     bool seen;
 } rf_capture_t;
 
 bool rf_capture_reset(rf_capture_t *c, uint32_t first, uint32_t step)
 {
     if (!c || !first || !step || step > (UINT32_MAX-first)/64u) return false;
-    __builtin_memset(c,0,sizeof *c);c->first=first;c->step=step;return true;
+    __builtin_memset(c,0,sizeof *c);c->first=first;c->step=step;c->center_bin=32;return true;
 }
 static uint8_t rf_capture_level(int16_t dbm)
 {
     // Fixed RSSI display floor, independent of the scan discovery threshold.
     // Preserve absolute signal contrast instead of coloring idle noise.
-    if(dbm <= -125) return 0;
+    if(dbm <= -115) return 0;
     if(dbm >= -45) return 15;
-    return (uint8_t)(((dbm+125)*15+40)/80);
+    return (uint8_t)(1u+(unsigned)(dbm+114)*14u/69u);
 }
 /* Return true once a new row is published on a forward tune-ID wrap in frequency.
  * Same tune ID may improve a bin but must not publish. Stale ID, out-of-raster
@@ -42,7 +43,9 @@ bool rf_capture_sample(rf_capture_t *c,uint32_t hz,uint32_t id,int16_t dbm,bool 
         if(advance>=UINT32_C(0x80000000) || (!advance && bin!=c->last_bin))return false;
         if(advance && bin<=c->last_bin){
             __builtin_memcpy(c->row,c->pending,sizeof c->row);
-            __builtin_memset(c->pending,0,sizeof c->pending);++c->seq;publish=true;
+            __builtin_memset(c->pending,0,sizeof c->pending);
+            c->row_peak=c->pending_peak;c->row_peak_bin=c->pending_peak_bin;
+            c->pending_peak=0;c->pending_peak_bin=0;++c->seq;publish=true;
         }
     }
     c->seen=true;c->last_id=id;c->last_bin=(uint8_t)bin;
@@ -50,6 +53,13 @@ bool rf_capture_sample(rf_capture_t *c,uint32_t hz,uint32_t id,int16_t dbm,bool 
         unsigned shift=(bin&1u)*4u;uint8_t *p=&c->pending[bin/2u];
         unsigned v=rf_capture_level(dbm);
         if(v>((*p>>shift)&15u))*p=(uint8_t)((*p&~(15u<<shift))|(v<<shift));
+        // A saturated display color is not a tie in the measured RSSI.
+        // If actual RSSI ties, prefer its measured bin nearest the center.
+        int d=(int)bin-c->center_bin, old=(int)c->pending_peak_bin-c->center_bin;
+        if(v && (!c->pending_peak || dbm>c->pending_peak ||
+                 (dbm==c->pending_peak && d*d<old*old))){
+            c->pending_peak=dbm;c->pending_peak_bin=(uint8_t)bin;
+        }
     }
     return publish;
 }
@@ -119,6 +129,14 @@ int main(void){rf_capture_t c;unsigned rows=0;
     assert(wf_reset(&w,446000000,6250));
     ++c.seq;assert(!rf_capture_to_history(&c,&w,&consumed));
     assert(rf_capture_reset(&c,446000000,6250)&&!rf_capture_pixel(&c,1));
+    // A quiet, high-RSSI bin is excluded by the caller; it must not
+    // dominate the real measured peak. Saturated bins retain raw RSSI.
+    assert(rf_capture_reset(&c,438010000,6250));c.center_bin=8;
+    for(unsigned b=0;b<17;++b)
+        assert(!rf_capture_sample(&c,c.first+b*c.step,b+1,-35-(b==8?0:5),true,b==7||b==8));
+    assert(rf_capture_sample(&c,c.first,18,-40,true,false));
+    assert(c.row_peak==-35 && c.row_peak_bin==8);
+    assert(rf_capture_pixel(&c,7)==15 && rf_capture_pixel(&c,8)==15 && !rf_capture_pixel(&c,0));
     printf("RF capture: %u rows, skipped bins, weak RSSI, stale/rollover tune IDs passed; state %zu B\n",rows,sizeof c);return 0;
 }
 #endif
