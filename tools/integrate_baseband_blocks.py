@@ -236,6 +236,238 @@ def refine_waterfalls(edit):
     if (i == MS_START) {
         static const uint8_t filters[] = {''')
 
+def integrate_centered_rf(edit):
+    # Keep original Frequency Scan request and ownership paths. A dedicated
+    # spectrum request may reconfigure only its own RX-only session.
+    edit('core/radio/monitor_cw.h','bool auto_resume, auto_digital;',
+         'bool auto_resume, auto_digital, spectrum_only;')
+    edit('core/radio/radio.h','uint8_t spectrum_bins, spectrum_row[32];\n\tbool spectrum_continuous;',
+         'uint8_t spectrum_bins, spectrum_row[33];\n\tbool spectrum_continuous, spectrum_only;')
+    edit('core/radio/radio.h',
+         'bool radio_req_monitor_scan_start(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz, int16_t threshold_dbm, uint8_t filter);',
+         'bool radio_req_monitor_scan_start(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz, int16_t threshold_dbm, uint8_t filter);\n'
+         'bool radio_req_monitor_spectrum(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz);')
+    edit('core/radio/radio_sm.h','RREQ_MONITOR_SCAN_START,\t// radio task copies the queued configuration',
+         'RREQ_MONITOR_SCAN_START,\t// radio task copies the queued configuration\n'
+         '\tRREQ_MONITOR_SPECTRUM_START, // start/reconfigure only the dedicated RX panorama')
+    edit('core/radio/radio_sm.h','type == RREQ_MONITOR_SCAN || type == RREQ_MONITOR ||',
+         'type == RREQ_MONITOR_SCAN || type == RREQ_MONITOR_SPECTRUM_START || type == RREQ_MONITOR ||')
+    edit('core/radio/radio_sm.h','bool monitor_saved_vfo, monitor_saved_open;',
+         'bool monitor_saved_vfo, monitor_saved_open, monitor_spectrum_starting;')
+    edit('core/radio/radio_task.c','} else if (req.type == RREQ_MONITOR_SCAN_START) {',
+         '} else if (req.type == RREQ_MONITOR_SCAN_START || req.type == RREQ_MONITOR_SPECTRUM_START) {')
+    p='core/radio/radio_task.c'
+    edit(p,'''bool radio_req_monitor_scan_start(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz, int16_t threshold_dbm, uint8_t filter)
+{
+    '''.replace('    ','\t',1),
+         '''static bool monitor_start_request(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz,
+                                  int16_t threshold_dbm, uint8_t filter, bool spectrum)
+{
+\t''')
+    edit(p,'''static const radio_req_t req = { .type = RREQ_MONITOR_SCAN_START };
+\t\tpending_monitor = (struct mc_cfg){ .lo = lo_hz, .hi = hi_hz, .step = step_hz,
+\t\t\t.threshold = threshold_dbm, .filter = filter };''',
+         '''const radio_req_t req = { .type = spectrum ? RREQ_MONITOR_SPECTRUM_START : RREQ_MONITOR_SCAN_START };
+        pending_monitor = (struct mc_cfg){ .lo = lo_hz, .hi = hi_hz, .step = step_hz,
+            .threshold = threshold_dbm, .filter = filter, .spectrum_only=spectrum };''')
+    edit(p,'bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)',
+         '''bool radio_req_monitor_scan_start(uint32_t lo_hz,uint32_t hi_hz,uint32_t step_hz,int16_t threshold_dbm,uint8_t filter)
+{
+    return monitor_start_request(lo_hz,hi_hz,step_hz,threshold_dbm,filter,false);
+}
+bool radio_req_monitor_spectrum(uint32_t lo_hz,uint32_t hi_hz,uint32_t step_hz)
+{
+    if(!step_hz || hi_hz<=lo_hz || (hi_hz-lo_hz)%step_hz ||
+       (hi_hz-lo_hz)/step_hz>64u || (((hi_hz-lo_hz)/step_hz)&1u))return false;
+    return monitor_start_request(lo_hz,hi_hz,step_hz,-90,MC_ANALOG,true);
+}
+bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)''')
+    p='core/radio/radio_sm.c'
+    edit(p,'v->auto_digital = s->owns_rx && scan->cfg.auto_digital;',
+         'v->auto_digital = s->owns_rx && scan->cfg.auto_digital;\n'
+         '\tv->spectrum_only = s->owns_rx && scan->cfg.spectrum_only;')
+    # Ordinary scans still require an idle receiver. User-initiated panorama
+    # may interrupt analog RX only after the hardware TX interlock is acquired.
+    edit(p,'''if (sm->view.state != RS_IDLE || sm->ptt || sm->hotspot || sm->standby || sm->power_off_req ||
+\t    BENCH_HELD(sm) || board.radio->monitor_rx_only == NULL)''',
+         '''bool analog_rx=sm->monitor_spectrum_starting && sm->view.state==RS_RX &&
+        sm->view.ch.mode==RADIO_MODE_FM;
+    if ((sm->view.state != RS_IDLE && !analog_rx) || sm->ptt || sm->hotspot || sm->standby || sm->power_off_req ||
+        BENCH_HELD(sm) || board.radio->monitor_rx_only == NULL)''')
+    edit(p,'if (span / cfg->step > 63u || span / cfg->step < 1u ||',
+         'if (span / cfg->step > 64u || span / cfg->step < 1u ||')
+    edit(p,'v->spectrum_bins = (uint8_t)(span / cfg->step + 1u);',
+         'v->spectrum_bins = (uint8_t)(span / cfg->step + 1u);\n'
+         '\tv->spectrum_continuous = cfg->spectrum_only;')
+    edit(p,'''if (!requested || sm->monitor_session.owns_rx)
+\t\treturn false;
+\tstruct mc_cfg cfg = *requested;''',
+         '''if(!requested)return false;
+    struct mc_session *session=&sm->monitor_session;
+    bool rezoom=session->owns_rx;
+    if(rezoom && (!requested->spectrum_only || !session->scan.cfg.spectrum_only || session->restore_fault))
+        return false;
+    if(requested->spectrum_only){
+        uint32_t lo=requested->lo,hi=requested->hi,step=requested->step;
+        uint32_t center=rezoom?sm->monitor_saved_ch.rx_hz:sm->view.ch.rx_hz;
+        if(requested->auto_digital || requested->list_count || requested->filter!=MC_ANALOG ||
+           step<6250u || hi<=lo || (hi-lo)%step || (hi-lo)/step>64u || (((hi-lo)/step)&1u) ||
+           lo+(hi-lo)/2u!=center || !monitor_allowed(lo,NULL) || !monitor_allowed(hi,NULL))
+            return false;
+    }
+    struct mc_cfg cfg = *requested;''')
+    edit(p,'enum mc_action action = mc_session_start(&sm->monitor_session, &cfg, now_ms, &monitor_ops, sm);',
+         '''// Zoom reuses the existing saved channel and asserted TX gate.
+    sm->monitor_spectrum_starting=cfg.spectrum_only;
+    enum mc_action action = rezoom ?
+        mc_session_apply(session,mc_start(&session->scan,&cfg,now_ms,monitor_allowed,sm),&monitor_ops,sm) :
+        mc_session_start(session,&cfg,now_ms,&monitor_ops,sm);
+    sm->monitor_spectrum_starting=false;''')
+    # Dedicated sweep cannot fall back into discovery/protocol probing.
+    edit(p,'session->scan.cfg.auto_digital || session->scan.cfg.filter == MC_FREQ_COPY)',
+         'session->scan.cfg.auto_digital || session->scan.cfg.spectrum_only || session->scan.cfg.filter == MC_FREQ_COPY)')
+    p='core/ui/ui_menus.c'
+    edit(p,'if (i == T_AUDIO_WATERFALL)\n\t\treturn CONFIG_CW || CONFIG_APRS_RX;',
+         'if (i == T_AUDIO_WATERFALL)\n\t\treturn false; // Signal Tools owns spectrum/FFT entry points')
+    edit(p,'''    '''.replace('    ','\t')+'''if (i == T_AUDIO_WATERFALL) {
+\t\tstr_copy(it->label, sizeof it->label, "Audio waterfall");
+\t\titem_num(it, (uint16_t)(row + 1u));
+\t\treturn;
+\t}
+''','')
+    edit(p,'''#if CONFIG_CW || CONFIG_APRS_RX
+\tif (tools_row(row) == T_AUDIO_WATERFALL) {
+#if CONFIG_CW
+\t\tui_push(SCR_AUDIO_FFT, 0);
+#else
+\t\tui_push(SCR_APRS_SCOPE, 0);
+#endif
+\t\treturn;
+\t}
+#endif
+''','')
+    edit(p,'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 11u : 0u);',
+         'return (CONFIG_MONITOR_SCAN ? 2u : 0u) + (CONFIG_CW ? 11u : 0u);')
+    edit(p,'"FT2 receive", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"',
+         '"FT2 receive", "Audio FFT", "POCSAG alpha", "POCSAG numeric"')
+    edit(p,'''if (i == 0) {
+\t\tstr_copy(it->label, sizeof it->label, TR(MSCAN_TITLE, "Frequency Scan"));''',
+         '''if(i==(CONFIG_CW?2u:1u)){
+        str_copy(it->label,sizeof it->label,"RF waterfall");
+        return;
+    }
+    if (i == 0) {
+        str_copy(it->label, sizeof it->label, TR(MSCAN_TITLE, "Frequency Scan"));''')
+    edit(p,'''if (i == 0) {
+\t\tui_push(SCR_MONITOR_SCAN, 0);''',
+         '''if(i==(CONFIG_CW?2u:1u)){
+        ui_push(SCR_RF_WATERFALL,1u);
+        return;
+    }
+    if (i == 0) {
+        ui_push(SCR_MONITOR_SCAN, 0);''')
+    edit(p,'ui_draw_top(v, &ui_st, "Audio waterfall", NULL)',
+         'ui_draw_top(v, &ui_st, "Audio FFT", NULL)')
+    # Simulate the same direct ownership and geometry contract as the radio.
+    p='tests/host/sim/ui_sim.c'
+    edit(p,'bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)',
+         '''bool radio_req_monitor_spectrum(uint32_t lo,uint32_t hi,uint32_t step)
+{
+    if(view.monitor_scan.state!=MC_OFF && !view.monitor_scan.spectrum_only)return false;
+    if(!step || hi<=lo || (hi-lo)/step>64u || lo+(hi-lo)/2!=view.ch.rx_hz)return false;
+    if(!radio_req_monitor_scan_start(lo,hi,step,-90,MC_ANALOG))return false;
+    view.monitor_scan.spectrum_first=lo;
+    view.monitor_scan.spectrum_step=step;
+    view.monitor_scan.spectrum_bins=(uint8_t)((hi-lo)/step+1u);
+    view.monitor_scan.spectrum_continuous=view.monitor_scan.spectrum_only=true;
+    changed();return true;
+}
+bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)''')
+    edit(p,'case RADIO_MONITOR_STOP: m->state = MC_OFF; break;',
+         'case RADIO_MONITOR_STOP: m->state = MC_OFF; m->spectrum_only=m->spectrum_continuous=false; break;')
+    p='tests/host/uiSignalToolsTest.c'
+    edit(p,'{"Audio waterfall", SCR_AUDIO_FFT},','{"Audio FFT", SCR_AUDIO_FFT},')
+    edit(p,'{"FT2 receive",10},{"Audio waterfall",7},','{"FT2 receive",10},{"Audio FFT",7},')
+    edit(p,'''    // Ordinary Tools waterfall must be the same native capture path.
+    sim_reset(screen,SIM_MAP_K);
+    if(run("vfokey dlmode:fm")){
+        ui_push(SCR_TOOLS,0);
+        CHECK(select_named_tool(SCR_TOOLS,"Audio waterfall"));
+        CHECK(ui_frame()->scr==SCR_AUDIO_FFT && sim_view()->cw.active && sim_view()->cw.data_rx==7u);
+        CHECK(run("back"));
+        CHECK(!sim_view()->cw.active && sim_rec.tx_count==0);
+    }''',
+         '''    // No duplicate waterfall in Tools. Signal Tools owns both real views.
+    sim_reset(screen,SIM_MAP_K);
+    if(run("vfokey dlmode:fm 1 4 5 5 ok")){
+        ui_push(SCR_TOOLS,0);
+        CHECK(!select_named_tool(SCR_TOOLS,"Audio waterfall"));
+        CHECK(!select_named_tool(SCR_TOOLS,"RF waterfall"));
+        CHECK(select_named_tool(SCR_TOOLS,"Signal tools"));
+        CHECK(select_named_tool(SCR_SIGNAL_TOOLS,"RF waterfall"));
+        CHECK(ui_frame()->scr==SCR_RF_WATERFALL);
+        CHECK(sim_view()->monitor_scan.spectrum_only);
+        CHECK(sim_view()->monitor_scan.spectrum_first==145300000u);
+        CHECK(sim_view()->monitor_scan.spectrum_bins==65u && sim_view()->monitor_scan.spectrum_step==6250u);
+        static const uint32_t spans[]={100000,200000,400000,800000,1600000};
+        for(unsigned i=0;i<5u;i++){
+            char key[2]={(char)('1'+i),0}; CHECK(run(key));
+            const radio_monitor_view_t *m=&sim_view()->monitor_scan;
+            CHECK(m->spectrum_only && m->spectrum_first==145500000u-spans[i]/2u);
+            CHECK((m->spectrum_bins-1u)*m->spectrum_step==spans[i]);
+        }
+        CHECK(run("ok"));
+        CHECK(sim_view()->monitor_scan.state==MC_PAUSED);
+        CHECK(run("back expect:screen=signal-tools"));
+        CHECK(sim_view()->monitor_scan.state==MC_OFF && !sim_view()->monitor_scan.spectrum_only && sim_rec.tx_count==0);
+    }''')
+    p='tests/host/radioCoreTest.c'
+    edit(p,'static void test_monitor_scan(void)\n{',
+         '''static void test_centered_rf(void)
+{
+    setup_codeplug();start();
+    uint32_t center=hw.rx_hz;
+    struct mc_cfg cfg={.lo=center-200000u,.hi=center+200000u,.step=6250,
+        .threshold=-90,.filter=MC_ANALOG,.spectrum_only=true};
+    // A strong FM signal may already have opened squelch when panorama opens.
+    uint8_t thr=radio_sm_squelch_open_below(sm.view.squelch);
+    rx_signal(thr?thr-1u:0u,true);poll_for(RADIO_POLL_MS);
+    CHECK(sm.view.state==RS_RX);
+    hw.st.rssi_dbm=-60;
+    CHECK(radio_sm_monitor_start(&sm,&cfg,now));
+    CHECK(sm.view.monitor_scan.spectrum_continuous && sm.view.monitor_scan.spectrum_only);
+    CHECK(sm.view.monitor_scan.spectrum_bins==65 && sm.view.monitor_scan.spectrum_step==6250);
+    CHECK(scan_hw_rx_only && sm.monitor_saved_ch.rx_hz==center);
+    run(4000);
+    CHECK(sm.view.monitor_scan.spectrum_seq>0 && (sm.view.monitor_scan.spectrum_row[32]&15u)!=0);
+    CHECK(sm.view.monitor_scan.state!=MC_HELD && sm.view.monitor_scan.state!=MC_VERIFY);
+    // Reject a nonsymmetric or foreign request without giving up the RX gate.
+    struct mc_cfg bad=cfg;bad.lo+=6250u;
+    CHECK(!radio_sm_monitor_start(&sm,&bad,now) && scan_hw_rx_only);
+    cfg.lo=center-50000u;cfg.hi=center+50000u;
+    CHECK(radio_sm_monitor_start(&sm,&cfg,now));
+    CHECK(sm.view.monitor_scan.spectrum_bins==17 && sm.view.monitor_scan.spectrum_seq==0);
+    CHECK(scan_hw_rx_only && sm.monitor_saved_ch.rx_hz==center);
+    req(RREQ_PTT,1);req(RREQ_PTT,0);
+    CHECK(!hw.keyed && hw.tx_calls==0);
+    req(RREQ_MONITOR_SCAN,RADIO_MONITOR_STOP);
+    CHECK(!scan_hw_rx_only && hw.rx_hz==center && !sm.view.monitor_scan.spectrum_only);
+}
+
+static void test_monitor_scan(void)
+{''')
+    edit(p,'test_fast_waterfall();','test_fast_waterfall();\n\ttest_centered_rf();')
+    # User-facing controls and actual RF resolution/limitations.
+    edit('docs/user/12-scan.md',
+         'In the modem-free RF waterfall, **1** toggles the continuous RSSI sweep.',
+         'Open **Signal Tools > RF waterfall** for a centered receive-only panorama. Keys 1–5 choose 100, 200, 400, 800 or 1600 kHz; the default 400 kHz uses 65 measured positions at 6.25 kHz intervals. Up/Down also change span, 6 toggles full waterfall, 7 toggles the scan cursor, OK pauses/resumes, and Back restores the original channel. At a band edge the actual span shrinks symmetrically. The sweep is sequential RSSI, not a simultaneous wideband FFT; short transmissions may be missed. Audio FFT remains a separate decoder aid.\n\n'
+         'In the Frequency Scan RF waterfall, **1** toggles the continuous RSSI sweep.')
+    edit('docs/spec/radio-features.md',
+         'In continuous RF waterfall mode, a valid settled RSSI measurement advances',
+         'The dedicated centered panorama uses up to 65 RSSI raster positions (6.25 kHz intervals at the default 400 kHz span). Span changes retain the original saved channel and the hardware receive-only lock. The RF view is a sequential sweep, not an instantaneous FFT.\n\n'
+         'In continuous RF waterfall mode, a valid settled RSSI measurement advances')
+
+
 def integrate(tree):
     edits = {}
     def edit(rel, old, new):
@@ -979,6 +1211,7 @@ int main(void)
     edit('tests/host/uiSignalToolsTest.c','signal_tools_access_test(screen);',
          'signal_tools_access_test(screen);\n\tpc_menu_access_test(screen);')
     refine_waterfalls(edit)
+    integrate_centered_rf(edit)
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 

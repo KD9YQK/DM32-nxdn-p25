@@ -158,10 +158,12 @@ static unsigned events;static uint32_t last;
 static void event(void *ctx,st_mode mode,uint32_t value,const ps_event_t *p){(void)ctx;assert(mode==active);assert(!p);++events;last=value;}
 int main(void){int16_t pcm[1024]={0};
     assert(st_start(ST_WATERFALL,0,false));
-    assert(st_feed(ST_AF,8000,pcm,1023,event,0)&&!events);
+    assert(st_feed(ST_AF,8000,pcm,AW_BLOCKS*AF_N-1u,event,0)&&!events);
     assert(!st_feed(ST_DISCRIMINATOR,8000,pcm,1,event,0));
-    assert(st_feed(ST_AF,8000,pcm,1024,event,0)&&events==1&&st_pixel(0,0)==1&&st_pixel(1,0)==0);
-    assert(!st_start(ST_POCSAG,999,false));assert(st_pixel(0,0)==1);
+    /* A real silence row is black; check count as well as color so the
+     * test distinguishes a delivered row from an uninitialized one. */
+    assert(st_feed(ST_AF,8000,pcm,AW_BLOCKS*AF_N,event,0)&&events==1&&st.aw.view.count==2&&st_pixel(0,0)==0&&st_pixel(1,0)==0);
+    assert(!st_start(ST_POCSAG,999,false));assert(st.aw.view.count==2);
     assert(st_start(ST_DTMF,0,false));assert(!st_pixel(0,0));events=0;
     for(unsigned i=0;i<800;++i)pcm[i]=(int16_t)lround(8000*sin(6.283185307179586*697*i/8000)+8000*sin(6.283185307179586*1209*i/8000));
     assert(st_feed(ST_AF,8000,pcm,200,event,0)&&!events);st_gap();

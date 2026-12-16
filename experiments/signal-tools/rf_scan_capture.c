@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Radio-task-side collector for a bounded 64-position Frequency Scan raster.
+/* Radio-task-side collector for a bounded 65-position Frequency Scan raster.
  * Caller supplies the current tune ID and settled raw RSSI, before thresholding.
  * One owner; publish a copy of the completed row using the existing view lock.
  * No tuning, TX, or audio control. Zero nibble means below display floor or no measurement. */
@@ -9,14 +9,14 @@
 
 typedef struct {
     uint32_t first, step, last_id, seq;
-    uint8_t pending[32], row[32];
+    uint8_t pending[33], row[33];
     uint8_t last_bin;
     bool seen;
 } rf_capture_t;
 
 bool rf_capture_reset(rf_capture_t *c, uint32_t first, uint32_t step)
 {
-    if (!c || !first || !step || step > (UINT32_MAX-first)/63u) return false;
+    if (!c || !first || !step || step > (UINT32_MAX-first)/64u) return false;
     __builtin_memset(c,0,sizeof *c);c->first=first;c->step=step;return true;
 }
 static uint8_t rf_capture_level(int16_t dbm)
@@ -35,7 +35,7 @@ bool rf_capture_sample(rf_capture_t *c,uint32_t hz,uint32_t id,int16_t dbm,bool 
 {
     if(!c || !c->step || !settled || hz<c->first) return false;
     uint32_t delta=hz-c->first, bin=delta/c->step;
-    if(bin>=64 || delta%c->step) return false;
+    if(bin>=65 || delta%c->step) return false;
     bool publish=false;
     if(c->seen){
         uint32_t advance=id-c->last_id;
@@ -55,9 +55,10 @@ bool rf_capture_sample(rf_capture_t *c,uint32_t hz,uint32_t id,int16_t dbm,bool 
 }
 uint8_t rf_capture_pixel(const rf_capture_t *c,unsigned bin)
 {
-    return c && c->seq && bin<64?(uint8_t)((c->row[bin/2u]>>((bin&1u)*4u))&15u):0;
+    return c && c->seq && bin<65?(uint8_t)((c->row[bin/2u]>>((bin&1u)*4u))&15u):0;
 }
-/* Consume completed rows under the existing view lock. Sequence is owned
+/* Legacy 64-bin prototype history adapter (native RF view uses all 65).
+ * Consume completed rows under the existing view lock. Sequence is owned
  * by the consumer; do not replay a row on repeated UI refreshes.
  * A skipped producer row is represented by a blank history row. */
 bool rf_capture_to_history(const rf_capture_t *c,wf_t *w,uint32_t *consumed)
@@ -90,17 +91,17 @@ int main(void){rf_capture_t c;unsigned rows=0;
     assert(rf_capture_reset(&c,145000000,12500));
     uint32_t id=UINT32_MAX-15u;
     for(unsigned pass=0;pass<40;++pass){
-        for(unsigned b=0;b<64;++b){
+        for(unsigned b=0;b<65;++b){
             if(b==3||b==4)continue;
             uint32_t hz=c.first+b*c.step;++id;
             assert(!rf_capture_sample(&c,hz,id,-30,false,true));
             bool pub=rf_capture_sample(&c,hz,id,-130,true,b!=5);
             assert(pub==(pass>0&&b==0));rows+=pub;
-            if(b==1)assert(!rf_capture_sample(&c,hz,id,-30,true,true));
+            if(b==1 || b==64)assert(!rf_capture_sample(&c,hz,id,-30,true,true));
             assert(!rf_capture_sample(&c,hz,id-1,-30,true,true));
             assert(!rf_capture_sample(&c,hz+1,id,-30,true,true));
         }
-        if(pass){assert(rf_capture_pixel(&c,0)==0);assert(rf_capture_pixel(&c,1)==15);
+        if(pass){assert(rf_capture_pixel(&c,0)==0);assert(rf_capture_pixel(&c,1)==15&&rf_capture_pixel(&c,64)==15);
             assert(!rf_capture_pixel(&c,3)&&!rf_capture_pixel(&c,4)&&!rf_capture_pixel(&c,5));}
     }
     assert(rows==39&&c.seq==39);

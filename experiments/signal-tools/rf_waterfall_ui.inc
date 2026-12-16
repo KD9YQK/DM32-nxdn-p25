@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Included by ui_menus.c, after monitor_save/monitor_leave. UI-task only.
  * A completed receiver-owned scan row is already copied into ui_view().
- * Never requests a tune or new RF ownership. */
+ * Dedicated mode requests only RX-owned spectrum sweeps. */
 #define RF_UI_ROWS 32u
-static uint8_t rf_ui_history[RF_UI_ROWS][32];
+static uint8_t rf_ui_history[RF_UI_ROWS][33];
 static uint8_t rf_ui_next, rf_ui_count;
 static uint32_t rf_ui_seq;
 static bool rf_ui_seen;
@@ -12,17 +12,63 @@ static uint8_t rf_ui_bins;
 static bool rf_ui_full;
 static bool rf_ui_cursor=false;
 static bool rf_ui_center=true;
-static void rf_ui_enter(void)
+static void rf_ui_reset(void)
 {
     rf_ui_next=rf_ui_count=0;
     rf_ui_seq=0;
     rf_ui_seen=false;
     rf_ui_first=rf_ui_step=0;rf_ui_bins=0;
 }
+// Five real spans. The 65-position raster includes the center itself,
+// 32 bins on either side at the default 6.25 kHz spacing.
+static const uint32_t rf_steps[]={6250,6250,6250,12500,25000};
+static const uint8_t rf_half_bins[]={8,16,32,32,32};
+static uint32_t rf_tuned_hz;
+static uint8_t rf_zoom=2;
+static bool rf_direct,rf_requested;
+static bool rf_request_span(unsigned zoom)
+{
+    if(zoom>=5u)return false;
+    const radio_monitor_view_t *m=&ui_view()->monitor_scan;
+    if(monitor_active() && !m->spectrum_only)return false;
+    uint32_t step=rf_steps[zoom],n=0;
+    for(uint8_t i=0;i<board_band_count();++i){
+        if(!monitor_supported_band(i))continue;
+        const band_t *b=&board.bands[i];
+        if(rf_tuned_hz<b->lo_hz || rf_tuned_hz>b->hi_hz)continue;
+        uint32_t a=(rf_tuned_hz-b->lo_hz)/step,z=(b->hi_hz-rf_tuned_hz)/step;
+        if(a>z)a=z;
+        if(a>rf_half_bins[zoom])a=rf_half_bins[zoom];
+        if(a>n)n=a;
+    }
+    if(!n || !board_in_band(rf_tuned_hz-n*step,false) ||
+       !board_in_band(rf_tuned_hz+n*step,false))return false;
+    if(!radio_req_monitor_spectrum(rf_tuned_hz-n*step,rf_tuned_hz+n*step,step))return false;
+    rf_requested=true;
+    rf_zoom=(uint8_t)zoom;rf_ui_reset();
+    return true;
+}
+static void rf_ui_enter(void)
+{
+    rf_ui_reset();
+    rf_direct=ui_frame()->arg==1u;
+    rf_requested=false;
+    if(rf_direct){
+        rf_tuned_hz=ui_view()->ch.rx_hz;
+        rf_zoom=2;rf_ui_center=true;rf_ui_cursor=false;rf_ui_full=false;
+        if(!rf_request_span(rf_zoom))ui_toast("Sweep unavailable");
+    }
+}
+static void rf_ui_leave(void)
+{
+    if(rf_direct && rf_requested && (ui_view()->monitor_scan.spectrum_only || !monitor_active()))
+        radio_req_monitor_scan(RADIO_MONITOR_STOP);
+    rf_requested=rf_direct=false;
+}
 static void rf_ui_append(const uint8_t *row)
 {
-    if(row)memcpy(rf_ui_history[rf_ui_next],row,32);
-    else memset(rf_ui_history[rf_ui_next],0,32);
+    if(row)memcpy(rf_ui_history[rf_ui_next],row,33);
+    else memset(rf_ui_history[rf_ui_next],0,33);
     rf_ui_next=(uint8_t)((rf_ui_next+1u)%RF_UI_ROWS);
     if(rf_ui_count<RF_UI_ROWS)++rf_ui_count;
 }
@@ -31,7 +77,7 @@ static void rf_ui_collect(const radio_monitor_view_t *m)
     /* History cannot be reused across changes in scan geometry. */
     if(rf_ui_first!=m->spectrum_first || rf_ui_step!=m->spectrum_step ||
        rf_ui_bins!=m->spectrum_bins){
-        rf_ui_enter();
+        rf_ui_reset();
         rf_ui_first=m->spectrum_first;rf_ui_step=m->spectrum_step;
         rf_ui_bins=m->spectrum_bins;
     }
@@ -45,7 +91,7 @@ static void rf_ui_collect(const radio_monitor_view_t *m)
 }
 static uint8_t rf_ui_level(unsigned age,unsigned bin)
 {
-    if(age>=rf_ui_count || bin>=64)return 0;
+    if(age>=rf_ui_count || bin>=65)return 0;
     unsigned row=(rf_ui_next+RF_UI_ROWS-1u-age)%RF_UI_ROWS;
     return (uint8_t)((rf_ui_history[row][bin/2u]>>((bin&1u)*4u))&15u);
 }
@@ -53,6 +99,21 @@ static bool rf_ui_key(const input_event_t *ev)
 {
     if(ev->gesture!=GESTURE_PRESS)return false;
     const radio_monitor_view_t *m=&ui_view()->monitor_scan;
+    if(rf_direct){
+        if(ev->action>=ACT_DIGIT_1 && ev->action<=ACT_DIGIT_5){
+            if(!rf_request_span(ev->action-ACT_DIGIT_1))ui_toast("Sweep unavailable");
+        }else if(ev->action==ACT_NAV_UP || ev->action==ACT_NAV_DOWN){
+            int z=(int)rf_zoom+(ev->action==ACT_NAV_UP?1:-1);
+            if(z>=0 && z<5 && !rf_request_span((unsigned)z))ui_toast("Sweep unavailable");
+        }else if(ev->action==ACT_DIGIT_6)rf_ui_full=!rf_ui_full;
+        else if(ev->action==ACT_DIGIT_7)rf_ui_cursor=!rf_ui_cursor;
+        else if(ev->action==ACT_SELECT){
+            if(m->spectrum_only && monitor_active() && !m->restore_fault)
+                monitor_select(MS_PAUSE,false);
+            else if(!rf_request_span(rf_zoom))ui_toast("Sweep unavailable");
+        }else return false;
+        ui_dirty();return true;
+    }
     if(!monitor_active()||m->restore_fault)return false;
     if(ev->action==ACT_DIGIT_1){
         radio_req_monitor_scan(RADIO_MONITOR_SPECTRUM);
@@ -81,9 +142,10 @@ static void rf_ui_draw(void)
     gfx_clear(ui_col.bg);
     int top=ui_draw_top(ui_view(),&ui_st,rf_ui_full?"Full waterfall":"RF waterfall",NULL)+2;
     int w=gfx_width(), bottom=ui_layout.hint_y-f->h-2;
-    if(!monitor_active()||m->restore_fault||m->spectrum_bins<2||m->spectrum_bins>64){
-        rf_ui_enter();
-        gfx_text(f,2,top,m->restore_fault?"Restore failed. TX locked.":"No bounded sweep",ui_col.fg);
+    if(!monitor_active()||m->restore_fault||m->spectrum_bins<2||m->spectrum_bins>65){
+        rf_ui_reset();
+        gfx_text(f,2,top,m->restore_fault?"Restore failed. TX locked.":
+            rf_direct?"OK start / select span":"No bounded sweep",ui_col.fg);
     }else{
         rf_ui_collect(m);
         unsigned peak=0,peak_level=0;
@@ -92,7 +154,12 @@ static void rf_ui_draw(void)
             if(level>peak_level){peak_level=level;peak=i;}
         }
         uint32_t center=m->spectrum_first+(m->spectrum_bins-1u)*m->spectrum_step/2u;
-        sb_init(&b,line,sizeof line);sb_str(&b,"Center ");sb_freq(&b,center);
+        sb_init(&b,line,sizeof line);sb_freq(&b,center);
+        sb_str(&b,"  ");
+        uint32_t span=(m->spectrum_bins-1u)*m->spectrum_step;
+        sb_u32(&b,span/1000u,1);
+        if(span%1000u){sb_chr(&b,'.');sb_u32(&b,(span%1000u)/100u,1);}
+        sb_str(&b,"k");
         gfx_text(f,2,top,line,ui_col.fg);top+=f->h+1;
         sb_init(&b,line,sizeof line);
         if(peak_level) {sb_str(&b,"Peak ");sb_freq(&b,m->spectrum_first+peak*m->spectrum_step);}
@@ -103,7 +170,7 @@ static void rf_ui_draw(void)
             int trace=rf_ui_full?0:h/3,base=top+trace-1;
             int water=rf_ui_full?top:top+trace+2,wh=bottom-water;
             gfx_fill(0,top,w,h,0);
-            int16_t edges[65];
+            int16_t edges[66];
             for(unsigned bin=0;bin<=m->spectrum_bins;++bin)
                 edges[bin]=(int16_t)((int)bin*w/m->spectrum_bins);
             if(!rf_ui_full){
@@ -167,9 +234,9 @@ static void rf_ui_draw(void)
             gfx_text(f,w-gfx_text_width(f,line)-1,bottom,line,ui_col.dim);
         }
     }
-    ui_draw_bottom(&ui_st,"1 sweep 2 view 3/4 marks");
+    ui_draw_bottom(&ui_st,rf_direct?"1-5 span  OK pause":"1 sweep 2 view 3/4 marks");
     ui_draw_banner(&ui_st);
 }
 static const ui_scr_def_t rf_waterfall_screen={
-    .name="rf-waterfall",.flags=SF_FIELD,.draw=rf_ui_draw,.key=rf_ui_key,.enter=rf_ui_enter,
+    .name="rf-waterfall",.flags=SF_FIELD,.draw=rf_ui_draw,.key=rf_ui_key,.enter=rf_ui_enter,.leave=rf_ui_leave,
 };
