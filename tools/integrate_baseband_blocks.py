@@ -541,6 +541,111 @@ static bool data_rx_key(const input_event_t *ev, uint8_t mode, uint8_t action)
     edit(p,'case CW_RX_STOP: view.cw.refused = view.cw.active = false; break;',
          'case CW_RX_STOP: view.cw.data_rx=0; view.cw.refused = view.cw.active = false; break;')
 
+
+    # Make capture activity truthful: opening a route is not evidence that
+    # the modem is delivering samples. A gap or stop clears the indication.
+    edit('core/radio/radio.h','uint8_t data_rx; /* 0 Morse, 1 DTMF, 2 RTTY, 3 PSK31, 4 SSTV */',
+         'uint8_t data_rx; /* 0 Morse; 1..10 native receivers */\n\t\tbool samples_live;')
+    p='core/radio/radio_sm.c'
+    edit(p,'sm->view.cw.data_rx = 0;\n\tsm->sstv_armed = false;',
+         'sm->view.cw.data_rx = 0;\n\tsm->view.cw.samples_live = false;\n\tsm->sstv_armed = false;')
+    edit(p,'static void cw_receive_reset(radio_sm_t *sm)\n{',
+         'static void cw_receive_reset(radio_sm_t *sm)\n{\n\tsm->view.cw.samples_live = false;')
+    edit(p,'if (!sm->cw_capture) {\n\t\t\t\tsm->view.cw.active = false;\n\t\t\t\tsm->view.cw.refused = true;',
+         'if (!sm->cw_capture) {\n\t\t\t\tcw_receive_stop(sm);\n\t\t\t\tsm->view.cw.refused = true;')
+    edit(p,'budget -= n;\n\tsm->cw_sample_last_ms = now_ms;'.replace('\n\t','\n\t\t'),
+         'budget -= n;\n\t\tsm->cw_sample_last_ms = now_ms;\n'
+         '\t\tif(!sm->view.cw.samples_live){sm->view.cw.samples_live=true;changed(sm);}')
+    edit(p,'budget-=n;sm->cw_sample_last_ms=now_ms;',
+         'budget-=n;sm->cw_sample_last_ms=now_ms;\n'
+         '        if(!sm->view.cw.samples_live){sm->view.cw.samples_live=true;changed(sm);}')
+    edit('core/ui/ui_menus.c','return v->cw.active && v->cw.data_rx==mode ? listening : "Stopped";',
+         'if(!v->cw.active || v->cw.data_rx!=mode) return "Stopped";\n'
+         '    return v->cw.samples_live ? listening : "Waiting for samples";')
+    # Verify the real radio state machine, not just the UI's simulated RPC.
+    p='tests/host/radioCoreTest.c'
+    edit(p,'static void test_cw_rf(void)\n{',
+         '''static void test_native_audio_tools(void)
+{
+    static const uint8_t commands[]={
+        CW_RX_DTMF_START,CW_RX_RTTY_START,CW_RX_PSK_START,CW_RX_VIS_START,
+        CW_RX_FT8_START,CW_RX_FT4_START,CW_RX_AUDIO_FFT_START,CW_RX_FT2_START
+    };
+    static const uint8_t modes[]={1,2,3,4,5,6,7,10};
+    for(unsigned k=0;k<sizeof commands;++k){
+        setup_codeplug();start();
+        uint32_t hz=hw.rx_hz;
+        req(RREQ_CW_TOOL,commands[k]);
+        CHECK(sm.view.cw.active && sm.cw_capture && fm_capture && sm.view.cw.data_rx==modes[k]);
+        CHECK(!sm.view.cw.samples_live);
+        for(unsigned b=0;b<4;b++){
+            fm_pos=0;fm_count=256;
+            for(unsigned i=0;i<256;i++){
+                double t=6.283185307179586*(b*256u+i)/8000.0;
+                fm_samples[i]=(int16_t)(6000.0*(sin(697.0*t)+sin(1209.0*t)));
+            }
+            now+=32;radio_sm_tick(&sm,now);
+        }
+        CHECK(sm.view.cw.samples_live && sm.view.cw.active);
+        if(modes[k]==1) CHECK(strcmp(sm.view.cw.text,"1")==0);
+        // The next gap discards partial data and proves that "live" is
+        // derived from actual accepted PCM, not just rx_start success.
+        fm_count=256;fm_pos=0;fm_loss_during_read=true;
+        now+=10;radio_sm_tick(&sm,now);
+        CHECK(!sm.view.cw.samples_live && sm.view.cw.active);
+        req(RREQ_CW_TOOL,CW_RX_STOP);
+        CHECK(!sm.view.cw.active && !sm.view.cw.samples_live && !fm_capture && fm_starts==fm_stops);
+        CHECK(hw.rx_hz==hz && hw.tx_calls==0 && !hw.keyed);
+    }
+    setup_codeplug();start();
+    fm_capture_fail=true;
+    req(RREQ_CW_TOOL,CW_RX_DTMF_START);
+    CHECK(sm.view.cw.refused && !sm.view.cw.active && !sm.view.cw.samples_live && !fm_capture);
+}
+
+static void test_cw_rf(void)
+{''')
+    edit(p,'test_cw_audio_receive();\n\ttest_cw_rf();',
+         'test_cw_audio_receive();\n\ttest_native_audio_tools();\n\ttest_cw_rf();')
+    edit('tests/host/cwRequestTest.py','CW_SEND_CQ, CW_SEND_CALL, CW_SEND_73,\n    };',
+         'CW_SEND_CQ, CW_SEND_CALL, CW_SEND_73,\n'
+         '        CW_RX_DTMF_START, CW_RX_RTTY_START, CW_RX_PSK_START, CW_RX_VIS_START,\n'
+         '        CW_RX_FT8_START, CW_RX_FT4_START, CW_RX_AUDIO_FFT_START,\n'
+         '        CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC, CW_RX_FT2_START,\n    };')
+    edit('docs/spec/radio-features.md','### 2.1 Dual watch',
+         '''### Native signal receivers (modem-free profile)
+
+The audio waterfall and native data decoders share the FM receive route.
+A successful capture request enters a waiting state; the live indication
+requires samples accepted by the decoder. A gap resets partial decoder state,
+and a stop or failed reopen clears the live indication. A decoded message
+is separate evidence from PCM availability. The paging receiver uses the
+same state indication for accepted discriminator blocks.
+
+The receive frequency is the current channel or VFO frequency. In an FM VFO,
+the native receiver UI can stop capture and request a normal VFO step or
+frequency entry. Capture is restarted explicitly after tuning. No codeplug
+write or transmit request is made by those controls.
+
+### 2.1 Dual watch''')
+    edit('docs/user/12-scan.md','### Receive Morse',
+         '''### Native signal receivers
+
+On the modem-free build, open **Tools > Signal tools** for the native
+decoders. **Audio waterfall** in Tools opens the same native receiver.
+Select an ordinary 12.5 or 25 kHz FM channel first; disable scan and
+dual watch. The screen displays the receive frequency. **OK** starts or
+stops capture. **Waiting for samples** means the receive route opened but
+no valid sample block has arrived yet, not that a message was decoded.
+
+In an FM VFO, **Up/Down** step the VFO frequency, or type a frequency
+and press **OK** to tune. **Back** cancels entry. Tuning stops capture;
+press **OK** again to start on the new frequency. This adjusts the normal
+VFO, not a separate receiver, and does not change stored memory channels.
+The APRS AFSK scope remains in the APRS menu.
+
+### Receive Morse''')
+
     # Test the ordinary Tools entry and every existing decoder selection.
     # Enter each screen from a fresh simulator so no receiver state leaks.
     edit('tests/host/uiSignalToolsTest.c','int main(void)\n{',
