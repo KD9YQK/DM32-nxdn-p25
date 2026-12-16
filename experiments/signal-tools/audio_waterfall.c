@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* 8 kHz PCM audio waterfall, 64 pairs of FFT bins, four blocks per row.
+/* 8 kHz PCM audio waterfall, 64 pairs of FFT bins, two blocks per row.
  * Experimental single translation unit; share headers before firmware linking.
  * Audio task must serialize feed/gap/reset with readers. No RF ownership. */
 #include "audio_fft.c"
 #include "waterfall_core.c"
 
-enum { AW_BLOCKS = 4, AW_RATE = 8000 };
+enum { AW_BLOCKS = 2, AW_RATE = 8000 };
 typedef struct {
     af_fft_t fft;
     wf_t view; /* reuse packed history + pending row; RF raster fields unused */
@@ -15,13 +15,13 @@ typedef struct {
 
 void aw_reset(aw_t *s) { __builtin_memset(s, 0, sizeof *s); }
 
-/* Relative FFT power, not calibrated dBm. Level zero is a missing row;
- * valid silence is 1, every doubling of amplitude adds roughly one level. */
+/* Relative PCM power, not calibrated RF dBm. Silence and very small
+ * quantization residue are black. Keep the top end for strong audio. */
 static uint8_t aw_level(uint32_t p)
 {
     unsigned l = 1;
     while (p >= 4u && l < 15u) { p >>= 2; ++l; }
-    return (uint8_t)l;
+    return l <= 4u ? 0u : (uint8_t)((l-4u)*15u/11u);
 }
 static void aw_append(aw_t *s)
 {
@@ -117,23 +117,23 @@ int main(void)
     for(unsigned k=1;k<=128;++k) {
         for(unsigned n=0;n<AW_BLOCKS;++n) block(&s,k,24000,n==AW_BLOCKS-1u);
         unsigned b=(k-1u)/2u;
-        uint8_t peak=wf_pixel(&s.view,0,b); assert(peak>=13);
+        uint8_t peak=wf_pixel(&s.view,0,b); assert(peak>=12);
         for(unsigned j=0;j<WF_BINS;++j) assert(wf_pixel(&s.view,0,j)<=peak);
     }
     assert(s.view.count==WF_ROWS && s.view.next==0);
-    /* Pool a brief tone across a row containing three silent blocks. */
+    /* Pool a brief tone across a row containing a silent block. */
     block(&s,32,24000,false);
     for(unsigned n=1;n<AW_BLOCKS;++n) block(&s,0,0,n==AW_BLOCKS-1u);
-    assert(wf_pixel(&s.view,0,15)>=13);
+    assert(wf_pixel(&s.view,0,15)>=12);
     for(unsigned n=0;n<AW_BLOCKS;++n) block(&s,0,0,n==AW_BLOCKS-1u);
-    for(unsigned b=0;b<WF_BINS;++b) assert(wf_pixel(&s.view,0,b)==1);
+    for(unsigned b=0;b<WF_BINS;++b) assert(wf_pixel(&s.view,0,b)==0);
     block(&s,80,24000,false);
     for(unsigned n=0;n<33;++n) assert(!aw_feed(&s,1234));
     aw_gap(&s);
     assert(!s.samples && !s.blocks);
     for(unsigned b=0;b<WF_BINS;++b) assert(wf_pixel(&s.view,0,b)==0);
     for(unsigned n=0;n<AW_BLOCKS;++n) block(&s,0,0,n==AW_BLOCKS-1u);
-    assert(wf_pixel(&s.view,0,39)==1 && wf_pixel(&s.view,1,39)==0);
+    assert(wf_pixel(&s.view,0,39)==0 && wf_pixel(&s.view,1,39)==0);
     /* The native row publisher must match the original history exactly. */
     aw_live_t live;aw_live_reset(&live);aw_reset(&s);
     for(unsigned k=1;k<=128;++k){

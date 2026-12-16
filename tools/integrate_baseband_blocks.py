@@ -9,6 +9,233 @@ No new route acquisition, radio mode, or transmit capability is introduced.
 import sys
 from pathlib import Path
 
+def refine_waterfalls(edit):
+    """Keep the muted audio display dark and carry actual rows across UI snapshots."""
+    edit('core/radio/radio.h',
+         'uint8_t audio_fft_row[32], audio_fft_seq;',
+         'uint8_t audio_fft_rows[4][32], audio_fft_seq, audio_fft_valid, audio_fft_epoch;')
+    edit('core/radio/radio_sm.c',
+         '\t\tmemset(sm->view.cw.audio_fft_row, 0, sizeof sm->view.cw.audio_fft_row);\n'
+         '\t\t++sm->view.cw.audio_fft_seq;',
+         '\t\tsm->view.cw.audio_fft_valid = 0;\n'
+         '\t\t++sm->view.cw.audio_fft_epoch;')
+    edit('core/radio/radio_sm.c',
+         '''\t\t\t\tcase 7:
+\t\t\t\t\tif (pc_aw_aw_live_feed(&sm->audio_fft, samples[i])) {
+\t\t\t\t\t\tmemcpy(sm->view.cw.audio_fft_row, sm->audio_fft.row, 32);
+\t\t\t\t\t\t++sm->view.cw.audio_fft_seq;
+\t\t\t\t\t\tchanged(sm);
+\t\t\t\t\t}
+\t\t\t\t\tbreak;''',
+         '''\t\t\t\tcase 7: {
+                    // The modem tap is before speaker mute; honor the real FM
+                    // squelch gate here, without affecting the other decoders.
+                    bool muted=sm->view.squelch && !sm->view.monitor && sm->view.state!=RS_RX;
+                    if (pc_aw_aw_live_feed(&sm->audio_fft, muted?0:samples[i])) {
+                        uint8_t *row=sm->view.cw.audio_fft_rows[sm->view.cw.audio_fft_seq & 3u];
+                        if(muted) memset(row,0,32);
+                        else memcpy(row,sm->audio_fft.row,32);
+                        ++sm->view.cw.audio_fft_seq;
+                        if(sm->view.cw.audio_fft_valid<4u) ++sm->view.cw.audio_fft_valid;
+                        changed(sm);
+                    }
+                    break;
+                }''')
+    p='core/ui/ui_menus.c'
+    edit(p, 'static uint8_t audio_hist[24][32], audio_next, audio_count, audio_seq;',
+         '#define AUDIO_HIST_ROWS 40u\n'
+         'static uint8_t audio_hist[AUDIO_HIST_ROWS][32], audio_next, audio_count, audio_seq, audio_epoch;')
+    edit(p,'audio_seq = ui_view()->cw.audio_fft_seq;',
+         'audio_seq = ui_view()->cw.audio_fft_seq;\n    audio_epoch=ui_view()->cw.audio_fft_epoch;')
+    edit(p,'''    if (v->cw.data_rx == 7) {
+        unsigned delta = (uint8_t)(v->cw.audio_fft_seq - audio_seq);
+        if (delta) {
+            /* The view publishes only the newest FFT row. Never insert
+             * artificial zero rows for intermediate unpublished frames.
+             * Scroll once per observed snapshot, preserving real samples. */
+            memcpy(audio_hist[audio_next], v->cw.audio_fft_row, 32);
+            audio_next = (uint8_t)((audio_next+1u)%24u);
+            if (audio_count<24u) ++audio_count;
+            audio_seq = v->cw.audio_fft_seq;
+        }
+    }''',
+         '''    if(v->cw.data_rx==7){
+        unsigned valid=v->cw.audio_fft_valid;
+        unsigned delta=(uint8_t)(v->cw.audio_fft_seq-audio_seq);
+        if(audio_epoch!=v->cw.audio_fft_epoch){
+            audio_epoch=v->cw.audio_fft_epoch;
+            delta=valid; // a capture gap is not a fabricated black row
+        }
+        if(delta>valid) delta=valid;
+        if(delta>4u) delta=4u;
+        uint8_t first=(uint8_t)(v->cw.audio_fft_seq-delta);
+        while(delta--){
+            memcpy(audio_hist[audio_next],v->cw.audio_fft_rows[first++ & 3u],32);
+            audio_next=(uint8_t)((audio_next+1u)%AUDIO_HIST_ROWS);
+            if(audio_count<AUDIO_HIST_ROWS) ++audio_count;
+        }
+        audio_seq=v->cw.audio_fft_seq;
+    }''')
+    edit(p,'''    gfx_text(f,2,top,data_rx_status(v,7,"0 - 4 kHz  Relative level"),ui_col.fg);
+    top += f->h+3;
+    int w=gfx_width(), h=ui_layout.hint_y-top-2;
+    if (w>0 && h>0) {
+        for (unsigned y=0; y<audio_count; ++y) {
+            const uint8_t *row=audio_hist[(audio_next+23u-y)%24u];
+            int y0=top+(int)y*h/24, y1=top+(int)(y+1u)*h/24;
+            if(y1<=y0)continue;
+            unsigned start=0, prev=row[0]&15u;
+            for(unsigned x=1;x<=64u;++x){
+                unsigned next=x<64u?(row[x/2u]>>((x&1u)*4u))&15u:16u;
+                if(next==prev)continue;
+                int x0=(int)start*w/64, x1=(int)x*w/64;
+                /* RGB565 thermal ramp: black, blue, cyan, yellow, red. */
+                unsigned r=prev>7u?(prev-7u)*31u/8u:0u;
+                unsigned g=prev>8u?(15u-prev)*63u/7u:prev*63u/8u;
+                unsigned b=prev<8u?prev*31u/7u:(15u-prev)*31u/7u;
+                uint16_t color=(uint16_t)((r<<11)|(g<<5)|b);
+                if(x1>x0)gfx_fill(x0,y0,x1-x0,y1-y0,color);
+                start=x;prev=next;
+            }
+        }
+    }''',
+         '''    bool muted=v->squelch && !v->monitor && v->state!=RS_RX;
+    const char *status=data_rx_status(v,7,muted?"Squelch closed":"Audio spectrum");
+    gfx_text(f,2,top,status,ui_col.fg);
+    // RF strength is separate from the relative demodulated audio power.
+    if(v->cw.active && v->cw.data_rx==7 && v->rssi_dbm<0 && v->rssi_dbm>=-160){
+        char rssi[16];sbuf_t b;sb_init(&b,rssi,sizeof rssi);
+        sb_i32(&b,v->rssi_dbm);sb_str(&b," dBm");
+        int x=gfx_width()-gfx_text_width(f,rssi)-1;
+        if(x>gfx_text_width(f,status)+4)gfx_text(f,x,top,rssi,ui_col.dim);
+    }
+    top+=f->h+2;
+    static const color_t heat[16]={
+        0, RGB565(0,0,20), RGB565(0,0,40), RGB565(0,0,72),
+        RGB565(0,15,108), RGB565(0,42,148), RGB565(0,80,175),
+        RGB565(0,125,180), RGB565(0,185,175), RGB565(0,215,100),
+        RGB565(75,235,35), RGB565(185,245,0), RGB565(255,210,0),
+        RGB565(255,140,0), RGB565(255,65,0), RGB565(255,25,0)
+    };
+    int w=gfx_width(), bottom=ui_layout.hint_y-f->h-1, h=bottom-top;
+    if(w>=64 && h>=20){
+        int trace=h/4, base=top+trace-1, water=base+2, wh=bottom-water;
+        gfx_fill(0,top,w,h,0);
+        gfx_hline(0,base,w,RGB565(64,64,64));
+        if(audio_count && !muted && v->cw.samples_live){
+            const uint8_t *row=audio_hist[(audio_next+AUDIO_HIST_ROWS-1u)%AUDIO_HIST_ROWS];
+            for(unsigned x=0;x<64u;++x){
+                unsigned q=(row[x/2u]>>((x&1u)*4u))&15u;
+                int bh=(int)q*(trace-1)/15;
+                int x0=(int)x*w/64,x1=(int)(x+1u)*w/64;
+                if(bh)gfx_fill(x0,base-bh,x1-x0,bh,heat[q]);
+            }
+        }
+        // Newest time at top; no invented rows, black means quiet.
+        unsigned rows=(unsigned)wh<AUDIO_HIST_ROWS?(unsigned)wh:AUDIO_HIST_ROWS;
+        unsigned age_limit=audio_count<rows?audio_count:rows;
+        unsigned j=(audio_next+AUDIO_HIST_ROWS-1u)%AUDIO_HIST_ROWS;
+        for(unsigned age=0;age<age_limit;++age){
+            const uint8_t *row=audio_hist[j];
+            j=j?j-1u:AUDIO_HIST_ROWS-1u;
+            int y0=water+(int)age*wh/(int)rows,y1=water+(int)(age+1u)*wh/(int)rows;
+            unsigned start=0,prev=row[0]&15u;
+            for(unsigned x=1;x<=64u;++x){
+                unsigned q=x<64u?(row[x/2u]>>((x&1u)*4u))&15u:16u;
+                if(q==prev)continue;
+                int x0=(int)start*w/64,x1=(int)x*w/64;
+                if(prev && x1>x0)gfx_fill(x0,y0,x1-x0,y1-y0,heat[prev]);
+                start=x;prev=q;
+            }
+        }
+        gfx_text(f,1,bottom,"0",ui_col.dim);
+        gfx_text(f,w/2-gfx_text_width(f,"2k")/2,bottom,"2k",ui_col.dim);
+        gfx_text(f,w-gfx_text_width(f,"4kHz")-1,bottom,"4kHz",ui_col.dim);
+    }''')
+    # The actual state-machine regression sends nonzero PCM before and after
+    # opening the simulated squelch. Other receivers keep unmuted capture.
+    edit('tests/host/radioCoreTest.c',
+         'if(modes[k]==1) CHECK(strcmp(sm.view.cw.text,"1")==0);',
+         '''if(modes[k]==1) CHECK(strcmp(sm.view.cw.text,"1")==0);
+        if(modes[k]==7){
+            CHECK(sm.view.cw.audio_fft_valid==2);
+            for(unsigned r=0;r<4;r++) for(unsigned i=0;i<32;i++)
+                CHECK(!sm.view.cw.audio_fft_rows[r][i]);
+            sm.view.squelch=0; // open audio, no change in the PCM test tone
+            for(unsigned b=0;b<2;b++){
+                fm_pos=0;fm_count=256;
+                for(unsigned i=0;i<256;i++)
+                    fm_samples[i]=(int16_t)(18000.0*sin(6.283185307179586*i/8.0));
+                now+=32;radio_sm_tick(&sm,now);
+            }
+            CHECK(sm.view.cw.audio_fft_valid==3);
+            uint8_t row=(uint8_t)(sm.view.cw.audio_fft_seq-1u)&3u;
+            CHECK((sm.view.cw.audio_fft_rows[row][7]>>4)>=10);
+        }''')
+    edit('tests/host/radioCoreTest.c',
+         'CHECK(!sm.view.cw.samples_live && sm.view.cw.active);\n        req(RREQ_CW_TOOL,CW_RX_STOP);',
+         'CHECK(!sm.view.cw.samples_live && sm.view.cw.active);\n'
+         '        if(modes[k]==7) CHECK(!sm.view.cw.audio_fft_valid);\n'
+         '        req(RREQ_CW_TOOL,CW_RX_STOP);')
+
+
+    edit('tests/host/uiSignalToolsTest.c',
+         '\tmorse_send_test(screen);\n\tif (failures)',
+         '\tmorse_send_test(screen);\n'+
+         '''    // Center on the current RX and preserve equal lower/upper offsets.
+    sim_reset(screen,SIM_MAP_K);
+    if(run("vfokey dlmode:fm 1 4 5 5 ok")){
+        ui_push(SCR_MONITOR_SCAN,0);
+        CHECK(select_named_tool(SCR_MONITOR_SCAN,"Center on RX"));
+        const ui_scr_def_t *menu=ui_scr[SCR_MONITOR_SCAN];
+        ui_item_t lo={0},hi={0},step={0};
+        menu->item(2,&lo);menu->item(3,&hi);menu->item(4,&step);
+        double low=0,high=0;
+        CHECK(sscanf(lo.value,"%lf",&low)==1 && sscanf(hi.value,"%lf",&high)==1);
+        CHECK(low<145.5 && high>145.5 && low+high>290.99999 && low+high<291.00001);
+        CHECK(step.value[0]);
+        CHECK(run("back"));
+    }
+    if (failures)''')
+    # Set a symmetric 33-bin (or smaller near a band edge) raster around the
+    # currently selected receive frequency. The chosen step controls the span.
+    edit('core/ui/ui_menus.c',
+         'MS_STEP, MS_RSSI, MS_FILTER, MS_CONFIG_COUNT };',
+         'MS_STEP, MS_RSSI, MS_FILTER, MS_CENTER, MS_CONFIG_COUNT };')
+    edit('core/ui/ui_menus.c',
+         'static const tr_id_t names[] = {\n\t\tTRN(MSCAN_START, "Start sweep"),',
+         '''if(i==MS_CENTER){
+        str_copy(it->label,sizeof it->label,"Center on RX");
+        sbuf_t value;
+        sb_init(&value,it->value,sizeof it->value);
+        sb_freq(&value,ui_view()->ch.rx_hz);
+        return;
+    }
+    static const tr_id_t names[] = {
+        TRN(MSCAN_START, "Start sweep"),''')
+    edit('core/ui/ui_menus.c',
+         '\tif (i == MS_START) {\n\t\tstatic const uint8_t filters[] = {',
+         '''    if(i==MS_CENTER){
+        uint32_t hz=ui_view()->ch.rx_hz, step=monitor_steps[monitor_step];
+        for(uint8_t band=0;band<board_band_count();++band){
+            if(!monitor_supported_band(band))continue;
+            const band_t *b=&board.bands[band];
+            if(hz<b->lo_hz || hz>b->hi_hz)continue;
+            uint32_t n=(hz-b->lo_hz)/step, high=(b->hi_hz-hz)/step;
+            if(n>high)n=high;
+            if(n>16u)n=16u;
+            if(!n)continue;
+            monitor_set_band(band);
+            monitor_lo=hz-n*step;monitor_hi=hz+n*step;
+            ui_toast("RX centered; start sweep");
+            return;
+        }
+        ui_toast("Too close to RX band edge");
+        return;
+    }
+    if (i == MS_START) {
+        static const uint8_t filters[] = {''')
+
 def integrate(tree):
     edits = {}
     def edit(rel, old, new):
@@ -751,6 +978,7 @@ int main(void)
 {''')
     edit('tests/host/uiSignalToolsTest.c','signal_tools_access_test(screen);',
          'signal_tools_access_test(screen);\n\tpc_menu_access_test(screen);')
+    refine_waterfalls(edit)
     for p,s in edits.items():p.write_text(s)
     print('Modem-free: optional gap-aware baseband blocks and driver regression integrated')
 

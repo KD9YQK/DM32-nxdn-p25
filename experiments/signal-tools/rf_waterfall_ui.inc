@@ -10,7 +10,7 @@ static bool rf_ui_seen;
 static uint32_t rf_ui_first, rf_ui_step;
 static uint8_t rf_ui_bins;
 static bool rf_ui_full;
-static bool rf_ui_cursor=true;
+static bool rf_ui_cursor=false;
 static bool rf_ui_center=true;
 static void rf_ui_enter(void)
 {
@@ -37,20 +37,9 @@ static void rf_ui_collect(const radio_monitor_view_t *m)
     }
     if(!m->spectrum_seq && !rf_ui_seen)return;
     if(rf_ui_seen && rf_ui_seq==m->spectrum_seq)return;
-    if(rf_ui_seen){
-        uint32_t gap=m->spectrum_seq-rf_ui_seq;
-        /* A backwards sequence denotes a restarted scan, not missing rows.
-         * For a forward gap retain the missing time slots, even when the
-         * entire visible history has been lost. Unsigned wrap is supported. */
-        if(gap>=UINT32_C(0x80000000)){rf_ui_next=rf_ui_count=0;}
-        else {
-            if(gap>=RF_UI_ROWS){
-                rf_ui_next=rf_ui_count=0;
-                gap=RF_UI_ROWS;
-            }
-            for(uint32_t i=1;i<gap;++i)rf_ui_append(NULL);
-        }
-    }
+    // A UI snapshot can miss rows. Never display invented black stripes.
+    if(rf_ui_seen && m->spectrum_seq-rf_ui_seq>=UINT32_C(0x80000000))
+        rf_ui_next=rf_ui_count=0;
     rf_ui_append(m->spectrum_row);
     rf_ui_seen=true;rf_ui_seq=m->spectrum_seq;
 }
@@ -85,8 +74,8 @@ static bool rf_ui_key(const input_event_t *ev)
 static void rf_ui_draw(void)
 {
     const radio_monitor_view_t *m=&ui_view()->monitor_scan;
-    static const color_t palette[]={0,RGB565(0,0,80),RGB565(0,40,120),RGB565(0,100,150),
-        RGB565(0,200,70),RGB565(220,230,0),RGB565(255,145,0),RGB565(255,35,0)};
+    static const color_t palette[]={0,RGB565(0,0,40),RGB565(0,15,100),RGB565(0,55,155),
+        RGB565(0,140,170),RGB565(40,215,60),RGB565(255,200,0),RGB565(255,35,0)};
     const font_t *f=ui_layout.tiny;
     char line[40];sbuf_t b;
     gfx_clear(ui_col.bg);
@@ -97,13 +86,23 @@ static void rf_ui_draw(void)
         gfx_text(f,2,top,m->restore_fault?"Restore failed. TX locked.":"No bounded sweep",ui_col.fg);
     }else{
         rf_ui_collect(m);
-        sb_init(&b,line,sizeof line);sb_freq(&b,m->hz);
-        sb_str(&b,m->state==MC_HELD?"  Held":m->state==MC_PAUSED?"  Paused":m->spectrum_continuous?"  Continuous":"  Sweeping");
-        gfx_text(f,2,top,line,ui_col.fg);top+=f->h+2;
+        unsigned peak=0,peak_level=0;
+        for(unsigned i=0;i<m->spectrum_bins;++i){
+            unsigned level=rf_ui_level(0,i);
+            if(level>peak_level){peak_level=level;peak=i;}
+        }
+        uint32_t center=m->spectrum_first+(m->spectrum_bins-1u)*m->spectrum_step/2u;
+        sb_init(&b,line,sizeof line);sb_str(&b,"Center ");sb_freq(&b,center);
+        gfx_text(f,2,top,line,ui_col.fg);top+=f->h+1;
+        sb_init(&b,line,sizeof line);
+        if(peak_level) {sb_str(&b,"Peak ");sb_freq(&b,m->spectrum_first+peak*m->spectrum_step);}
+        else sb_str(&b,"No peak above floor");
+        gfx_text(f,2,top,line,ui_col.fg);top+=f->h+1;
         int h=bottom-top;
         if(h>=32 && w>=64){
             int trace=rf_ui_full?0:h/3,base=top+trace-1;
             int water=rf_ui_full?top:top+trace+2,wh=bottom-water;
+            gfx_fill(0,top,w,h,0);
             int16_t edges[65];
             for(unsigned bin=0;bin<=m->spectrum_bins;++bin)
                 edges[bin]=(int16_t)((int)bin*w/m->spectrum_bins);
@@ -114,9 +113,13 @@ static void rf_ui_draw(void)
                 unsigned level=rf_ui_level(0,bin);
                 if(level){
                     int bh=(int)level*(trace-1)/15;
-                    if(bh>0)gfx_fill(x0,base-bh,x1-x0,bh,ui_col.rx);
+                    if(bh>0)gfx_fill(x0,base-bh,x1-x0,bh,palette[(level+1u)/2u>7u?7u:(level+1u)/2u]);
                 }
             }
+            }
+            if(!rf_ui_full && peak_level){
+                int x=edges[peak]+(edges[peak+1u]-edges[peak])/2;
+                gfx_fill(x-1,top,3,2,RGB565(255,220,0));
             }
             /* Coalesce adjacent bins of the same displayed color. The LCD
              * still receives a complete redraw, but fewer fill calls. */
@@ -157,9 +160,11 @@ static void rf_ui_draw(void)
                 }
             }
             if(!rf_ui_count)gfx_text(f,2,water,"Waiting for first sweep",ui_col.fg);
-            sb_init(&b,line,sizeof line);sb_freq(&b,m->spectrum_first);sb_str(&b," - ");
+            sb_init(&b,line,sizeof line);sb_freq(&b,m->spectrum_first);
+            gfx_text(f,1,bottom,line,ui_col.dim);
+            sb_init(&b,line,sizeof line);
             sb_freq(&b,m->spectrum_first+(m->spectrum_bins-1u)*m->spectrum_step);
-            gfx_text(f,2,bottom,line,ui_col.dim);
+            gfx_text(f,w-gfx_text_width(f,line)-1,bottom,line,ui_col.dim);
         }
     }
     ui_draw_bottom(&ui_st,"1 sweep 2 view 3/4 marks");

@@ -2,7 +2,7 @@
 /* Radio-task-side collector for a bounded 64-position Frequency Scan raster.
  * Caller supplies the current tune ID and settled raw RSSI, before thresholding.
  * One owner; publish a copy of the completed row using the existing view lock.
- * No tuning, TX, or audio control. Zero nibble means no measurement. */
+ * No tuning, TX, or audio control. Zero nibble means below display floor or no measurement. */
 #include <stdint.h>
 #include <stdbool.h>
 #include "waterfall_core.c"
@@ -21,9 +21,11 @@ bool rf_capture_reset(rf_capture_t *c, uint32_t first, uint32_t step)
 }
 static uint8_t rf_capture_level(int16_t dbm)
 {
-    if(dbm < -150) return 1;
-    if(dbm >= -30) return 15;
-    return (uint8_t)(1+((dbm+150)*14+60)/120);
+    // Fixed RSSI display floor, independent of the scan discovery threshold.
+    // Preserve absolute signal contrast instead of coloring idle noise.
+    if(dbm <= -125) return 0;
+    if(dbm >= -45) return 15;
+    return (uint8_t)(((dbm+125)*15+40)/80);
 }
 /* Return true once a new row is published on a forward tune-ID wrap in frequency.
  * Same tune ID may improve a bin but must not publish. Stale ID, out-of-raster
@@ -82,6 +84,9 @@ bool rf_capture_to_history(const rf_capture_t *c,wf_t *w,uint32_t *consumed)
 #include <stdio.h>
 int main(void){rf_capture_t c;unsigned rows=0;
     assert(!rf_capture_reset(&c,UINT32_MAX-10,1));
+    assert(!rf_capture_level(-160) && !rf_capture_level(-130));
+    assert(rf_capture_level(-105)<rf_capture_level(-75));
+    assert(rf_capture_level(-45)==15 && rf_capture_level(-30)==15);
     assert(rf_capture_reset(&c,145000000,12500));
     uint32_t id=UINT32_MAX-15u;
     for(unsigned pass=0;pass<40;++pass){
@@ -95,7 +100,7 @@ int main(void){rf_capture_t c;unsigned rows=0;
             assert(!rf_capture_sample(&c,hz,id-1,-30,true,true));
             assert(!rf_capture_sample(&c,hz+1,id,-30,true,true));
         }
-        if(pass){assert(rf_capture_pixel(&c,0)==3);assert(rf_capture_pixel(&c,1)==15);
+        if(pass){assert(rf_capture_pixel(&c,0)==0);assert(rf_capture_pixel(&c,1)==15);
             assert(!rf_capture_pixel(&c,3)&&!rf_capture_pixel(&c,4)&&!rf_capture_pixel(&c,5));}
     }
     assert(rows==39&&c.seq==39);

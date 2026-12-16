@@ -262,7 +262,7 @@ static uint16_t signal_tools_count(void)''')
     aw = (ROOT/'experiments/signal-tools/audio_waterfall.c').read_text().split('#ifdef AW_SELFTEST')[0]
     level = aw[aw.index('static uint8_t aw_level'):aw.index('static void aw_append')]
     live = aw[aw.index('typedef struct {\n    af_fft_t fft;\n    uint8_t row'): ]
-    src = fft+'\n#define AW_BLOCKS 4u\n'+level+live
+    src = fft+'\n#define AW_BLOCKS 2u\n'+level+live
     words = ('AF_N AW_BLOCKS af_fft_t af_sin sin_q15 sat16 af_load af_transform af_power '
              'aw_level aw_live_t aw_live_reset aw_live_gap aw_live_feed').split()
     rx = re.compile(r'\b(?:'+'|'.join(words)+r')\b')
