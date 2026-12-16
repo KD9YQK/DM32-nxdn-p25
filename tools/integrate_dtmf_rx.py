@@ -328,13 +328,12 @@ static void audio_fft_draw(void)
     if (v->cw.data_rx == 7) {
         unsigned delta = (uint8_t)(v->cw.audio_fft_seq - audio_seq);
         if (delta) {
-            unsigned rows = delta > 24u ? 24u : delta;
-            for (unsigned i=0; i<rows; ++i) {
-                if (i+1u == rows) memcpy(audio_hist[audio_next], v->cw.audio_fft_row, 32);
-                else memset(audio_hist[audio_next], 0, 32);
-                audio_next = (uint8_t)((audio_next+1u)%24u);
-                if (audio_count<24u) ++audio_count;
-            }
+            /* The view publishes only the newest FFT row. Never insert
+             * artificial zero rows for intermediate unpublished frames.
+             * Scroll once per observed snapshot, preserving real samples. */
+            memcpy(audio_hist[audio_next], v->cw.audio_fft_row, 32);
+            audio_next = (uint8_t)((audio_next+1u)%24u);
+            if (audio_count<24u) ++audio_count;
             audio_seq = v->cw.audio_fft_seq;
         }
     }
