@@ -390,6 +390,157 @@ static const ui_scr_def_t signal_tools_screen = {''')
 #else
     .count = signal_tools_count, .item = signal_tools_item, .select = signal_tools_select,
 #endif'''.replace('#if CONFIG_APRS_RX','\n#if CONFIG_APRS_RX',1))
+
+    # One coherent capture UI for all native receive tools. The receiver
+    # still owns tuning and capture; never write a codeplug or start TX.
+    p='core/ui/ui_menus.c'
+    edit(p, 'static void data_rx_stop(void) { radio_req_cw(CW_RX_STOP, 0, 0); }\n'
+         'static bool data_rx_key(const input_event_t *ev, uint8_t mode, uint8_t action)\n'
+         '{\n'
+         '    if (ev->gesture != GESTURE_PRESS || ev->action != ACT_SELECT) return false;\n'
+         '    radio_req_cw(ui_view()->cw.active && ui_view()->cw.data_rx == mode ?\n'
+         '        CW_RX_STOP : action, 0, 0);\n'
+         '    return true;\n'
+         '}',
+         '''static char data_rx_digits[UI_ENTRY_MAX + 1u];
+static uint8_t data_rx_len;
+static void data_rx_stop(void)
+{
+    data_rx_len=0;
+    radio_req_cw(CW_RX_STOP, 0, 0);
+}
+static bool data_rx_fm(const radio_view_t *v)
+{
+    return !v->am && !v->bcast && v->ch.mode == RADIO_MODE_FM &&
+        (v->ch.bw == RADIO_BW_12K5 || v->ch.bw == RADIO_BW_25K);
+}
+static bool data_rx_can_tune(const radio_view_t *v)
+{
+    return v->vfo && data_rx_fm(v) && !v->scan &&
+        (v->state==RS_IDLE || v->state==RS_RX);
+}
+static const char *data_rx_status(const radio_view_t *v, uint8_t mode, const char *listening)
+{
+    if (!data_rx_fm(v)) return "Select FM 12.5/25k";
+    if (v->scan) return "Stop scan/dual watch";
+    if (v->cw.refused) return "Capture unavailable";
+    return v->cw.active && v->cw.data_rx==mode ? listening : "Stopped";
+}
+static int data_rx_frequency(const radio_view_t *v, const font_t *f, int y)
+{
+    char line[24]; sbuf_t b;
+    sb_init(&b,line,sizeof line);
+    if(data_rx_len) {
+        sb_str(&b,"Set MHz: "); sb_str(&b,data_rx_digits);
+    } else {
+        sb_str(&b,v->vfo ? "VFO " : "RX ");
+        sb_freq(&b,v->ch.rx_hz);
+    }
+    gfx_text(f,2,y,line,ui_col.fg);
+    return y+f->h+2;
+}
+static const char *data_rx_hint(void)
+{
+    if(data_rx_len) return "OK set  Back cancel";
+    return data_rx_can_tune(ui_view()) ? "OK Rx  Up/Dn tune" : "OK Rx  Tune on FM VFO";
+}
+static bool data_rx_key(const input_event_t *ev, uint8_t mode, uint8_t action)
+{
+    const radio_view_t *v=ui_view();
+    if(ev->gesture==GESTURE_PRESS && ev->action==ACT_BACK && data_rx_len){
+        data_rx_len=0; return true;
+    }
+    if(ev->gesture==GESTURE_PRESS && ev->action>=ACT_DIGIT_0 && ev->action<=ACT_DIGIT_9){
+        if(!data_rx_can_tune(v)){ui_toast("Select FM VFO to tune");return true;}
+        if(!data_rx_len) data_rx_digits[0]=0;
+        ui_freq_entry_digit(data_rx_digits,&data_rx_len,(char)('0'+ev->action-ACT_DIGIT_0));
+        return true;
+    }
+    if((ev->gesture==GESTURE_PRESS || ev->gesture==GESTURE_REPEAT) &&
+       (ev->action==ACT_NAV_UP || ev->action==ACT_NAV_DOWN)){
+        if(!data_rx_can_tune(v)){ui_toast("Select FM VFO to tune");return true;}
+        data_rx_len=0;
+        if(v->cw.active) radio_req_cw(CW_RX_STOP,0,0);
+        radio_req_vfo_step(ev->action==ACT_NAV_UP?1:-1);
+        return true;
+    }
+    if (ev->gesture != GESTURE_PRESS || ev->action != ACT_SELECT) return false;
+    if(data_rx_len){
+        uint32_t hz=ui_freq_entry_hz(data_rx_digits,data_rx_len);
+        if(!data_rx_can_tune(v) || !hz || !board_in_band(hz,false)){
+            ui_toast("Invalid FM VFO frequency");return true;
+        }
+        data_rx_len=0;
+        if(v->cw.active) radio_req_cw(CW_RX_STOP,0,0);
+        radio_req_vfo_set(hz);
+        return true;
+    }
+    radio_req_cw(v->cw.active && v->cw.data_rx == mode ? CW_RX_STOP : action, 0, 0);
+    return true;
+}''')
+    edit(p,'gfx_text(f, 2, y, v->cw.refused ? "FM capture unavailable" :\n'
+         '        v->cw.active && v->cw.data_rx == mode ? "Listening (FM audio)" : "Stopped", ui_col.fg);',
+         'y=data_rx_frequency(v,f,y);\n'
+         '    gfx_text(f,2,y,data_rx_status(v,mode,"Listening (FM audio)"),ui_col.fg);')
+    edit(p,'gfx_text(f, 2, top, v->cw.refused ? "FM capture unavailable" :\n'
+         '        v->cw.sstv_receiving ? "Receiving Robot36" :\n'
+         '        v->cw.active && v->cw.data_rx == 4 ? "Waiting for VIS 8" : "Stopped", ui_col.fg);',
+         'top=data_rx_frequency(v,f,top);\n'
+         '    gfx_text(f,2,top,data_rx_status(v,4,v->cw.sstv_receiving?"Receiving Robot36":"Waiting for VIS 8"),ui_col.fg);')
+    edit(p,'gfx_text(f,2,y,v->cw.refused?"Capture unavailable":\n'
+         '        v->cw.active && v->cw.data_rx==mode?"Auto 512/1200/2400":"Stopped",ui_col.fg);',
+         'y=data_rx_frequency(v,f,y);\n'
+         '    gfx_text(f,2,y,data_rx_status(v,mode,"Auto 512/1200/2400"),ui_col.fg);')
+    edit(p,'gfx_text(f, 2, top, v->cw.refused ? "FM capture unavailable" :\n'
+         '        v->cw.active && v->cw.data_rx==7 ? "0 - 4 kHz  Relative level" : "Stopped", ui_col.fg);',
+         'top=data_rx_frequency(v,f,top);\n'
+         '    gfx_text(f,2,top,data_rx_status(v,7,"0 - 4 kHz  Relative level"),ui_col.fg);')
+    # Do not leave an old waterfall on screen after changing receive frequency.
+    edit(p,'static uint8_t audio_hist[24][32], audio_next, audio_count, audio_seq;',
+         'static uint8_t audio_hist[24][32], audio_next, audio_count, audio_seq;\n'
+         'static uint32_t audio_hz;')
+    edit(p,'audio_seq = ui_view()->cw.audio_fft_seq;',
+         'audio_seq = ui_view()->cw.audio_fft_seq;\n    audio_hz=ui_view()->ch.rx_hz;')
+    edit(p,'if (v->cw.data_rx == 7) {\n        unsigned delta',
+         'if(audio_hz!=v->ch.rx_hz){\n'
+         '        audio_hz=v->ch.rx_hz; audio_next=audio_count=0;\n'
+         '        audio_seq=v->cw.audio_fft_seq;\n'
+         '    }\n'
+         '    if (v->cw.data_rx == 7) {\n        unsigned delta')
+    u=tree/p
+    # Four native draw functions, each has the exact same old footer.
+    for old in ('ui_draw_bottom(&ui_st, "OK start/stop  Back");',
+                'ui_draw_bottom(&ui_st,"OK start/stop  Back");'):
+        expected=3 if ', "' in old else 1
+        if edits[u].count(old)!=expected: raise RuntimeError('Native tool footer count')
+        edits[u]=edits[u].replace(old,'ui_draw_bottom(&ui_st,data_rx_hint());')
+    # The ordinary Tools shortcut must open the native receiver, not the
+    # APRS-owned scope (which remains available inside APRS).
+    edit(p,'if (i == T_AUDIO_WATERFALL)\n\t\treturn CONFIG_APRS_RX;',
+         'if (i == T_AUDIO_WATERFALL)\n\t\treturn CONFIG_CW || CONFIG_APRS_RX;')
+    edit(p,'#if CONFIG_APRS_RX\n\tif (tools_row(row) == T_AUDIO_WATERFALL) {\n'
+         '\t\tui_push(SCR_APRS_SCOPE, 0);\n\t\treturn;\n\t}\n#endif',
+         '#if CONFIG_CW || CONFIG_APRS_RX\n\tif (tools_row(row) == T_AUDIO_WATERFALL) {\n'
+         '#if CONFIG_CW\n\t\tui_push(SCR_AUDIO_FFT, 0);\n'
+         '#else\n\t\tui_push(SCR_APRS_SCOPE, 0);\n#endif\n\t\treturn;\n\t}\n#endif')
+    # Extend the UI simulator to model every real receive request. Without
+    # this the old menu-only test silently accepted ignored start commands.
+    p='tests/host/sim/ui_sim.c'
+    edit(p,'case CW_RX_RF_START:\n\t\tview.cw.rf_envelope = command == CW_RX_RF_START;',
+         '''case CW_RX_DTMF_START: case CW_RX_RTTY_START: case CW_RX_PSK_START:
+    case CW_RX_VIS_START: case CW_RX_FT8_START: case CW_RX_FT4_START:
+    case CW_RX_AUDIO_FFT_START: case CW_RX_PAGING_ALPHA: case CW_RX_PAGING_NUMERIC:
+    case CW_RX_FT2_START:
+    case CW_RX_RF_START:
+        view.cw.data_rx = command==CW_RX_DTMF_START?1:command==CW_RX_RTTY_START?2:
+            command==CW_RX_PSK_START?3:command==CW_RX_VIS_START?4:
+            command==CW_RX_FT8_START?5:command==CW_RX_FT4_START?6:
+            command==CW_RX_AUDIO_FFT_START?7:command==CW_RX_PAGING_ALPHA?8:
+            command==CW_RX_PAGING_NUMERIC?9:command==CW_RX_FT2_START?10:0;
+        view.cw.rf_envelope = command == CW_RX_RF_START;''')
+    edit(p,'case CW_RX_STOP: view.cw.refused = view.cw.active = false; break;',
+         'case CW_RX_STOP: view.cw.data_rx=0; view.cw.refused = view.cw.active = false; break;')
+
     # Test the ordinary Tools entry and every existing decoder selection.
     # Enter each screen from a fresh simulator so no receiver state leaks.
     edit('tests/host/uiSignalToolsTest.c','int main(void)\n{',
@@ -440,7 +591,55 @@ static void pc_menu_access_test(const sim_geom_t *screen)
         CHECK(run("back expect:screen=signal-tools"));
         CHECK(sim_rec.tx_count == 0);
     }
-    puts("Signal Tools menu reachability and Back tested");
+    // All native receivers must start on FM, stop on OK, restart and
+    // release capture when leaving. The menu simulation must not silently
+    // ignore the new commands.
+    static const struct {const char *label; uint8_t mode;} rx[] = {
+        {"DTMF receive",1},{"RTTY receive",2},{"PSK31 (experimental)",3},
+        {"SSTV Robot36",4},{"FT8 receive",5},{"FT4 receive",6},
+        {"FT2 receive",10},{"Audio waterfall",7},{"POCSAG alpha",8},{"POCSAG numeric",9}
+    };
+    for(unsigned n=0;n<sizeof rx/sizeof rx[0];++n){
+        sim_reset(screen,SIM_MAP_K);
+        if(!run("vfokey dlmode:fm")) continue;
+        ui_push(SCR_TOOLS,0);
+        if(!select_named_tool(SCR_TOOLS,"Signal tools")) {CHECK(false);continue;}
+        if(!select_named_tool(SCR_SIGNAL_TOOLS,rx[n].label)) {CHECK(false);continue;}
+        CHECK(sim_view()->cw.active && sim_view()->cw.data_rx==rx[n].mode);
+        CHECK(run("ok"));
+        CHECK(!sim_view()->cw.active);
+        CHECK(run("ok"));
+        CHECK(sim_view()->cw.active && sim_view()->cw.data_rx==rx[n].mode);
+        uint32_t before=sim_view()->ch.rx_hz;
+        CHECK(run("up"));
+        CHECK(!sim_view()->cw.active && sim_view()->ch.rx_hz>before);
+        CHECK(run("1 4 5 5 ok"));
+        CHECK(sim_view()->ch.rx_hz==145500000u && !sim_view()->cw.active);
+        CHECK(run("ok"));
+        CHECK(sim_view()->cw.active && sim_view()->cw.data_rx==rx[n].mode);
+        CHECK(run("back expect:screen=signal-tools"));
+        CHECK(!sim_view()->cw.active && sim_rec.tx_count==0 && sim_rec.codeplug_writes==0);
+    }
+    // Ordinary Tools waterfall must be the same native capture path.
+    sim_reset(screen,SIM_MAP_K);
+    if(run("vfokey dlmode:fm")){
+        ui_push(SCR_TOOLS,0);
+        CHECK(select_named_tool(SCR_TOOLS,"Audio waterfall"));
+        CHECK(ui_frame()->scr==SCR_AUDIO_FFT && sim_view()->cw.active && sim_view()->cw.data_rx==7u);
+        CHECK(run("back"));
+        CHECK(!sim_view()->cw.active && sim_rec.tx_count==0);
+    }
+    // On a digital channel, refuse the request without pretending to listen.
+    sim_reset(screen,SIM_MAP_K);
+    if(run("vfokey dlmode:dmr")){
+        ui_push(SCR_TOOLS,0);
+        CHECK(select_named_tool(SCR_TOOLS,"Signal tools"));
+        CHECK(select_named_tool(SCR_SIGNAL_TOOLS,"DTMF receive"));
+        CHECK(!sim_view()->cw.active && sim_view()->cw.refused);
+        CHECK(run("back"));
+        CHECK(sim_rec.tx_count==0);
+    }
+    puts("Signal Tools menu, capture controls and VFO tuning tested");
 }
 
 int main(void)
