@@ -116,6 +116,72 @@ def integrate(tree):
          'if (sm->view.monitor_scan.spectrum_continuous && scan->state == MC_LISTEN) {\n'
          '\t\tsample.valid = false;\n\t\tsample.carrier = false;\n\t\tsample.evidence = MC_UNKNOWN;\n\t}\n'
          '\tenum mc_action action = mc_poll(scan, now_ms, sample, monitor_allowed, sm);')
+
+    # A continuous waterfall measures RSSI, not protocol evidence. The scan
+    # has already waited its hardware settling interval by MC_LISTEN.
+    # Advance after the first usable measurement rather than waiting out
+    # the discovery dwell; invalid readings retain the ordinary timeout.
+    edit('core/radio/radio_sm.c',
+         'if (sm->view.monitor_scan.spectrum_continuous && scan->state == MC_LISTEN) {\n'
+         '\t\tsample.valid = false;',
+         'bool spectrum_step = sm->view.monitor_scan.spectrum_continuous && scan->state == MC_LISTEN &&\n'
+         '\t\tsample.valid && sample.rssi >= -160;\n'
+         '\tif (sm->view.monitor_scan.spectrum_continuous && scan->state == MC_LISTEN) {\n'
+         '\t\tsample.valid = false;')
+    edit('core/radio/radio_sm.c',
+         'enum mc_action action = mc_poll(scan, now_ms, sample, monitor_allowed, sm);',
+         'enum mc_action action = spectrum_step ? mc_advance(scan, now_ms, monitor_allowed, sm) :\n'
+         '\t\tmc_poll(scan, now_ms, sample, monitor_allowed, sm);')
+    edit('tests/host/radioCoreTest.c','static void test_monitor_scan(void)\n{',
+         '''static void test_fast_waterfall(void)
+{
+    setup_codeplug();start();
+    uint32_t saved=hw.rx_hz;
+    const struct mc_cfg cfg={.lo=146625000,.hi=146637500,.step=6250,
+                            .threshold=-90,.filter=MC_BOTH};
+    hw.st.rssi_dbm=-75;
+    CHECK(radio_sm_monitor_start(&sm,&cfg,now));
+    req(RREQ_MONITOR_SCAN,RADIO_MONITOR_SPECTRUM);
+    CHECK(sm.view.monitor_scan.spectrum_continuous);
+    run(25);
+    CHECK(hw.rx_hz==cfg.lo); // Never sample/retune before the normal settle.
+    run(195);
+    CHECK(sm.view.monitor_scan.spectrum_seq>=1u && scan_hw_rx_only);
+    CHECK(sm.view.monitor_scan.state!=MC_HELD && sm.view.monitor_scan.state!=MC_VERIFY);
+    CHECK(sm.view.monitor_scan.spectrum_row[0]!=0);
+    req(RREQ_MONITOR_SCAN,RADIO_MONITOR_PAUSE);
+    uint32_t hz=hw.rx_hz,seq=sm.view.monitor_scan.spectrum_seq;
+    run(250);
+    CHECK(hw.rx_hz==hz && sm.view.monitor_scan.spectrum_seq==seq);
+    req(RREQ_MONITOR_SCAN,RADIO_MONITOR_STOP);
+    CHECK(hw.rx_hz==saved && !scan_hw_rx_only && hw.tx_calls==0);
+
+    // A failed/invalid measurement must not create a fictitious fast bin.
+    hw.st.rssi_dbm=0;
+    CHECK(radio_sm_monitor_start(&sm,&cfg,now));
+    req(RREQ_MONITOR_SCAN,RADIO_MONITOR_SPECTRUM);
+    run(70);
+    CHECK(hw.rx_hz==cfg.lo && sm.view.monitor_scan.spectrum_seq==0);
+    hw.st.rssi_dbm=-120;
+    run(20);
+    CHECK(hw.rx_hz==cfg.lo+cfg.step);
+    req(RREQ_MONITOR_SCAN,RADIO_MONITOR_STOP);
+    CHECK(hw.rx_hz==saved && !scan_hw_rx_only && hw.tx_calls==0);
+}
+
+static void test_monitor_scan(void)
+{''')
+    edit('tests/host/radioCoreTest.c','test_monitor_scan();',
+         'test_monitor_scan();\n\ttest_fast_waterfall();')
+
+    edit('docs/spec/radio-features.md',
+         "The displayed frequency is the receiver's tuned raster point.",
+         "In continuous RF waterfall mode, a valid settled RSSI measurement advances the bounded raster without waiting for protocol discovery. Invalid measurements retain the ordinary dwell timeout. Normal discovery mode retains its full dwell and classification.\n\n"
+         "The displayed frequency is the receiver's tuned raster point.")
+    edit('docs/user/12-scan.md',
+         'Transmit remains inhibited while this receive session is active. Ordinary VFO scan is available without this',
+         'In the modem-free RF waterfall, **1** toggles the continuous RSSI sweep. It advances after a valid settled reading instead of waiting for a protocol match; short bursts may be missed. Disable continuous sweep to use normal discovery.\n\n'
+         'Transmit remains inhibited while this receive session is active. Ordinary VFO scan is available without this')
     from integrate_rf_display import integrate_display
     integrate_display(tree, files)
     for p, content in files.items():
