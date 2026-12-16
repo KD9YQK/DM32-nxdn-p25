@@ -11,6 +11,7 @@ static uint32_t rf_ui_first, rf_ui_step;
 static uint8_t rf_ui_bins;
 static bool rf_ui_full;
 static bool rf_ui_cursor=true;
+static bool rf_ui_center=true;
 static void rf_ui_enter(void)
 {
     rf_ui_next=rf_ui_count=0;
@@ -70,6 +71,8 @@ static bool rf_ui_key(const input_event_t *ev)
         rf_ui_full=!rf_ui_full;
     }else if(ev->action==ACT_DIGIT_3){
         rf_ui_cursor=!rf_ui_cursor;
+    }else if(ev->action==ACT_DIGIT_4){
+        rf_ui_center=!rf_ui_center;
     }else if(ev->action==ACT_SELECT){
         monitor_select(MS_PAUSE,false);
     }else if(ev->action==ACT_NAV_UP){
@@ -138,6 +141,9 @@ static void rf_ui_draw(void)
                     start=bin;prev=p;
                 }
             }
+            /* Stable center reference independent of the moving scan cursor. */
+            if(rf_ui_center)
+                for(int y=top;y<bottom;y+=6)gfx_fill(w/2,y,1,1,ui_col.dim);
             /* Mark the current scan bin, not an interpolated or stale frequency.
              * Draw a dotted marker so the underlying history remains visible. */
             if(rf_ui_cursor && m->spectrum_step && m->hz>=m->spectrum_first){
@@ -156,7 +162,7 @@ static void rf_ui_draw(void)
             gfx_text(f,2,bottom,line,ui_col.dim);
         }
     }
-    ui_draw_bottom(&ui_st,"1 sweep  2 view  3 cursor");
+    ui_draw_bottom(&ui_st,"1 sweep 2 view 3/4 marks");
     ui_draw_banner(&ui_st);
 }
 static const ui_scr_def_t rf_waterfall_screen={
