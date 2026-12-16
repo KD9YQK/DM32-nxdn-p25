@@ -114,12 +114,17 @@ static void rf_ui_draw(void)
             }
             /* Coalesce adjacent bins of the same displayed color. The LCD
              * still receives a complete redraw, but fewer fill calls. */
+            /* Decode each packed history row once. Avoid a modulo and
+             * history bounds check for every individual display bin. */
+            unsigned history_row=(rf_ui_next+RF_UI_ROWS-1u)%RF_UI_ROWS;
             for(unsigned age=0;age<rf_ui_count;++age){
+                const uint8_t *packed=rf_ui_history[history_row];
+                history_row=history_row?history_row-1u:RF_UI_ROWS-1u;
                 int y0=water+(int)age*wh/RF_UI_ROWS,y1=water+(int)(age+1u)*wh/RF_UI_ROWS;
                 if(y1<=y0)continue;
                 unsigned start=0,prev=0;
                 for(unsigned bin=0;bin<=m->spectrum_bins;++bin){
-                    unsigned q=bin<m->spectrum_bins?rf_ui_level(age,bin):0;
+                    unsigned q=bin<m->spectrum_bins?(packed[bin>>1u]>>((bin&1u)*4u))&15u:0;
                     unsigned p=(q+1u)/2u;
                     if(p>7u)p=7u;
                     if(p==prev)continue;
