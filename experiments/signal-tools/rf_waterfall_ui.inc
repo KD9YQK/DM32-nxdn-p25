@@ -83,7 +83,7 @@ static void rf_ui_draw(void)
 {
     const radio_monitor_view_t *m=&ui_view()->monitor_scan;
     static const color_t palette[]={0,RGB565(0,0,80),RGB565(0,40,120),RGB565(0,100,150),
-        RGB565(0,180,130),RGB565(140,210,0),RGB565(250,140,0),RGB565(255,255,220)};
+        RGB565(0,200,70),RGB565(220,230,0),RGB565(255,145,0),RGB565(255,35,0)};
     const font_t *f=ui_layout.tiny;
     char line[40];sbuf_t b;
     gfx_clear(ui_col.bg);
