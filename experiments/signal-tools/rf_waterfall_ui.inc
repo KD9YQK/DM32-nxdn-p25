@@ -116,6 +116,11 @@ static void rf_ui_draw(void)
              * still receives a complete redraw, but fewer fill calls. */
             /* Decode each packed history row once. Avoid a modulo and
              * history bounds check for every individual display bin. */
+            /* Pixel boundaries depend on geometry, not history age.
+             * Precompute once per draw instead of dividing for each run. */
+            int16_t edges[65];
+            for(unsigned bin=0;bin<=m->spectrum_bins;++bin)
+                edges[bin]=(int16_t)((int)bin*w/m->spectrum_bins);
             unsigned history_row=(rf_ui_next+RF_UI_ROWS-1u)%RF_UI_ROWS;
             for(unsigned age=0;age<rf_ui_count;++age){
                 const uint8_t *packed=rf_ui_history[history_row];
@@ -129,7 +134,7 @@ static void rf_ui_draw(void)
                     if(p>7u)p=7u;
                     if(p==prev)continue;
                     if(prev){
-                        int x0=(int)start*w/m->spectrum_bins,x1=(int)bin*w/m->spectrum_bins;
+                        int x0=edges[start],x1=edges[bin];
                         if(x1>x0)gfx_fill(x0,y0,x1-x0,y1-y0,palette[prev]);
                     }
                     start=bin;prev=p;
