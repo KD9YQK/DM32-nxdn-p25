@@ -661,6 +661,7 @@ def main():
 		run('python3', ROOT / 'tools/integrate_dtmf_rx.py', tree, cwd=tree)
 		run('python3', ROOT / 'tools/integrate_baseband_blocks.py', tree, cwd=tree)
 		run('python3', ROOT / 'tools/integrate_am_probe.py', tree, cwd=tree)
+		run('python3', ROOT / 'tools/integrate_rx_focus.py', tree, cwd=tree)
 		# Each TLE record uses at most 191 bytes. Twenty records plus the
 		# existing 172-byte header fit in one 4096-byte bank (3992 bytes).
 		# Preserve the three-bank transaction format and ten RF profiles.
