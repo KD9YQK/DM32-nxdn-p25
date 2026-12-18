@@ -38,6 +38,14 @@ jobs:
           sh tools/bootstrap_newlib.sh
       - name: Check integration scripts before building
         run: python3 -m py_compile tools/build_current.py tools/upgrade_signal_scope.py tools/integrate_rf_capture.py tools/integrate_rf_display.py tools/integrate_dtmf_rx.py tools/integrate_sstv_image.py tools/integrate_baseband_blocks.py
+      - name: Test isolated SSB receiver and read-only probe
+        working-directory: experiments/ssb-rx
+        run: |
+          node test_probe.js
+          cc -std=c11 -O2 -Wall -Werror -fsanitize=undefined -fno-sanitize-recover=all ssb_rx.c test_ssb.c -lm -o /tmp/test-ssb
+          /tmp/test-ssb
+          ../../toolchain/bin/csky-elf-gcc -mcpu=ck803s -msoft-float -Os -ffreestanding -Wall -Werror -c ssb_rx.c -o /tmp/ssb.o
+          ../../toolchain/bin/csky-elf-size /tmp/ssb.o
       - name: Prototype regression checks
         run: python3 experiments/signal-tools/check_all.py --cross "$PWD/toolchain/bin/csky-elf-gcc"
       - name: Compile normal and modem-free Full images

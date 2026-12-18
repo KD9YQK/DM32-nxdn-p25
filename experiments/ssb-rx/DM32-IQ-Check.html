@@ -1,0 +1,93 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DM-32UV • I/Q check</title>
+<style>
+body{margin:8vh auto;max-width:640px;padding:0 20px;background:#0c1721;color:#eef3f5;font:16px/1.5 system-ui}h1{font-size:30px;margin:0}p,li{color:#c5d6de}button,select{padding:12px 16px;border-radius:8px;font:inherit;border:1px solid #476377;background:#152939;color:inherit;margin:4px 4px 4px 0}button:first-of-type{background:#71e1c5;color:#05241d;font-weight:600}button:disabled{opacity:.45}pre{background:#07111a;padding:16px;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;color:#91e7d4}small{color:#96aaba}
+</style>
+<h1>DM-32UV I/Q check</h1>
+<p>Read the RF chip’s register settings over the programming cable. This checks for clues about the digital interface. It cannot verify an I/Q stream.</p>
+<ol><li>Use desktop Chrome or Edge. Close the flasher and CPS.</li><li>Boot the radio normally, unlock it and stay on a fixed FM channel. Stop scanning and leave PTT released.</li><li>Choose the mode below, then select the programming port. Repeat in DMR on the same receive frequency if available.</li></ol>
+<label>Radio mode <select id="mode"><option>FM</option><option>DMR</option><option>AM</option></select></label>
+<button id="read">Read radio</button><button disabled id="save">Save report</button>
+<pre id="log" role="status">Ready</pre>
+<small>Offline • No register writes or tuning commands. Only selected radio settings and firmware identifiers go into the report. Review before sharing.</small>
+<script>
+'use strict';
+const regs=[0x30,0x37,0x38,0x39,0x43,0x47,0x73,0x03,0x04,0x24,0x25,0x26,0x27,0x75,0x76];
+function crc(bytes){
+ let c=65535;
+ for(const b of bytes){c^=b<<8;for(let k=0;k<8;k++)c=((c<<1)^((c&32768)?4129:0))&65535}
+ return c
+}
+function frame(cmd,seq,p){
+ const b=[cmd,seq,p.length,p.length>>8,...p],c=crc(b);
+ return Uint8Array.from([165,90,...b,c,c>>8])
+}
+function parse(buf,cmd,seq){
+ while(buf.length>=6){
+  if(buf[0]!==165||buf[1]!==90){buf.shift();continue}
+  const n=buf[4]+256*buf[5];
+  if(n>1024){buf.shift();continue}
+  if(buf.length<n+8)return;
+  if(crc(buf.slice(2,6+n))!==buf[6+n]+256*buf[7+n]){buf.shift();continue}
+  const a=buf.splice(0,n+8);
+  if(a[3]!==seq)continue;
+  if(a[2]===255||a[2]===(cmd|128)&&a[6]!==0)throw Error('Radio error '+a[6]+'. Check the programming lock and firmware.');
+  if(a[2]===(cmd|128)&&n>=1)return Uint8Array.from(a.slice(7,6+n))
+ }
+}
+async function snapshot(ask,mode){
+ const version=new TextDecoder().decode(await ask(2,[]));
+ const keys=Object.fromEntries(version.trim().split(/\r?\n/).map(x=>x.split('=')));
+ if(keys.board!=='DM-32UV'||keys.proto!=='1')throw Error('Expected a DM-32UV running debug protocol 1. No register requests sent.');
+ if(keys.programming_locked==='1')throw Error('Unlock programming on the radio first.');
+ const samples=[];
+ for(let k=0;k<2;k++){
+  const row={};
+  for(const r of regs){
+   const b=await ask(32,[0,0,r]);
+   if(b.length!==4||b[2]||b[3])throw Error('Unexpected RF register response.');
+   row['0x'+r.toString(16).padStart(2,'0')]='0x'+(b[0]+256*b[1]).toString(16).padStart(4,'0')
+  }
+  samples.push(row)
+ }
+ return {mode,board:keys.board,git:keys.git,proto:keys.proto,samples}
+}
+const el=id=>document.getElementById(id),reports=[];
+async function run(){
+ let port,reader,writer,seq=0,buffer=[];
+ el('read').disabled=el('mode').disabled=true;
+ try{
+  if(!navigator.serial)throw Error('Web Serial unavailable. Open the downloaded file in desktop Chrome or Edge.');
+  port=await navigator.serial.requestPort();
+  await port.open({baudRate:115200});
+  reader=port.readable.getReader();writer=port.writable.getWriter();
+  const ask=async(cmd,p)=>{
+   el('log').textContent='Reading '+(seq+1)+' of 31…';
+   await writer.write(frame(cmd,++seq,p));
+   let expired=false;
+   const timer=setTimeout(()=>{expired=true;reader.cancel().catch(()=>{})},2200);
+   try{
+    for(;;){
+     const data=parse(buffer,cmd,seq);if(data)return data;
+     const {value,done}=await reader.read();
+     if(expired||done)throw Error('No valid reply. Check COM port, normal boot and debug link.');
+     buffer.push(...value)
+    }
+   }finally{clearTimeout(timer)}
+  };
+  const result=await snapshot(ask,el('mode').value);
+  reports.push(result);el('save').disabled=false;
+  el('log').textContent=reports.map(r=>r.mode+' • '+r.git+' • two readings\n'+Object.keys(r.samples[0]).map(k=>k+'   '+r.samples[0][k]+'   '+r.samples[1][k]).join('\n')).join('\n\n');
+ }catch(e){el('log').textContent=e.message}
+ finally{
+  try{if(reader){await reader.cancel().catch(()=>{});reader.releaseLock()}if(writer)writer.releaseLock();if(port?.readable)await port.close()}finally{el('read').disabled=el('mode').disabled=false}
+ }
+}
+el('read').onclick=run;
+el('save').onclick=()=>{
+ const a=document.createElement('a');a.download='DM32-IQ-report.json';
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(reports,null,2)],{type:'application/json'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+};
+</script>
