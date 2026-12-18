@@ -344,6 +344,16 @@ la confirmación del nodo. Cambiar de canal o escanear no transmite. **Conectar 
 la sala guardada y permite escribir otra. **Desconectar** conserva la memoria. Si habías puesto el número
 en **Destino**, pásalo a **Sala WIRES-X**. **Destino** es el indicativo de voz y **DG-ID** controla el grupo de radio.
 
+**Salas** pide al nodo una página de hasta 20 salas. **Buscar salas** permite escribir hasta 16 caracteres
+del nombre. Usa **Página siguiente** o **Página anterior** para recorrer los resultados. Al pulsar **OK**
+sobre una sala, el radio solicita la conexión. Espera a que aparezca **Conectado** antes de usar el PTT.
+
+**Buscar nodo** reconoce la respuesta de 127 bytes con subcódigo `1` y estado `5` como una sala enlazada.
+Si el nodo responde en un formato desconocido y no llega otra respuesta válida antes de que termine la espera,
+el radio muestra **Formato de respuesta no compatible**. Las listas incompletas o con suma de verificación
+incorrecta se descartan. Gracias a **9V1BF** por los cambios de compatibilidad, las capturas SDR y las pruebas
+por radio de la versión aportada, y a **Jeff Gustafson** por la implementación de referencia del directorio.
+
 Si el radio indica **RX** y después aparece **Sin respuesta**, revisa la fila **RX**.
 **Data FR 1/4** indica que llegó en orden el primer fragmento de los cuatro esperados.
 Con **4/4**, aún se exige que la respuesta corresponda a la consulta y pase la suma de verificación.
@@ -484,6 +494,12 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 The radio pauses zone scanning and follows replies even when the system assigns another voice frequency.
 Hold **9** again to release the group and resume an active scan. This also works between calls.
 Changing channels clears the hold. It affects reception only and leaves PTT and affiliation unchanged.
+
+**YSF directory.** Under **Quick → 9 WX**, select **Rooms** to browse the node's directory or
+**Search rooms** to enter a name. Press **OK** on a room to connect. The radio verifies the entire
+page before displaying it. **Find node** also recognizes the 127-byte linked-room response with
+subcode `1` and state `5`. An unknown but checksum-valid DX reply leaves the request open for a
+supported response until timeout.
 
 **YSF room memory.** On a stored YSF channel, use **Quick → 9 WX → Connect by ID**. Enter the five digits,
 press **OK** and wait for the node to reply. Return to Home and **hold OK** to save the room and any other

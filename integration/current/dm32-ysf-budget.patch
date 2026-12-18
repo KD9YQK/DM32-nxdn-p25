@@ -1,0 +1,13 @@
+diff --git a/boards/dm32/freertos_board.h b/boards/dm32/freertos_board.h
+index 1805681..30ab0d6 100644
+--- a/boards/dm32/freertos_board.h
++++ b/boards/dm32/freertos_board.h
+@@ -13,5 +13,7 @@
+ // start (tasks.heap_min_free)
+ #if CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF
+-#define configTOTAL_HEAP_SIZE	(32 * 1024 + 512)
++// Keep the full YSF image's LTO startup path inside the static stack margin.
++#define START_TASK_STACK        704
++#define configTOTAL_HEAP_SIZE   (32 * 1024 + 512 + 4 * (START_TASK_STACK - 640))
+ #else
+ // Smaller digital-mode sets can use larger task frames after LTO.

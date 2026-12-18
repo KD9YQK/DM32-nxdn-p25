@@ -680,6 +680,9 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-room-memory.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-manual-hold.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'wiresx-status-confirmation.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-directory.patch', cwd=tree)
+	if not args.p25_phase2:
+		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
