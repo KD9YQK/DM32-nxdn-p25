@@ -37,7 +37,7 @@ jobs:
           sh tools/bootstrap_toolchain.sh
           sh tools/bootstrap_newlib.sh
       - name: Check integration scripts before building
-        run: python3 -m py_compile tools/build_current.py tools/upgrade_signal_scope.py tools/integrate_rf_capture.py tools/integrate_rf_display.py tools/integrate_dtmf_rx.py tools/integrate_sstv_image.py tools/integrate_baseband_blocks.py
+        run: python3 -m py_compile tools/build_current.py tools/upgrade_signal_scope.py tools/integrate_rf_capture.py tools/integrate_rf_display.py tools/integrate_dtmf_rx.py tools/integrate_sstv_image.py tools/integrate_baseband_blocks.py tools/integrate_am_probe.py
       - name: Test isolated SSB receiver and read-only probe
         working-directory: experiments/ssb-rx
         run: |
