@@ -12,7 +12,7 @@ Compare the two snapshots for stability and compare FM with DMR. The 0x30 state 
 
 ## DSP contract and tests
 
-Feed signed 16-bit I and Q pairs at 8000 pairs/s with positive complex rotation above the dial. Convert other sample rates with an appropriate anti-alias filter first. The 97-tap complex FIR has nominal 300–3000 Hz edges and 6 ms group delay. Trim shifts the dial in 10 Hz steps within ±800 Hz. Leave headroom for mixing. Reset after gaps or tuning changes and discard 96 samples. Output is signed mono PCM. Verify timing, DC offset, gain, image rejection and CPU load on hardware before integrating with the audio path. No FT decoder or transmit support is implied.
+Feed signed 16-bit I and Q pairs at 8000 pairs/s with positive complex rotation above the dial. Convert other sample rates with an appropriate anti-alias filter first. The 97-tap complex FIR has nominal 300–3000 Hz edges and 6 ms group delay. Trim shifts the dial in 10 Hz steps within ±800 Hz. Leave headroom for mixing. Reset after gaps or tuning changes and discard 96 samples. Output is signed mono PCM. Verify timing, DC offset, gain, image rejection and CPU load on hardware before integrating with the audio path. The test below connects this output to the fork’s experimental FT receiver on a host computer. There is no transmit path.
 
 Run in this directory with Node and a C11 host compiler.
 
@@ -20,6 +20,18 @@ Run in this directory with Node and a C11 host compiler.
     cc -std=c11 -O2 -Wall -Werror -fsanitize=undefined -fno-sanitize-recover=all ssb_rx.c test_ssb.c -lm -o /tmp/test-ssb && /tmp/test-ssb
 
 The image test compares separate equal-amplitude wanted and mirrored tones at 100 Hz intervals from 500 through 2800 Hz on both sidebands. It uses ideal quadrature and excludes analog imperfections. The protocol tests use simulated responses.
+
+## Synthetic FT acquisition
+
+Run from this directory with the adjacent signal-tools sources available.
+
+    cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all ssb_rx.c test_ft_ssb.c -lm -o /tmp/test-ft-ssb && /tmp/test-ft-ssb
+
+Each trial feeds signed complex samples through the actual FIR, automatic frequency and timing acquisition, parity and CRC checks, and free-text unpacker. USB and LSB carry different messages at 1500 Hz with ±120 Hz common tuning offset corrected by the mixer. The opposite signal is twice the wanted amplitude. Each mode and sideband runs at 16 symbol start offsets in deterministic uniform noise, then with only the opposite signal and noise.
+
+At 35e6919, 16 of 32 wanted FT8 trials missed acquisition. Averaging the central 75% of each FT8 sync symbol avoids adjacent tones when the closest timing window is up to one eighth of a symbol off. The payload clock and the shorter FT4 and FT2 windows stay unchanged. All 96 wanted messages and 96 negative controls passed locally after the change.
+
+These are continuous-phase stepped tones with ideal quadrature and a shared sample clock. They omit Gaussian shaping, fading, oscillator drift and real analog impairments. Fixtures use this fork's parity matrix. Results establish internal consistency only. They do not demonstrate over-the-air interoperability or hardware access.
 
 ## References
 

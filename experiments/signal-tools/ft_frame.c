@@ -660,16 +660,25 @@ ff_result ft_auto_feed(ft_auto_rx_t *s,int16_t pcm)
     for(unsigned k=0;k<4;++k){
         if(s->delay[k]){--s->delay[k];continue;}
         unsigned peak=0,base;
-        (void)ft_cross_feed(&s->cross[k],pcm,s->length,&peak);
-        if(++s->tick[k]!=s->length)continue;
-        s->tick[k]=0;
+        /* The nearest of four timing hypotheses can be 1/8 symbol off.
+         * For FT8 measure only the center so neighboring tones cannot bias the
+         * crossing estimate. Keep the full clock for the payload bank. */
+        unsigned guard=s->tones==8u?s->length/8u:0u;
+        unsigned tick=++s->tick[k];
+        if(tick==s->length)s->tick[k]=0;
         ft_freq_search_t *search=&s->search[k];
         unsigned n=s->tones==8u?7u:4u;
-        if(search->used==n){
-            for(unsigned j=1;j<n;++j)search->peaks[j-1]=search->peaks[j];
-            --search->used;
+        if(tick>guard&&tick<=s->length-guard){
+            (void)ft_cross_feed(&s->cross[k],pcm,s->length-2u*guard,&peak);
+            if(tick==s->length-guard){
+                if(search->used==n){
+                    for(unsigned j=1;j<n;++j)search->peaks[j-1]=search->peaks[j];
+                    --search->used;
+                }
+                search->peaks[search->used++]=peak;
+            }
         }
-        search->peaks[search->used++]=peak;
+        if(tick!=s->length)continue;
         if(search->used==n&&ft_sync_base_mode(mode,search->peaks,&base)&&
            ft_phase_acquired(&s->rx,mode,
                              base,s->energy_shift,s->soft_shift)){

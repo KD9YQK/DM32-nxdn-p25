@@ -44,6 +44,8 @@ jobs:
           node test_probe.js
           cc -std=c11 -O2 -Wall -Werror -fsanitize=undefined -fno-sanitize-recover=all ssb_rx.c test_ssb.c -lm -o /tmp/test-ssb
           /tmp/test-ssb
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all ssb_rx.c test_ft_ssb.c -lm -o /tmp/test-ft-ssb
+          /tmp/test-ft-ssb
           ../../toolchain/bin/csky-elf-gcc -mcpu=ck803s -msoft-float -Os -ffreestanding -Wall -Werror -c ssb_rx.c -o /tmp/ssb.o
           ../../toolchain/bin/csky-elf-size /tmp/ssb.o
       - name: Prototype regression checks
