@@ -1,0 +1,109 @@
+diff --git a/boards/dm32/board.c b/boards/dm32/board.c
+index b79365e..e56bb9c 100644
+--- a/boards/dm32/board.c
++++ b/boards/dm32/board.c
+@@ -46,6 +46,5 @@ static const band_t bands[] = {
+ #endif
+ 	// Conducted bench tests only. The PA has no factory rating for this range.
+-	[BENCH_TX_BAND] = { 220000000, 230000000, true },
+-	{ 240000000, 270000000, false },	// UHF satellite memories are available with RX past bands off
++	[BENCH_TX_BAND] = { 200000000, 350000000, true },
+ #if CONFIG_RX_EXT
+ 	// Receive only past the rated bands, while the user turns it on: the FD6818 band table (hardware-dm32.md 8.3). Keep these last
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 10f24c5..46e0500 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -659,5 +659,7 @@ static uint16_t level_drive(uint32_t hz, uint8_t level)
+ {
+ 	if (board_manual_fm_tx_only(hz)) {
+-		uint16_t drive = bf_cal_power_level(TX_BENCH_VHF_CAL_HZ, 0);
++		// Use the lowest setting at the nearest rated point on the selected PA path.
++		uint32_t edge = hz >= UHF_FROM_HZ ? 400000000u : TX_BENCH_VHF_CAL_HZ;
++		uint16_t drive = bf_cal_power_level(edge, 0);
+ 		return drive < TX_BENCH_DAC_MAX ? drive : TX_BENCH_DAC_MAX;
+ 	}
+diff --git a/core/radio/radio_am.c b/core/radio/radio_am.c
+index c4bb820..5b24900 100644
+--- a/core/radio/radio_am.c
++++ b/core/radio/radio_am.c
+@@ -24,5 +24,5 @@ bool radio_am_vfo_allowed(uint32_t hz)
+ 	// keeps its own receiver, the narrow FM band only has FM, and a bench transmit band is not for receiving
+ 	return CONFIG_VFO_FM && radio_am_capable() && !radio_am_band(hz) && !radio_bcast_band(hz) &&
+-	       board_in_band(hz, false) && !board_nfm_rx_only(hz) && !board_manual_fm_tx_only(hz) &&
++	       board_in_band(hz, false) && !board_nfm_rx_only(hz) &&
+ 	       board.radio->rx_am_vfo_ok != NULL && board.radio->rx_am_vfo_ok(hz);
+ }
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+index 12cf241..19f95ae 100644
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -185,5 +185,5 @@ static const band_t bands[] = {
+ 	{ 87500000, 108000000, false },
+ 	{ 65000000, 87499999, false },
+-	{ 220000000, 230000000, true },
++	{ 200000000, 350000000, true },
+ 	{ 240000000, 270000000, false },
+ 	{ 174000000, 400000000, false },
+@@ -668,5 +668,5 @@ static void test_manual_am(void)
+ 	hw.am_refuse = false;
+ 	req(RREQ_VFO_SET, 227500000);
+-	CHECK(sm.view.vfo_am && !sm.view.am && !hw.am && sm.view.ch.rx_only);
++	CHECK(sm.view.vfo_am && sm.view.am && hw.am && sm.view.ch.rx_only);
+ 	ptt(true);
+ 	CHECK(sm.view.tx_deny == TXDENY_AM && hw.tx_calls == 0);
+@@ -1348,8 +1348,8 @@ static void test_satcom_memory(void)
+ 	CHECK(sm.view.channel_number == 4 && hw.rx_hz == 255550000);
+ 	CHECK(board_in_band(240000000, false) && board_in_band(270000000, false));
+-	CHECK(!board_in_band(239999990, false) && !board_in_band(270000010, false));
+-	CHECK(!board_in_band(255550000, true));
++	CHECK(board_in_band(239999990, false) && board_in_band(270000010, false));
++	CHECK(board_in_band(255550000, true));
+ 	board_rx_ext_set(true);
+-	CHECK(board_in_band(270000010, false) && !board_in_band(255550000, true));
++	CHECK(board_in_band(270000010, false) && board_in_band(255550000, true));
+ }
+ 
+@@ -1357,7 +1357,10 @@ static void test_bench_tx_band(void)
+ {
+ 	start();
+-	CHECK(!board_in_band(219999999, true) && board_in_band(220000000, true));
+-	CHECK(board_in_band(230000000, true) && !board_in_band(230000001, true));
+-	CHECK(!radio_sm_hotspot_freq_ok(227500000, 227500000));
++	CHECK(!board_in_band(199999999, true) && board_in_band(200000000, true));
++	CHECK(board_in_band(350000000, true) && !board_in_band(350000001, true));
++	for (uint32_t hz = 200000000u; hz <= 350000000u; hz += 12500u) {
++		CHECK(board_in_band(hz, false) && board_in_band(hz, true));
++		CHECK(board_manual_fm_tx_only(hz) && !radio_sm_hotspot_freq_ok(hz, hz));
++	}
+ 
+ 	req(RREQ_VFO_SET, 227500000);
+@@ -1376,21 +1379,21 @@ static void test_bench_tx_band(void)
+ 
+ 	req(RREQ_MODE, RADIO_MODE_FM);
+-	req(RREQ_VFO_SET, 220000000);
++	req(RREQ_VFO_SET, 200000000);
+ 	run(100);
+-	CHECK(hw.rx_hz == 220000000);
++	CHECK(hw.rx_hz == 200000000);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX && hw.tx_calls == 2 && hw.tx_hz == 220000000);
++	CHECK(sm.view.state == RS_TX && hw.tx_calls == 2 && hw.tx_hz == 200000000);
+ 	ptt(false);
+ 
+-	chans[3].rx_hz = chans[3].tx_hz = 230000000;
++	chans[3].rx_hz = chans[3].tx_hz = 350000000;
+ 	req(RREQ_ZONE_POS, 2);
+ 	run(100);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX && hw.tx_calls == 3 && hw.tx_hz == 230000000);
++	CHECK(sm.view.state == RS_TX && hw.tx_calls == 3 && hw.tx_hz == 350000000);
+ 	ptt(false);
+ 
+-	req(RREQ_VFO_SET, 230012500);
++	req(RREQ_VFO_SET, 350012500);
+ 	run(100);
+-	CHECK(hw.rx_hz == 230012500);
++	CHECK(hw.rx_hz == 350012500);
+ 	ptt(true);
+ 	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_BAND && hw.tx_calls == 3);

@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: DM32 language packs
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dm32-languages.yml']
+  workflow_run:
+    workflows: [Firmware]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dm32-language-packs
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    outputs:
+      tag: ${{ steps.catalog.outputs.tag }}
+      presets: ${{ steps.catalog.outputs.presets }}
+      toolchain: ${{ steps.key.outputs.toolchain }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: donttellmeimcute/dm32-web-cps-flasher
+          ref: 647370fd6b90fd5b88326b8fbf0be564c6937b1d
+          path: builder
+          sparse-checkout: tools/languages
+          persist-credentials: false
+      - name: Add DM32 labels introduced after the pinned language builder
+        run: git -C builder apply "$GITHUB_WORKSPACE/integration/dm32-language-labels.patch"
+      - name: Pin the release and all its variants
+        id: catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          gh release download "$tag" -D manifests -p 'rfoundry-dm32-*.json' -p SHA256SUMS
+          presets=$(python3 builder/tools/languages/prepare_release.py manifests builder "$tag")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "presets=$presets" >> "$GITHUB_OUTPUT"
+      - name: Generate all language tables before starting the preset builds
+        run: python3 tools/check_language_packs.py builder
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dm32-language-sources
+          path: |
+            builder/tools/languages
+            builder/data/releases.json
+            builder/firmware/dm32
+          retention-days: 2
+      - id: key
+        run: echo "toolchain=csky-toolchain-${{ runner.os }}-${{ hashFiles('tools/bootstrap_toolchain.sh', 'tools/bootstrap_newlib.sh', 'sources.lock.json') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: compiler
+        with:
+          path: toolchain
+          key: ${{ steps.key.outputs.toolchain }}
+      - if: steps.compiler.outputs.cache-hit != 'true'
+        name: Bootstrap compiler on cold cache
+        env:
+          SOURCES_ONLY: research/toolchain
+          JOBS: 4
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex texinfo zlib1g-dev libgmp-dev libmpfr-dev libmpc-dev
+          sh tools/bootstrap_toolchain.sh
+          sh tools/bootstrap_newlib.sh
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: ${{ fromJSON(needs.prepare.outputs.presets) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dm32-language-sources
+      - uses: actions/cache/restore@v4
+        with:
+          path: toolchain
+          key: ${{ needs.prepare.outputs.toolchain }}
+          fail-on-cache-miss: true
+      - name: Build all five languages with the original feature set
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          python3 tools/languages/build.py --board dm32 --variant "$PRESET" --out output --jobs 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: localized-${{ matrix.preset }}
+          path: output/
+          if-no-files-found: error
+          retention-days: 2
+
+  package:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dm32-language-sources
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: localized-*
+          merge-multiple: true
+          path: firmware/languages
+      - name: Check all binaries and manifests
+        run: |
+          python3 tools/languages/index.py
+          cd firmware/languages
+          zip -qr ../../dm32-languages.zip dm32
+      - name: Attach only the complete language set to its own base release
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" dm32-languages.zip --repo "$GITHUB_REPOSITORY" --clobber

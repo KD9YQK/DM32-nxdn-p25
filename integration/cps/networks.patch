@@ -1,0 +1,1602 @@
+diff --git a/static/js/codeplug/model.js b/static/js/codeplug/model.js
+index caaaf8e..cfa652f 100644
+--- a/static/js/codeplug/model.js
++++ b/static/js/codeplug/model.js
+@@ -17,10 +17,11 @@ import {
+ } from "./records.js?v=4a6f63fa1c";
+ import { parseTone } from "./fields.js?v=c16ffd9bbf";
+ import { readHeader } from "./iddb.js?v=c16ffd9bbf";
+-import { decodeArea, keyValid, KEYS, RECORD_KEYS, recordValid } from "./kv.js?v=0b03c0496e";
+-import { decodeModes, encodeModes, syncModes, setKind, removeModes, validateModes, MODE_LIMITS } from "./channelmodes.js?v=dfce712279";
++import { decodeArea, dedupe, keyValid, KEYS, RECORD_KEYS, recordValid } from "./kv.js?v=0b03c0496e";
++import { decodeModes, encodeModes, modeEntries, syncModes, setKind, removeModes, validateModes, MODE_LIMITS } from "./channelmodes.js?v=dfce712279";
+ 
+ import { encodeBootColor } from "./bootimage.js?v=e2482525d8";
++import { decodeNetworks, encodeNetworks, boundKeys, removeNetworks, validateNetworks, netMode, netAreaUse, NET_MAX } from "./networks.js";
+ 
+ const REFS = ["contact", "rxList", "aprs"];
+ 
+@@ -56,6 +57,7 @@ export function decode(image) {
+ 		if (c) m.channels.push(linkRefs(m, { number: n, ...c }));
+ 	}
+ 	decodeModes(m, b);
++	decodeNetworks(m, b);
+ 	for (const a of VFO) {
+ 		const c = decodeChannel(b.subarray(a, a + CH_SIZE));
+ 		m.vfo.push(c ? linkRefs(m, c) : null);
+@@ -131,6 +133,7 @@ export function numberAll(m) {
+ 	assignNumbers(m.dtmfContacts, LIMITS.dtmfContacts);
+ 	assignNumbers(m.aprs, LIMITS.aprs);
+ 	assignNumbers(m.systems ??= [], MODE_LIMITS.systems);
++	assignNumbers(m.networks ??= [], NET_MAX);
+ }
+ 
+ function same(a, b, keys) {
+@@ -240,6 +243,9 @@ export function encode(m) {
+ 	encodeGeneral(m.general, b);
+ 	// the modes' records after the records they name (channel-modes.md 2.4: the record first, then its tag)
+ 	encodeModes(m, b, () => channelNames(m.base.bytes));
++	// the networks after the modes: their bindings name channels as the modes leave them
++	const baseNames = channelNames(m.base.bytes);
++	encodeNetworks(m, b, boundKeys(m.base.bytes, baseNames), new Set(baseNames.keys()));
+ 	encodeBootColor(b, m.general.bootColor, m.general.bootImage);
+ 	fixLucz(b, m);
+ 	return img;
+@@ -266,7 +272,8 @@ export function newChannel(fields = {}) {
+ 		txTone: "", bw: 12.5, rxOnly: false, allSkip: false, zoneSkip: false, vox: false, squelch: 0, colorCode: 1,
+ 		timeslot: 1, contact: null, rxList: null, aprs: null, dmrId: 0, noBeep: false, noEco: false, dmo: false,
+ 		roam: false, aliasTs1: 0, aliasTs2: 0, useLocation: false, lat: 0, lon: 0, sfr: false, sfrA: 0, sfrB: 0,
+-		toneBurst: false, aniType: 0, aniSend: 0, aniDecode: false, aniId: 0, acceptBadCrc: false, kind: 0, ...fields,
++		toneBurst: false, aniType: 0, aniSend: 0, aniDecode: false, aniId: 0, acceptBadCrc: false, kind: 0,
++		netNetwork: null, netPrefix: null, netWidth: 6, netDefault: 0, ...fields,
+ 	};
+ }
+ 
+@@ -279,6 +286,7 @@ export function remove(m, table, items) {
+ 	const gone = new Set(items);
+ 	m[table] = m[table].filter((x) => !gone.has(x));
+ 	removeModes(m, table, gone);
++	if (table === "networks") removeNetworks(m, gone);
+ 	if (table === "channels") {
+ 		for (const z of m.zones) z.channels = z.channels.filter((c) => !gone.has(c));
+ 	} else if (table === "contacts") {
+@@ -389,5 +397,16 @@ export function validate(m, { bands = null, features = null } = {}) {
+ 		if (a.comment.length > LIMITS.aprsComment) err("aprs", a, "comment", "too_long", { max: LIMITS.aprsComment });
+ 	}
+ 	validateModes(m, err, warn, { features, baseNames: () => (m.base ? channelNames(m.base.bytes) : new Map()) });
++	validateNetworks(m, err, warn, netMode);
++	if (m.base && ((m.networks ?? []).length || m.channels.some((c) => c.netNetwork != null))) {
++		const area = decodeArea(m.base.bytes);
++		if (area.state === "newer") err("networks", null, null, "net_area_newer");
++		else {
++			const names = channelNames(m.base.bytes);
++			const entries = modeEntries(m, area.state === "valid" ? dedupe(area.entries) : [], () => names);
++			const { used, max } = netAreaUse(m, entries, m.base.bytes, boundKeys(m.base.bytes, names), new Set(names.keys()));
++			if (used > max) err("networks", null, null, "settings_area_full", { used, max });
++		}
++	}
+ 	return out;
+ }
+diff --git a/static/js/codeplug/netimport.js b/static/js/codeplug/netimport.js
+new file mode 100644
+index 0000000..dceb408
+--- /dev/null
++++ b/static/js/codeplug/netimport.js
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Importing channel networks into the codeplug editor, by the rules of DM32-nxdn-p25's tools/net_write.py
++// (docs/spec/dmr-networks.md 6): a definitions file (TOML: [[network]] and [[repeater]] tables), and a copy of a
++// Pi-Star DMRGateway file (an INI file) for each hotspot network's prefix and width. List files (a definition's
++// talkgroup names) are not read here: the directories are written to the radio by net_write.py.
++
++import { newNetwork, KINDS, MODES, FAV_MAX, NAME_MAX, NUM_MAX, ID_MAX, DEFAULT_WIDTH, OWN_ID_MAX, numberOut, tagValid } from "./networks.js";
++
++export class ImportError extends Error {}
++
++// --- TOML, the part a definitions file uses: tables, arrays of tables, strings, integers, floats, booleans, arrays,
++// inline tables, comments. Dates and dotted keys are refused ---
++
++export function parseToml(text) {
++	const root = {};
++	let cur = root, i = 0, line = 1;
++	const s = text.replace(/^\uFEFF/, "");
++	const fail = (msg) => { throw new ImportError(`line ${line}: ${msg}`); };
++	const peek = () => s[i];
++	const skipWs = (nl = false) => {
++		for (;;) {
++			const c = s[i];
++			if (c === " " || c === "\t" || c === "\r") i++;
++			else if (nl && c === "\n") { i++; line++; }
++			else if (c === "#") { while (i < s.length && s[i] !== "\n") i++; }
++			else return;
++		}
++	};
++	const key = () => {
++		skipWs();
++		if (s[i] === '"' || s[i] === "'") return str();
++		const m = /^[A-Za-z0-9_-]+/.exec(s.slice(i));
++		if (!m) fail("a key was expected");
++		i += m[0].length;
++		skipWs();
++		if (s[i] === ".") fail("dotted keys are not read: use a table");
++		return m[0];
++	};
++	const str = () => {
++		const q = s[i];
++		if (s.startsWith(q.repeat(3), i)) fail("multi-line strings are not read");
++		i++;
++		let out = "";
++		while (i < s.length && s[i] !== q) {
++			if (s[i] === "\n") fail("a string doesn't end on its line");
++			if (q === '"' && s[i] === "\\") {
++				const e = s[i + 1];
++				const map = { n: "\n", t: "\t", r: "\r", '"': '"', "\\": "\\", b: "\b", f: "\f" };
++				if (e in map) { out += map[e]; i += 2; continue; }
++				if (e === "u" || e === "U") {
++					const n = e === "u" ? 4 : 8;
++					out += String.fromCodePoint(parseInt(s.slice(i + 2, i + 2 + n), 16));
++					i += 2 + n;
++					continue;
++				}
++				fail("an unknown escape in a string");
++			}
++			out += s[i++];
++		}
++		if (s[i] !== q) fail("a string doesn't end");
++		i++;
++		return out;
++	};
++	const value = () => {
++		skipWs();
++		const c = peek();
++		if (c === '"' || c === "'") return str();
++		if (c === "[") {
++			i++;
++			const arr = [];
++			for (;;) {
++				skipWs(true);
++				if (s[i] === "]") { i++; return arr; }
++				arr.push(value());
++				skipWs(true);
++				if (s[i] === ",") { i++; continue; }
++				if (s[i] === "]") { i++; return arr; }
++				fail("an array needs , or ]");
++			}
++		}
++		if (c === "{") {
++			i++;
++			const obj = {};
++			skipWs();
++			if (s[i] === "}") { i++; return obj; }
++			for (;;) {
++				const k = key();
++				if (s[i] !== "=") fail("= was expected");
++				i++;
++				if (k in obj) fail(`${k} is given twice`);
++				obj[k] = value();
++				skipWs();
++				if (s[i] === ",") { i++; continue; }
++				if (s[i] === "}") { i++; return obj; }
++				fail("an inline table needs , or }");
++			}
++		}
++		const m = /^[^\s,\]}#]+/.exec(s.slice(i));
++		if (!m) fail("a value was expected");
++		i += m[0].length;
++		const v = m[0];
++		if (v === "true") return true;
++		if (v === "false") return false;
++		if (/^[+-]?(0|[1-9](_?\d)*)$/.test(v)) return Number(v.replace(/_/g, ""));
++		if (/^0x[0-9A-Fa-f_]+$/.test(v)) return parseInt(v.slice(2).replace(/_/g, ""), 16);
++		if (/^[+-]?\d[\d_]*(\.\d[\d_]*)?([eE][+-]?\d+)?$/.test(v)) return Number(v.replace(/_/g, ""));
++		fail(`${v} is not a value this reads`);
++	};
++	while (i < s.length) {
++		skipWs(true);
++		if (i >= s.length) break;
++		if (s[i] === "[") {
++			const arr = s[i + 1] === "[";
++			i += arr ? 2 : 1;
++			const k = key();
++			if (!s.startsWith(arr ? "]]" : "]", i)) fail("a table header doesn't end");
++			i += arr ? 2 : 1;
++			if (arr) {
++				if (root[k] !== undefined && !Array.isArray(root[k])) fail(`${k} is not an array of tables`);
++				(root[k] ??= []).push(cur = {});
++			} else {
++				if (root[k] !== undefined) fail(`table ${k} is given twice`);
++				root[k] = cur = {};
++			}
++		} else {
++			const k = key();
++			if (s[i] !== "=") fail("= was expected");
++			i++;
++			if (k in cur) fail(`${k} is given twice`);
++			cur[k] = value();
++		}
++		skipWs();
++		if (i < s.length && s[i] !== "\n") fail("the line goes on after its value");
++	}
++	return root;
++}
++
++const NET_KEYS = ["name", "tag", "list", "columns", "strip_prefix", "strip_width", "kind", "modes", "select", "connect_call",
++	"gateway", "disconnect", "status", "echo", "slot_locked", "listen_only", "module_base", "key_time", "favorites", "own_id"];
++const REPEATER_KEYS = ["channel", "network", "prefix", "width", "default"];
++
++// Python's int() as the loader applies it: a whole number, a float cut toward zero, a boolean, a numeric string
++const intOf = (v, what) => {
++	if (typeof v === "boolean") return v ? 1 : 0;
++	if (typeof v === "number" && Number.isFinite(v)) return Math.trunc(v);
++	if (typeof v === "string" && /^\s*[+-]?\d+(_\d+)*\s*$/.test(v)) return Number(v.replace(/_/g, "").trim());
++	throw new ImportError(`${what}: ${JSON.stringify(v)} is not a whole number`);
++};
++// Python's float(), and round() of it (halves to even), as the loader takes key_time
++const floatOf = (v, what) => {
++	if (typeof v === "boolean") return v ? 1 : 0;
++	if (typeof v === "number" && Number.isFinite(v)) return v;
++	if (typeof v === "string" && /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(v)) return Number(v);
++	throw new ImportError(`${what}: ${JSON.stringify(v)} is not a number`);
++};
++export function roundHalfEven(x) {
++	const f = Math.floor(x), d = x - f;
++	return d > 0.5 ? f + 1 : d < 0.5 ? f : f % 2 === 0 ? f : f + 1;
++}
++
++// net_write.py's radio_text: the radio's text bytes (ASCII and Latin-1 0xA0-0xFF), another character folded to its
++// plain form or a space, runs of spaces made one, cut to limit
++export function radioText(s, limit) {
++	let out = "";
++	for (const ch of String(s).normalize("NFC")) {
++		const c = ch.codePointAt(0);
++		if ((c >= 0x20 && c < 0x7F) || (c >= 0xA0 && c <= 0xFF)) out += ch;
++		else out += [...ch.normalize("NFKD")].filter((x) => x.charCodeAt(0) >= 0x20 && x.charCodeAt(0) < 0x7F).join("") || " ";
++	}
++	// Python's bytes.split(): whitespace is space, tab, newline, CR, FF, VT; Latin-1 NBSP is not
++	return out.split(/[ \t\n\r\f\v]+/).filter(Boolean).join(" ").slice(0, limit).replace(/[ \t\n\r\f\v]+$/, "");
++}
++
++// A definitions file's networks (model records, without numbers) and repeaters ({channel, network, prefix, width,
++// default}), checked as the loader checks them. Throws ImportError
++export function definitionsFrom(text) {
++	const defs = parseToml(text);
++	const nets = defs.network ?? [];
++	const reps = defs.repeater ?? [];
++	if (!Array.isArray(nets) || !Array.isArray(reps)) throw new ImportError("network and repeater must be [[tables]]");
++	for (const [what, tables, keys] of [["network", nets, NET_KEYS], ["repeater", reps, REPEATER_KEYS]])
++		for (const tb of tables) for (const k of Object.keys(tb))
++			if (!keys.includes(k)) throw new ImportError(`${what} ${JSON.stringify(tb.name ?? tb.channel)}: no such key ${JSON.stringify(k)}`);
++	const names = nets.map((n) => n.name);
++	if (names.some((n) => typeof n !== "string" || !n) || new Set(names).size !== names.length)
++		throw new ImportError("every network needs a name of its own");
++	const networks = nets.map((n) => {
++		const what = `network ${JSON.stringify(n.name)}`;
++		const name = radioText(n.name, NAME_MAX);
++		if (!name) throw new ImportError(`${what}: a network needs a name`);
++		const select = n.select ?? "direct";
++		if (select !== "direct" && select !== "dialed") throw new ImportError(`${what}: select is "direct" or "dialed"`);
++		const kind = KINDS.indexOf(n.kind ?? "talkgroups");
++		if (kind < 0) throw new ImportError(`${what}: kind is one of ${KINDS.join(", ")}`);
++		let modes = 0;
++		for (const md of n.modes ?? []) {
++			if (!(md in MODES)) throw new ImportError(`${what}: modes are of ${Object.keys(MODES).join(", ")}`);
++			modes |= MODES[md];
++		}
++		const cmd = (k) => {
++			const v = n[k];
++			if (v == null) return [0, false];
++			if (typeof v === "object") return [intOf(v.number, `${what} ${k}`), (v.call ?? "group") === "private"];
++			return [intOf(v, `${what} ${k}`), false];
++		};
++		const [disconnect, disconnectPrivate] = cmd("disconnect"), [status, statusPrivate] = cmd("status"), [echo, echoPrivate] = cmd("echo");
++		const gateway = intOf(n.gateway ?? 0, `${what} gateway`);
++		if (select === "dialed" && !gateway) throw new ImportError(`${what}: a dialed network needs a gateway talkgroup`);
++		const favorites = (n.favorites ?? []).map((f) => intOf(f, `${what} favorites`));
++		if (favorites.length > FAV_MAX) throw new ImportError(`${what}: at most ${FAV_MAX} favorites`);
++		const moduleBase = intOf(n.module_base ?? 0, `${what} module_base`);
++		for (const v of [gateway, moduleBase, disconnect, status, echo, ...favorites])
++			if (!(v >= 0 && v <= NUM_MAX)) throw new ImportError(`${what}: ${v} is not a number of the network`);
++		const tag = n.tag ? String(n.tag) : "";
++		if (tag && !tagValid(tag)) throw new ImportError(`${what}: tag ${JSON.stringify(tag)}: 1 to 8 capital letters or digits`);
++		const ownId = intOf(n.own_id ?? 0, `${what} own_id`);
++		if (!(ownId >= 0 && ownId <= OWN_ID_MAX)) throw new ImportError(`${what}: own_id ${ownId} is not a DMR ID`);
++		return newNetwork({
++			name, tag, kind, dialed: select === "dialed", slotLocked: !!n.slot_locked, listenOnly: !!n.listen_only, modes,
++			connectPrivate: (n.connect_call ?? "group") === "private", gateway, disconnect, disconnectPrivate, status, statusPrivate,
++			echo, echoPrivate, moduleBase, keyTime: Math.max(0, Math.min(255, roundHalfEven(floatOf(n.key_time ?? 0, `${what} key_time`) * 10))),
++			favorites, ownId,
++		});
++	});
++	const repeaters = reps.map((r) => {
++		const what = `repeater ${JSON.stringify(r.channel)}`;
++		if (r.channel == null) throw new ImportError("a repeater needs a channel");
++		if (!names.includes(r.network)) throw new ImportError(`${what}: no network ${JSON.stringify(r.network)}`);
++		const prefix = r.prefix == null ? null : intOf(r.prefix, `${what} prefix`);
++		const width = r.width == null ? DEFAULT_WIDTH : intOf(r.width, `${what} width`);
++		if ((prefix != null && !(prefix >= 0 && prefix <= 9)) || !(width >= 1 && width <= 7))
++			throw new ImportError(`${what}: a prefix is one digit, a width 1 to 7`);
++		const dflt = intOf(r.default ?? 0, `${what} default`);
++		if (!(dflt >= 0 && dflt <= NUM_MAX)) throw new ImportError(`${what}: ${dflt} is not a talkgroup`);
++		if (dflt && numberOut(prefix, width, dflt) == null) throw new ImportError(`${what}: ${dflt} can't be sent with this prefix`);
++		const net = networks[names.indexOf(r.network)];
++		for (const k of ["gateway", "disconnect", "status", "echo"])
++			if (net[k] && numberOut(prefix, width, net[k]) == null) throw new ImportError(`${what}: the network's ${k} number can't be sent with this prefix`);
++		// the loader finds the channel by its name as the radio stores it
++		return { channel: radioText(String(r.channel), 16), network: r.network, prefix, width, default: dflt };
++	});
++	// a repeater names its network by the name as written; the model holds the stored (folded) name
++	for (const r of repeaters) r.network = networks[names.indexOf(r.network)].name;
++	return { networks, repeaters, lists: nets.filter((n) => n.list).length };
++}
++
++// --- A Pi-Star DMRGateway file ---
++
++export const KNOWN_HOSTS = [
++	[/(^|\.)brandmeister\.network$/, "BrandMeister"],
++	[/(^|\.)tgif\.network$/, "TGIF"],
++	[/(^|\.)freestar\.network$/, "SystemX"],
++	[/(^|\.)freedmr\./, "FreeDMR"],
++];
++
++// [[section, [[key lower case, value]]]], keys in order, repeats kept
++export function parseIni(text) {
++	const out = [];
++	for (let line of text.replace(/^\uFEFF/, "").split(/\r\n|\r|\n/)) {
++		line = line.trim();
++		if (!line || line[0] === "#" || line[0] === ";") continue;
++		if (line.startsWith("[") && line.endsWith("]")) out.push([line.slice(1, -1).trim(), []]);
++		else if (line.includes("=") && out.length) {
++			const at = line.indexOf("=");
++			out[out.length - 1][1].push([line.slice(0, at).trim().toLowerCase(), line.slice(at + 1).trim()]);
++		}
++	}
++	return out;
++}
++
++// {prefixes: [[prefix, width]], odd: [rules not understood]} of a network's TGRewrite rules (6)
++export function rewritePrefix(keys) {
++	const found = new Map(), odd = [];
++	for (const [k, v] of keys) {
++		if (!k.startsWith("tgrewrite")) continue;
++		const parts = v.split(",").map((x) => x.trim());
++		if (parts.length !== 5 || !parts.every((x) => /^[+-]?\d+(_\d+)*$/.test(x))) {
++			odd.push(v);
++			continue;
++		}
++		const [, frm, , to, rng] = parts.map((x) => Number(x.replace(/_/g, "")));
++		if (rng <= 1 || frm === to) continue;
++		const w = String(rng + 1).length - 1;
++		if (to === 1 && 10 ** w === rng + 1 && w >= 1 && w <= 7 && (frm - 1) % 10 ** w === 0 && (frm - 1) / 10 ** w >= 1 && (frm - 1) / 10 ** w <= 9)
++			found.set(`${(frm - 1) / 10 ** w},${w}`, [(frm - 1) / 10 ** w, w]);
++		else odd.push(v);
++	}
++	return { prefixes: [...found.values()].sort((a, b) => a[0] - b[0] || a[1] - b[1]), odd };
++}
++
++const norm = (s) => String(s).toLowerCase().replace(/[^0-9a-z]/g, "");
++
++// The enabled networks of a DMRGateway file, each {section, label, address, network (a name from names, the host
++// table's, or null), prefix, width, notes: [codes], usable}. names: the codeplug's network names. Passwords and
++// options are never read
++export function fromDmrGateway(text, names = []) {
++	const out = [];
++	for (const [section, keys] of parseIni(text)) {
++		const get = (k, d = "") => keys.find(([kk]) => kk === k)?.[1] ?? d;
++		if (!/^dmr network \d+$/i.test(section)) continue;
++		if (get("enabled", "0").trim() !== "1") continue;
++		const label = get("name") || section;
++		const address = get("address").toLowerCase();
++		const known = KNOWN_HOSTS.find(([re]) => re.test(address))?.[1] ?? null;
++		let network = null;
++		if (names.length) {
++			for (const want of [...(known ? [known] : []), label]) {
++				const hit = names.filter((n) => norm(n) && (norm(n).includes(norm(want)) || norm(want).includes(norm(n))));
++				if (hit.length === 1) {
++					network = hit[0];
++					break;
++				}
++			}
++		} else network = known;
++		const { prefixes, odd } = rewritePrefix(keys);
++		const passAll = keys.some(([k, v]) => k.startsWith("passalltg") && v !== "" && v !== "0");
++		const notes = [];
++		let usable = true;
++		if (prefixes.length > 1) {
++			notes.push("two_prefixes");
++			usable = false;
++		}
++		if (odd.length) {
++			notes.push("odd_rules");
++			if (!prefixes.length) usable = false;
++		}
++		if (!prefixes.length && !odd.length) notes.push(passAll ? "pass_all" : "no_range");
++		const [prefix, width] = prefixes.length ? prefixes[0] : [null, DEFAULT_WIDTH];
++		if (prefix != null && prefix * 10 ** width + 1 > ID_MAX) {
++			notes.push("prefix_past_max");
++			usable = false;
++		}
++		out.push({ section, label, address, known, network, prefix, width, notes, usable });
++	}
++	return out;
++}
+diff --git a/static/js/codeplug/networks.js b/static/js/codeplug/networks.js
+new file mode 100644
+index 0000000..3f9524c
+--- /dev/null
++++ b/static/js/codeplug/networks.js
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Channel networks (DM32-nxdn-p25 docs/spec/dmr-networks.md): network definitions and the channels' bindings, keyed
++// records of the codeplug settings area (kv.js).
++//
++// m.networks: {number 1-32 (key 0xD100 + number - 1), name, tag, kind, dialed, slotLocked, listenOnly, modes,
++//   connectPrivate, gateway, disconnect, disconnectPrivate, status, statusPrivate, echo, echoPrivate, moduleBase,
++//   keyTime (tenths of a second, 0 = 1.5 s), favorites [], ownId, raw}
++// A channel's binding (key 0xD400 + channel - 1), flat on the channel so undo copies it: netNetwork (a network, or a
++//   number as read when the codeplug has no such definition), netPrefix (null or 0-9), netWidth (1-7), netDefault.
++//   Read only when the record's name check is the channel's name's (2.3); any other binding is kept as found.
++// The state record (0xD0F0) names networks by their name's check and is kept as found. Directories (talkgroup names)
++// are in the radio's data flash, written by net_write.py; a definition's tag names its directory.
++
++import { decodeArea, getValue, setValue, deleteValue, dedupe, putArea, KV_ADDR, KV_SIZE, KV_HDR } from "./kv.js?v=0b03c0496e";
++import { getName, putName } from "./fields.js?v=c16ffd9bbf";
++import { nameCheck } from "./modebytes.js?v=c16ffd9bbf";
++
++export const NET_KEY = { state: 0xD0F0, def: 0xD100, bind: 0xD400 };
++export const NET_MAX = 32;
++export const BIND_MAX = 1024;
++export const FAV_MAX = 8;
++export const NAME_MAX = 16;
++export const TAG_MAX = 8;
++export const ID_MAX = 16776415;	// the largest DMR ID the radio sends (CODEPLUG_DMR_ID_MAX)
++export const NUM_MAX = 0xFFFFFF;	// a 3-byte number
++export const KINDS = ["talkgroups", "reflectors", "modules"];
++export const MODES = { dmr: 1, p25: 2, nxdn: 4, dstar: 8 };	// bits 4-7 of octet 31
++export const DEFAULT_WIDTH = 6;
++// A directory tag as net_write.py's tag_bytes takes it: 1 to 8 ASCII characters, no space, no lower case
++export const tagValid = (s) => /^[\x21-\x7E]{1,8}$/.test(s) && s === s.toUpperCase();
++export const OWN_ID_MAX = 0xFFFFFFFF;
++
++const u24 = (b, o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
++const put24 = (b, o, v) => {
++	b[o] = v & 0xFF;
++	b[o + 1] = (v >> 8) & 0xFF;
++	b[o + 2] = (v >> 16) & 0xFF;
++};
++const isDef = (k) => k >= NET_KEY.def && k < NET_KEY.def + NET_MAX;
++const isBind = (k) => k >= NET_KEY.bind && k < NET_KEY.bind + BIND_MAX;
++
++export function newNetwork(fields = {}) {
++	return {
++		number: null, name: "", tag: "", kind: 0, dialed: false, slotLocked: false, listenOnly: false, modes: 0,
++		connectPrivate: false, gateway: 0, disconnect: 0, disconnectPrivate: false, status: 0, statusPrivate: false,
++		echo: 0, echoPrivate: false, moduleBase: 0, keyTime: 0, favorites: [], ownId: 0, raw: null, ...fields,
++	};
++}
++
++const FIELDS = ["name", "tag", "kind", "dialed", "slotLocked", "listenOnly", "modes", "connectPrivate", "gateway",
++	"disconnect", "disconnectPrivate", "status", "statusPrivate", "echo", "echoPrivate", "moduleBase", "keyTime", "ownId"];
++
++// A definition record (2.2) as the model's fields; a shorter record reads the fields it lacks as 0. null for none
++export function decodeDef(v) {
++	// the firmware's reader (net_cfg.c net_def_get): at least a layout and a name
++	if (!v || v.length < 18 || v[0] === 0 || v[0] === 0xFF) return null;
++	const b = new Uint8Array(Math.max(v.length, 50));
++	b.set(v);
++	const known = v[0] === 1;	// another layout: a direct network with its directory and no commands (2.2)
++	const tag = String.fromCharCode(...b.subarray(22, 30)).replace(/[\0\xFF]/g, " ").trimEnd();
++	const n = known ? Math.min(b[49], FAV_MAX) : 0;
++	const favorites = [];
++	for (let i = 0; i < n && 50 + 3 * i + 3 <= v.length; i++) favorites.push(u24(b, 50 + 3 * i));
++	return newNetwork({
++		name: getName(b, 2, NAME_MAX), tag: tag.trim() ? tag : "", kind: known ? b[30] : 0,
++		dialed: known && !!(b[31] & 1), slotLocked: known && !!(b[31] & 2), listenOnly: !(b[1] & 1),
++		modes: known ? b[31] >> 4 : 0,
++		connectPrivate: known && !!(b[32] & 1), disconnectPrivate: known && !!(b[32] & 2),
++		statusPrivate: known && !!(b[32] & 4), echoPrivate: known && !!(b[32] & 8),
++		gateway: known ? u24(b, 33) : 0, disconnect: known ? u24(b, 36) : 0, status: known ? u24(b, 39) : 0,
++		echo: known ? u24(b, 42) : 0, moduleBase: known ? u24(b, 45) : 0, keyTime: known ? b[48] : 0,
++		ownId: (b[18] | (b[19] << 8) | (b[20] << 16) | (b[21] << 24)) >>> 0, favorites,
++	});
++}
++
++export function encodeDef(n) {
++	const favs = n.favorites.slice(0, FAV_MAX);
++	const b = new Uint8Array(50 + 3 * favs.length);
++	b[0] = 1;
++	b[1] = n.listenOnly ? 0 : 1;
++	putName(b, 2, NAME_MAX, n.name);
++	for (let i = 2; i < 2 + NAME_MAX; i++) if (b[i] === 0xFF) b[i] = 0;	// NUL padded, as net_write.py writes it
++	for (let i = 0; i < 4; i++) b[18 + i] = Math.floor(n.ownId / 2 ** (8 * i)) & 0xFF;
++	const tag = (n.tag || "").padEnd(TAG_MAX, " ");
++	for (let i = 0; i < TAG_MAX; i++) b[22 + i] = tag.charCodeAt(i);
++	b[30] = n.kind;
++	b[31] = (n.dialed ? 1 : 0) | (n.slotLocked ? 2 : 0) | ((n.modes & 0xF) << 4);
++	b[32] = (n.connectPrivate ? 1 : 0) | (n.disconnectPrivate ? 2 : 0) | (n.statusPrivate ? 4 : 0) | (n.echoPrivate ? 8 : 0);
++	put24(b, 33, n.gateway);
++	put24(b, 36, n.disconnect);
++	put24(b, 39, n.status);
++	put24(b, 42, n.echo);
++	put24(b, 45, n.moduleBase);
++	b[48] = n.keyTime;
++	b[49] = favs.length;
++	favs.forEach((f, i) => put24(b, 50 + 3 * i, f));
++	return b;
++}
++
++const sameDef = (a, b) => !!a && FIELDS.every((k) => a[k] === b[k]) && a.favorites.join() === b.favorites.join();
++
++export function decodeBind(v) {
++	// as net_cfg.c net_bind_get reads it: 4 octets at least; a prefix and width only where the record has them
++	if (!v || v.length < 4 || v[0] !== 1) return null;
++	const b = new Uint8Array(Math.max(v.length, 9));
++	b.set(v);
++	return { network: b[1], check: b[2] | (b[3] << 8), prefix: v.length > 4 && b[4] <= 9 ? b[4] : null,
++		width: v.length > 5 && b[5] >= 1 && b[5] <= 7 ? b[5] : DEFAULT_WIDTH, default: u24(b, 6) };
++}
++
++export function encodeBind(slot, name, prefix, width, dflt) {
++	const b = new Uint8Array(9);
++	b[0] = 1;
++	b[1] = slot;
++	const c = nameCheck(name);
++	b[2] = c & 0xFF;
++	b[3] = c >> 8;
++	b[4] = prefix == null ? 0xFF : prefix;
++	b[5] = width === DEFAULT_WIDTH ? 0 : width;
++	put24(b, 6, dflt);
++	return b;
++}
++
++export const bound = (c) => c.netNetwork != null;
++
++// Read the networks and the live bindings of an image's settings area into m (after its channels)
++export function decodeNetworks(m, b) {
++	m.networks = [];
++	const area = decodeArea(b);
++	const entries = area.state === "valid" ? dedupe(area.entries) : [];
++	for (const e of entries) {
++		if (!isDef(e.key)) continue;
++		const n = decodeDef(e.value);
++		if (n) m.networks.push({ ...n, number: e.key - NET_KEY.def + 1, raw: e.value });
++	}
++	m.networks.sort((a, b) => a.number - b.number);
++	for (const c of m.channels) {
++		Object.assign(c, { netNetwork: null, netPrefix: null, netWidth: DEFAULT_WIDTH, netDefault: 0 });
++		const v = getValue(entries, NET_KEY.bind + c.number - 1);
++		const x = decodeBind(v);
++		if (!x || x.check !== nameCheck(c.name)) continue;
++		Object.assign(c, {
++			netNetwork: m.networks.find((n) => n.number === x.network + 1) ?? x.network + 1,
++			netPrefix: x.prefix, netWidth: x.width, netDefault: x.default,
++		});
++	}
++}
++
++// The settings area's entries with the model's networks and bindings: a definition or binding is written only when
++// what it says changed, so an unedited codeplug keeps its bytes. baseBound: the binding keys the opened image held
++// for its channels (by number); a key that no channel holds now is removed, as the radio does for a deleted channel
++export function netEntries(m, entries, baseBound = new Set(), baseNumbers = new Set()) {
++	let out = entries;
++	const set = (key, v) => {
++		const have = getValue(out, key);
++		if (!have || have.length !== v.length || !have.every((x, i) => x === v[i])) out = setValue(out, key, v);
++	};
++	const del = (key) => {
++		if (getValue(out, key)) out = deleteValue(out, key);
++	};
++	const nets = (m.networks ?? []).filter((n) => Number.isInteger(n.number) && n.number >= 1 && n.number <= NET_MAX);
++	const numbers = new Set(nets.map((n) => n.number));
++	for (const n of nets) set(NET_KEY.def + n.number - 1, n.raw && sameDef(decodeDef(n.raw), n) ? n.raw : encodeDef(n));
++	for (const e of entries) if (isDef(e.key) && !numbers.has(e.key - NET_KEY.def + 1)) del(e.key);
++	const mine = new Set();
++	for (const c of m.channels) {
++		if (!c.number || c.netNetwork == null) continue;
++		const slot = (typeof c.netNetwork === "number" ? c.netNetwork : c.netNetwork.number) - 1;
++		if (!(slot >= 0 && slot < NET_MAX)) continue;
++		const key = NET_KEY.bind + c.number - 1;
++		const prefix = c.netPrefix ?? null, width = c.netWidth ?? DEFAULT_WIDTH, dflt = c.netDefault ?? 0;
++		const want = encodeBind(slot, c.name, prefix, width, dflt);
++		const have = decodeBind(getValue(out, key));
++		// a record that already says this (a longer, later layout's included) is kept as it is
++		if (!have || have.network !== slot || have.check !== nameCheck(c.name) || have.prefix !== prefix
++			|| have.width !== width || have.default !== dflt) set(key, want);
++		mine.add(key);
++	}
++	for (const key of baseBound) if (!mine.has(key)) del(key);
++	// a channel number the opened image had and the model no longer has: deleted or moved away. The radio removes
++	// any binding at a deleted channel's key, a stale one too (net_cfg.c net_bind_deleted)
++	const now = new Set(m.channels.map((c) => c.number));
++	for (const n of baseNumbers) if (!now.has(n) && !mine.has(NET_KEY.bind + n - 1)) del(NET_KEY.bind + n - 1);
++	return out;
++}
++
++// The binding keys an image holds for its own channels: live records, whose check is their channel's name's
++export function boundKeys(b, names) {
++	const area = decodeArea(b);
++	const out = new Set();
++	if (area.state !== "valid") return out;
++	for (const e of dedupe(area.entries)) {
++		if (!isBind(e.key)) continue;
++		const x = decodeBind(e.value), name = names.get(e.key - NET_KEY.bind + 1);
++		if (x && name != null && x.check === nameCheck(name)) out.add(e.key);
++	}
++	return out;
++}
++
++export function encodeNetworks(m, b, baseBound, baseNumbers) {
++	const area = decodeArea(b);
++	if (area.state === "newer") return;
++	const entries = area.state === "valid" ? dedupe(area.entries) : [];
++	const out = netEntries(m, entries, baseBound, baseNumbers);
++	if (out !== entries) putArea(b, out);
++}
++
++// The number a bound channel sends for a network number: prefix x 10^width + number (1.4); null when the prefix
++// can't send it (more digits than the width, 0, or above the largest ID)
++export function numberOut(prefix, width, n) {
++	if (prefix == null) return n > 0 && n <= ID_MAX ? n : null;
++	if (n >= 10 ** width) return null;
++	const v = prefix * 10 ** width + n;
++	return v > 0 && v <= ID_MAX ? v : null;
++}
++
++// What a channel's default talkgroup goes out as (10, Sends): {id} or {tooLong}, {none} without a talkgroup;
++// {dialed} on a dialed network (PTT goes to its gateway talkgroup)
++export function sends(c) {
++	const net = typeof c.netNetwork === "object" ? c.netNetwork : null;
++	if (!net) return null;
++	if (net.dialed) return { dialed: true };
++	const width = c.netWidth ?? DEFAULT_WIDTH;
++	let n = c.netDefault ?? 0;
++	if (!n) {
++		const k = c.contact && typeof c.contact === "object" ? c.contact : null;
++		if (!k) return { none: true };
++		if (k.type === "private") return { id: k.id };
++		n = k.id;
++		// a contact that carries the prefix is the number after it (1.4)
++		if (c.netPrefix != null && Math.floor(n / 10 ** width) === c.netPrefix) n %= 10 ** width;
++	}
++	const v = numberOut(c.netPrefix ?? null, width, n);
++	return v == null ? { tooLong: true } : { id: v };
++}
++
++// Whether a network fits a channel (10, Fits): D-STAR channels take kind 2 only, DMR, P25 and NXDN every other kind,
++// a dialed one DMR only; a network that names its modes only those. mode: "dmr", "p25", "nxdn" or "dstar"
++export function fits(net, mode) {
++	if (!MODES[mode]) return false;
++	if (net.modes && !(net.modes & MODES[mode])) return false;
++	if (mode === "dstar") return net.kind === 2;
++	if (net.kind === 2) return false;
++	return !net.dialed || mode === "dmr";
++}
++
++// A channel's mode for fits(): a plain DMR channel, a conventional P25 or NXDN channel, a D-STAR channel; null for
++// any other (a binding there is never applied)
++const KIND_MODE = { 2: "p25", 4: "nxdn", 8: "nxdn", 9: "dstar" };
++export const netMode = (c) => (c.kind ? KIND_MODE[c.kind] ?? null : c.mode === "dmr" ? "dmr" : null);
++
++// Removing networks unbinds their channels
++export function removeNetworks(m, gone) {
++	for (const c of m.channels) if (c.netNetwork != null && gone.has(c.netNetwork)) Object.assign(c, { netNetwork: null, netPrefix: null, netWidth: DEFAULT_WIDTH, netDefault: 0 });
++}
++
++// Problems, in validate()'s terms. mode(c): the channel's mode token for fits() (null: none)
++export function validateNetworks(m, err, warn, mode) {
++	const nets = m.networks ?? [];
++	const T = "networks";
++	if (nets.length > NET_MAX) err(T, null, null, "too_many", { max: NET_MAX, count: nets.length });
++	const names = new Map();
++	for (const n of nets) names.set(n.name, (names.get(n.name) || 0) + 1);
++	const tags = new Map();
++	for (const n of nets) {
++		if (!n.name) err(T, n, "name", "no_name");
++		else if (n.name.length > NAME_MAX) err(T, n, "name", "too_long", { max: NAME_MAX });
++		else if (names.get(n.name) > 1) err(T, n, "name", "net_name_duplicate");
++		if (n.tag && !tagValid(n.tag)) err(T, n, "tag", "net_tag");
++		if (!(Number.isInteger(n.ownId) && n.ownId >= 0 && n.ownId <= OWN_ID_MAX)) err(T, n, "ownId", "range", { min: 0, max: OWN_ID_MAX });
++		if (!(Number.isInteger(n.keyTime) && n.keyTime >= 0 && n.keyTime <= 255)) err(T, n, "keyTime", "range", { min: 0, max: 255 });
++		for (const k of ["gateway", "disconnect", "status", "echo", "moduleBase"])
++			if (!(Number.isInteger(n[k]) && n[k] >= 0 && n[k] <= NUM_MAX)) err(T, n, k, "range", { min: 0, max: NUM_MAX });
++		if (n.dialed && !n.gateway) err(T, n, "gateway", "net_dialed_gateway");
++		if (n.favorites.length > FAV_MAX) err(T, n, "favorites", "too_many", { max: FAV_MAX, count: n.favorites.length });
++		if (n.tag) tags.set(n.tag, n);
++	}
++	for (const c of m.channels) {
++		if (c.netNetwork == null) continue;
++		if (typeof c.netNetwork === "number") {
++			warn("channels", c, "netNetwork", "net_missing", { number: c.netNetwork });
++			continue;
++		}
++		const md = mode(c);
++		if (!md || !fits(c.netNetwork, md)) warn("channels", c, "netNetwork", "net_not_fit");
++		if (md !== "dmr") continue;
++		if (c.netPrefix != null && !(c.netPrefix >= 0 && c.netPrefix <= 9)) err("channels", c, "netPrefix", "range", { min: 0, max: 9 });
++		const width = c.netWidth ?? DEFAULT_WIDTH;
++		if (!(width >= 1 && width <= 7)) err("channels", c, "netWidth", "range", { min: 1, max: 7 });
++		// the radio stores these (a width step keeps the default, 10) and falls back to the contact or refuses the call
++		// when it is made (1.4): warnings, not errors
++		if (c.netDefault && numberOut(c.netPrefix ?? null, width, c.netDefault) == null) warn("channels", c, "netDefault", "net_too_long", { max: ID_MAX });
++		const net = c.netNetwork;
++		for (const k of ["gateway", "disconnect", "status", "echo"])
++			if (net[k] && numberOut(c.netPrefix ?? null, width, net[k]) == null) warn("channels", c, "netPrefix", "net_prefix_command", { number: net[k] });
++	}
++}
++
++// The octets the settings area takes with the networks written, and the most it holds
++export function netAreaUse(m, entries, b, baseBound, baseNumbers) {
++	const out = netEntries(m, entries, baseBound, baseNumbers);
++	const area = decodeArea(b);
++	const hdr = area.state === "valid" ? b[KV_ADDR + 5] : KV_HDR;
++	return { used: out.reduce((n, e) => n + 4 + e.value.length, 0), max: KV_SIZE - hdr };
++}
++
++// --- A write to a radio (kv.js areaForWrite merges key by key) ---
++
++// A binding names its definition by number, so the network keys can't be merged one by one when the radio's numbers
++// mean other networks than the opened image's: the radio's definitions changed since the read, or the file goes to
++// another radio. Then the written area takes the file's whole network family, definitions and bindings, and the
++// radio's are removed. When the numbers mean the same networks (each number names the same network on the radio as in
++// the opened image), the key by key merge stands, which keeps favorites picked on the radio. file: the image as the
++// editor encoded it, before the merge; merged: the image the merge wrote (changed here). Returns whether it replaced
++export function networksForWrite(fileEntries, merged, radio, base) {
++	const family = (k) => isDef(k) || isBind(k);
++	const names = (bytes) => {
++		const a = bytes ? decodeArea(bytes) : { state: "empty", entries: [] };
++		const out = new Map();
++		if (a.state === "valid") for (const e of dedupe(a.entries)) if (isDef(e.key)) out.set(e.key, decodeDef(e.value)?.name ?? null);
++		return out;
++	};
++	const r = names(radio), b = names(base);
++	const same = r.size === b.size && [...r].every(([k, v]) => b.get(k) === v);
++	if (same) return false;
++	const area = decodeArea(merged);
++	if (area.state !== "valid" && area.state !== "empty") return false;
++	const kept = dedupe(area.entries).filter((e) => !family(e.key));
++	const mine = dedupe(fileEntries).filter((e) => family(e.key));
++	if (!mine.length && !dedupe(area.entries).some((e) => family(e.key))) return false;
++	putArea(merged, [...kept, ...mine]);
++	return true;
++}
+diff --git a/static/js/editor/app.js b/static/js/editor/app.js
+index 3f6da5f..08c2a3c 100644
+--- a/static/js/editor/app.js
++++ b/static/js/editor/app.js
+@@ -25,6 +25,8 @@ import { holdChannels, canPasteChannels, planChannelPaste } from "./channelclipb
+ import { History } from "./undo.js?v=c16ffd9bbf";
+ import { bulkColumns, columns, channelForm, formDialog, membersDialog, refLabel, parseAreaKey } from "./views.js?v=023abcf07e";
+ import { systemsTab, systemsShown, modeSettingsPart, keyringPart } from "./modesview.js?v=121b47d6ea";
++import { networkForm, blankNetwork, importDefinitions, importDmrGateway } from "./networksview.js";
++import { NET_MAX } from "../codeplug/networks.js";
+ import { drawBootPreview, BOOT_PREVIEW_WIDTH, BOOT_PREVIEW_HEIGHT } from "./bootpreview.js?v=e2482525d8";
+ import { syncModes, withoutSecrets } from "../codeplug/channelmodes.js?v=dfce712279";
+ import { openFile, saveBytes, secretFreeBytes, settingsForWrite, isRestrictedSnapshot, writeBaseline, tftpBytes, datedName, FileError, imageFrom, saveDraft, loadDraft, clearDraft } from "./files.js?v=4cdafb8752";
+@@ -36,8 +38,8 @@ import { updateFor } from "../flasher/version.js?v=c16ffd9bbf";
+ 
+ // Keep common adapters for reconnect, and let the user select any vendor on first connection.
+ const CABLES = [0x0403, 0x1A86, 0x10C4, 0x067B].map((usbVendorId) => ({ usbVendorId }));
+-const TABS = ["radio", "channels", "zones", "contacts", "rxLists", "dtmfContacts", "aprs", "systems", "iddb", "problems"];
+-const TABLE_MAX = { channels: LIMITS.channels, zones: LIMITS.zones, contacts: LIMITS.contacts, rxLists: LIMITS.rxLists, dtmfContacts: LIMITS.dtmfContacts, aprs: LIMITS.aprs };
++const TABS = ["radio", "channels", "zones", "contacts", "rxLists", "dtmfContacts", "aprs", "systems", "networks", "iddb", "problems"];
++const TABLE_MAX = { channels: LIMITS.channels, zones: LIMITS.zones, contacts: LIMITS.contacts, rxLists: LIMITS.rxLists, dtmfContacts: LIMITS.dtmfContacts, aprs: LIMITS.aprs, networks: NET_MAX };
+ 
+ const S = {
+ 	model: null,
+@@ -140,7 +142,7 @@ function refresh() {
+ 	const counts = {
+ 		channels: S.model.channels.length, zones: S.model.zones.length, contacts: S.model.contacts.length,
+ 		rxLists: S.model.rxLists.length, dtmfContacts: S.model.dtmfContacts.length, aprs: S.model.aprs.length,
+-		systems: S.model.systems?.length || 0, iddb: S.model.iddb?.count || 0, problems: p.length,
++		systems: S.model.systems?.length || 0, networks: S.model.networks?.length || 0, iddb: S.model.iddb?.count || 0, problems: p.length,
+ 	};
+ 	// the Systems tab only where a mode that has systems is offered, or the codeplug has systems
+ 	tabs.replaceChildren(...TABS.filter((k) => k !== "systems" || systemsShown(S.model, features())).map((k) => {
+@@ -212,7 +214,7 @@ function renderView(p) {
+ 			return err;
+ 		},
+ 		onSelect: () => S.grid?.update(),
+-		onOpen: tab === "channels" || tab === "zones" || tab === "rxLists" ? (r) => openRecord(tab, r) : null,
++		onOpen: tab === "channels" || tab === "zones" || tab === "rxLists" || tab === "networks" ? (r) => openRecord(tab, r) : null,
+ 		onShortcut: tab === "channels" ? (key) => {
+ 			if (key === "x" || key === "c") return stageChannels(g, key === "x");
+ 			if (key === "v") return pasteChannels(g);
+@@ -255,6 +257,7 @@ function tableActions(tab, g) {
+ 		button(t("editor.move_down"), () => move(tab, g, 1), { disabled: !hasTarget, quiet: true }),
+ 	].filter(Boolean);
+ 	if (numbered) out.push(button(t("editor.renumber"), () => renumber(tab), { quiet: true }));
++	if (tab === "networks") out.push(button(t("editor.net.import_toml"), () => importDefinitions(api())), button(t("editor.net.import_gateway"), () => importDmrGateway(api())));
+ 	out.push(...extensions.tableActions(tab, api()));
+ 	return out;
+ }
+@@ -311,6 +314,7 @@ function blank(tab) {
+ 	case "zones": return { name: n(t("editor.new.zone")), channels: [] };
+ 	case "rxLists": return { number: null, name: n(t("editor.new.rx_list")), contacts: [] };
+ 	case "dtmfContacts": return { number: null, name: n(t("editor.new.dtmf")), code: "0" };
++	case "networks": return blankNetwork(S.model, t);
+ 	case "aprs": return { number: null, name: "APRS", ssid: 7, lat: 0, lon: 0, path1: "WIDE1-1", path2: "", symTable: "/", symCode: ">", comment: "", txHz: 0, baud300: false, useFixed: false, qsy: false, silent: false, ambiguity: 0 };
+ 	}
+ }
+@@ -445,6 +449,8 @@ function openRecord(tab, r) {
+ 	} else if (tab === "zones") {
+ 		membersDialog(t("editor.zone_title", { name: r.name }), r.channels, [...S.model.channels].sort((a, b) => a.number - b.number), LIMITS.zoneChannels, t,
+ 			(c) => `${c.number} · ${c.name}`, (list) => change(t("editor.undo.edit"), () => (r.channels = list)));
++	} else if (tab === "networks") {
++		formDialog(t("editor.net.title", { name: r.name }), networkForm(S.model, t), r, t, (work) => change(t("editor.undo.edit"), () => Object.assign(r, work)));
+ 	} else if (tab === "rxLists") {
+ 		membersDialog(t("editor.rx_list_title", { name: r.name }) + " · " + t("editor.p25.list_scope"), r.contacts, S.model.contacts.filter((c) => c.type === "group"), LIMITS.rxListContacts, t,
+ 			(c) => `${c.name} (${c.id})`, (list) => change(t("editor.undo.edit"), () => (r.contacts = list)));
+diff --git a/static/js/editor/channelclipboard.js b/static/js/editor/channelclipboard.js
+index 472a376..0f7dcf2 100644
+--- a/static/js/editor/channelclipboard.js
++++ b/static/js/editor/channelclipboard.js
+@@ -4,7 +4,7 @@
+ import { LIMITS } from "../codeplug/records.js?v=4a6f63fa1c";
+ 
+ const byNumber = (a, b) => a.number - b.number;
+-const LINKS = { contact: "contacts", rxList: "rxLists", aprs: "aprs", system: "systems", fallback: "channels" };
++const LINKS = { contact: "contacts", rxList: "rxLists", aprs: "aprs", system: "systems", fallback: "channels", netNetwork: "networks" };
+ 
+ function copyChannel(channel) {
+ 	const copy = { ...channel };
+diff --git a/static/js/editor/files.js b/static/js/editor/files.js
+index f7d20bf..874bd94 100644
+--- a/static/js/editor/files.js
++++ b/static/js/editor/files.js
+@@ -5,6 +5,7 @@
+ // stock TYT-family codeplug, docs/spec/codeplug-stock-tyt.md, or a stock DM-32UV one, dm32-stock-codeplug.md) is
+ // converted, or reported as foreign.
+ 
++import { networksForWrite } from "../codeplug/networks.js";
+ import { CodeplugImage, CODEPLUG_SPAN, TFTP_SIZE } from "../codeplug/image.js?v=c16ffd9bbf";
+ import { recordSize, extent, convert, readHeader } from "../codeplug/iddb.js?v=c16ffd9bbf";
+ import { openBundle, bundleFolder } from "../flasher/backup.js?v=c16ffd9bbf";
+@@ -255,7 +256,10 @@ export function settingsForWrite(file, radio, model, { fromRadio, stockAes }) {
+ 					throw new RangeError("A protected system on the radio occupies this P25 system slot");
+ 			}
+ 		}
++		const before = decodeArea(file);
+ 		areaForWrite(file, radio, model.base?.bytes, { forceKeys });
++		// the network keys go as a family when the radio's network numbers mean other networks (networks.js)
++		if (before.state === "valid") networksForWrite(before.entries, file, radio, model.base?.bytes);
+ 		if (p25.size) restoreP25Systems(file, dedupe(source.entries), p25);
+ 	}
+ 	if (!lists) return null;
+diff --git a/static/js/editor/networksview.js b/static/js/editor/networksview.js
+new file mode 100644
+index 0000000..06b7e4d
+--- /dev/null
++++ b/static/js/editor/networksview.js
+@@ -0,0 +1,297 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The codeplug editor's channel networks (DM32-nxdn-p25 docs/spec/dmr-networks.md): the Networks tab's columns and
++// form, a channel's Network, Prefix, Width, Default TG and Sends, and the imports of a definitions file and of a
++// Pi-Star DMRGateway file.
++
++import { KINDS, MODES, FAV_MAX, NAME_MAX, NUM_MAX, ID_MAX, DEFAULT_WIDTH, OWN_ID_MAX, newNetwork, fits, netMode, numberOut, sends, tagValid } from "../codeplug/networks.js";
++import { definitionsFrom, fromDmrGateway, ImportError } from "../codeplug/netimport.js";
++
++const MODE_NAMES = { dmr: "DMR", p25: "P25", nxdn: "NXDN", dstar: "D-STAR" };
++
++export const networksShown = (m) => (m.networks?.length ?? 0) > 0 || m.channels.some((c) => c.netNetwork != null);
++
++const num = (t, lo = 0, hi = NUM_MAX) => (r, k, v) => {
++	const s = String(v ?? "").trim();
++	const n = s === "" ? 0 : Number(s);
++	if (!Number.isInteger(n) || n < lo || n > hi) return t("editor.err.range", { min: lo, max: hi });
++	r[k] = n;
++};
++const netName = (t) => (r, k, v) => {
++	v = String(v ?? "").trim();
++	if (!v) return t("editor.err.no_name");
++	if (v.length > NAME_MAX) return t("editor.err.too_long", { max: NAME_MAX });
++	r[k] = v;
++};
++const tag = (t) => (r, k, v) => {
++	v = String(v ?? "").trim().toUpperCase();
++	if (v && !tagValid(v)) return t("editor.net.err_tag");
++	r[k] = v;
++};
++const favorites = (t) => (r, k, v) => {
++	const parts = String(v ?? "").split(/[\s,;]+/).filter(Boolean);
++	if (parts.length > FAV_MAX) return t("editor.net.err_favorites", { max: FAV_MAX });
++	const out = parts.map(Number);
++	if (!out.every((n) => Number.isInteger(n) && n > 0 && n <= NUM_MAX)) return t("editor.err.range", { min: 1, max: NUM_MAX });
++	r[k] = out;
++};
++const modesText = (v, t) => (v ? Object.entries(MODES).filter(([, b]) => v & b).map(([k]) => MODE_NAMES[k]).join(", ") : t("editor.net.modes_any"));
++const modesParse = (t) => (r, k, v) => {
++	const parts = String(v ?? "").toLowerCase().replace(/d-star/g, "dstar").split(/[\s,;]+/).filter(Boolean);
++	let bits = 0;
++	for (const p of parts) {
++		if (p === t("editor.net.modes_any").toLowerCase()) continue;
++		if (!(p in MODES)) return t("editor.net.err_modes");
++		bits |= MODES[p];
++	}
++	r[k] = bits;
++};
++const kindOptions = (t) => KINDS.map((k, i) => [i, t(`editor.net.kind.${k}`)]);
++const commandText = (n, priv, t) => (n ? `${n}${priv ? ` (${t("editor.call.private")})` : ""}` : "");
++
++// The Networks tab's columns, in views.js columns() terms
++export function networkColumns(m, t) {
++	const col = (key, label, type, parse, extra = {}) => ({ key, label: t(label), type, get: (r) => r[key], set: parse ? (r, v) => parse(r, key, v) : undefined, readOnly: !parse, ...extra });
++	return [
++		{ key: "number", label: "#", type: "number", get: (r) => r.number, readOnly: true, width: "3.5rem", format: (v) => v ?? "–" },
++		col("name", "editor.col.name", "text", netName(t)),
++		col("tag", "editor.net.col.tag", "text", tag(t), { format: (v) => v || t("editor.none") , editValue: (v) => v }),
++		col("kind", "editor.net.col.kind", "select", (r, k, v) => { r[k] = v; }, { options: () => kindOptions(t) }),
++		col("dialed", "editor.net.col.select", "select", (r, k, v) => { r[k] = v; }, { options: () => [[false, t("editor.net.direct")], [true, t("editor.net.dialed")]] }),
++		col("gateway", "editor.net.col.gateway", "text", num(t), { numeric: true, format: (v) => v || "" }),
++		{ ...col("disconnect", "editor.net.col.disconnect", "text", num(t), { numeric: true }), format: (v, r) => commandText(v, r.disconnectPrivate, t) , editValue: (v) => v || "" },
++		{ ...col("status", "editor.net.col.status", "text", num(t), { numeric: true }), format: (v, r) => commandText(v, r.statusPrivate, t), editValue: (v) => v || "" },
++		{ ...col("echo", "editor.net.col.echo", "text", num(t), { numeric: true }), format: (v, r) => commandText(v, r.echoPrivate, t), editValue: (v) => v || "" },
++		col("modes", "editor.net.col.modes", "text", modesParse(t), { format: (v) => modesText(v, t), editValue: (v) => modesText(v, t) }),
++		col("favorites", "editor.net.col.favorites", "text", favorites(t), { format: (v) => v.join(", "), editValue: (v) => v.join(", ") }),
++		col("slotLocked", "editor.net.col.slot_locked", "bool", (r, k, v) => { r[k] = !!v; }),
++		col("listenOnly", "editor.net.col.listen_only", "bool", (r, k, v) => { r[k] = !!v; }),
++	];
++}
++
++// The full form of a network, in views.js formDialog() terms
++export function networkForm(m, t) {
++	const txt = (key, label, parse, format, extra = {}) => ({ key, label: t(label), type: "text", parse, format, ...extra });
++	const chk = (key, label, extra = {}) => ({ key, label: t(label), type: "bool", ...extra });
++	const sel = (key, label, options, extra = {}) => ({ key, label: t(label), type: "select", options, ...extra });
++	const cmd = (key, label) => [txt(key, label, num(t), (v) => v || ""), chk(`${key}Private`, "editor.net.private_call")];
++	return [
++		txt("name", "editor.col.name", netName(t)),
++		txt("tag", "editor.net.col.tag", tag(t), (v) => v, { help: t("editor.net.tag_help") }),
++		sel("kind", "editor.net.col.kind", () => kindOptions(t)),
++		sel("dialed", "editor.net.col.select", () => [[false, t("editor.net.direct")], [true, t("editor.net.dialed")]], { help: t("editor.net.select_help") }),
++		txt("gateway", "editor.net.col.gateway", num(t), (v) => v || "", { help: t("editor.net.gateway_help") }),
++		chk("connectPrivate", "editor.net.connect_private"),
++		...cmd("disconnect", "editor.net.col.disconnect"),
++		...cmd("status", "editor.net.col.status"),
++		...cmd("echo", "editor.net.col.echo"),
++		txt("moduleBase", "editor.net.module_base", num(t), (v) => v || "", { show: (r) => r.kind === 2 }),
++		txt("keyTime", "editor.net.key_time", (r, k, v) => {
++			const s = String(v ?? "").trim();
++			const n = s === "" ? 0 : Number(s);
++			if (!(n >= 0 && n <= 25.5)) return t("editor.err.range", { min: 0, max: 25.5 });
++			r[k] = Math.round(n * 10);
++		}, (v) => (v ? String(v / 10) : ""), { help: t("editor.net.key_time_help") }),
++		txt("modes", "editor.net.col.modes", modesParse(t), (v) => modesText(v, t), { help: t("editor.net.modes_help") }),
++		txt("favorites", "editor.net.col.favorites", favorites(t), (v) => v.join(", "), { help: t("editor.net.favorites_help", { max: FAV_MAX }) }),
++		chk("slotLocked", "editor.net.col.slot_locked"),
++		chk("listenOnly", "editor.net.col.listen_only"),
++		txt("ownId", "editor.net.own_id", num(t, 0, OWN_ID_MAX), (v) => v || "", { help: t("editor.net.own_id_help") }),
++	];
++}
++
++export function blankNetwork(m, t) {
++	const names = new Set(m.networks.map((n) => n.name));
++	let i = m.networks.length + 1;
++	while (names.has(t("editor.net.new", { n: i }))) i++;
++	return newNetwork({ name: t("editor.net.new", { n: i }).slice(0, NAME_MAX) });
++}
++
++// --- A channel's network ---
++
++const unbind = (r) => Object.assign(r, { netNetwork: null, netPrefix: null, netWidth: DEFAULT_WIDTH, netDefault: 0 });
++const netLabel = (v, t) => (v == null ? t("editor.none") : typeof v === "number" ? t("editor.missing", { n: v }) : v.name);
++
++// The networks offered on a channel: those that fit its mode, and the one it is on
++export function networkOptions(m, t, r) {
++	const md = netMode(r);
++	const opts = [[null, t("editor.none")], ...(md ? m.networks.filter((n) => fits(n, md)).map((n) => [n, n.name]) : [])];
++	if (r.netNetwork != null && !opts.some(([v]) => v === r.netNetwork)) opts.push([r.netNetwork, netLabel(r.netNetwork, t)]);
++	return opts;
++}
++
++// Picking another network starts the prefix, width and default talkgroup again: they were the other network's (10)
++export function setNetwork(r, v) {
++	if (v === r.netNetwork) return;
++	if (v == null) return void unbind(r);
++	Object.assign(r, { netNetwork: v, netPrefix: null, netWidth: DEFAULT_WIDTH, netDefault: 0 });
++}
++
++// A new prefix that can't send the default talkgroup makes it the contact (10, Default TG and the prefix)
++export function setPrefix(r, v) {
++	r.netPrefix = v;
++	r.netWidth ??= DEFAULT_WIDTH;
++	if (r.netDefault && numberOut(r.netPrefix, r.netWidth, r.netDefault) == null) r.netDefault = 0;
++}
++
++export function sendsText(r, t) {
++	const s = sends(r);
++	if (!s) return "";
++	if (s.dialed) return t("editor.net.sends_dialed", { n: r.netNetwork.gateway });
++	if (s.none) return t("editor.none");
++	if (s.tooLong) return t("editor.net.too_long");
++	return String(s.id);
++}
++
++const defaultParse = (t) => (r, k, v) => {
++	const s = String(v ?? "").trim();
++	const n = s === "" ? 0 : Number(s);
++	if (!Number.isInteger(n) || n < 0 || n > NUM_MAX) return t("editor.err.range", { min: 0, max: NUM_MAX });
++	if (n && r.netPrefix != null && numberOut(r.netPrefix, r.netWidth, n) == null) return t("editor.net.too_long_prefix");
++	r[k] = n;
++};
++
++const dmrBound = (r) => r.netNetwork != null && netMode(r) === "dmr";
++
++// The channel table's network columns
++export function channelNetworkColumns(m, t) {
++	const off = (r) => !dmrBound(r);
++	return [
++		{ key: "netNetwork", label: t("editor.net.col.network"), type: "select", get: (r) => r.netNetwork,
++			options: (r) => networkOptions(m, t, r), set: (r, v) => setNetwork(r, v), readOnly: (r) => !netMode(r) && r.netNetwork == null,
++			format: (v) => (v == null ? "" : netLabel(v, t)), sortValue: (r) => (r.netNetwork == null ? "" : netLabel(r.netNetwork, t)) },
++		{ key: "netPrefix", label: t("editor.net.col.prefix"), type: "select", get: (r) => r.netPrefix,
++			options: () => [[null, t("editor.none")], ...[...Array(10).keys()].map((n) => [n, String(n)])], set: setPrefix, readOnly: off,
++			format: (v, r) => (off(r) ? "" : v == null ? t("editor.none") : String(v)) },
++		{ key: "netWidth", label: t("editor.net.col.width"), type: "select", get: (r) => r.netWidth ?? DEFAULT_WIDTH,
++			options: () => [1, 2, 3, 4, 5, 6, 7].map((n) => [n, String(n)]), set: (r, v) => { r.netWidth = v; }, readOnly: (r) => off(r) || r.netPrefix == null,
++			format: (v, r) => (off(r) || r.netPrefix == null ? "" : String(v)) },
++		{ key: "netDefault", label: t("editor.net.col.default"), type: "text", get: (r) => r.netDefault, numeric: true,
++			set: (r, v) => defaultParse(t)(r, "netDefault", v), readOnly: off,
++			format: (v, r) => (off(r) ? "" : v ? String(v) : t("editor.net.contact")), editValue: (v) => (v ? String(v) : "") },
++		{ key: "netSends", label: t("editor.net.col.sends"), type: "text", get: (r) => sendsText(r, t), readOnly: true,
++			format: (v, r) => (off(r) ? "" : v) },
++	];
++}
++
++// The channel form's Network group
++export function channelNetworkFields(m, t) {
++	const shown = (r) => netMode(r) != null && (m.networks.length > 0 || r.netNetwork != null);
++	return [
++		{ group: t("editor.net.group"), show: shown },
++		{ key: "netNetwork", label: t("editor.net.col.network"), type: "select", options: (r) => networkOptions(m, t, r),
++			optionsKey: (r) => `${netMode(r)}`, get: (r) => r.netNetwork, set: (r, v) => setNetwork(r, v), show: shown,
++			help: t("editor.net.network_help") },
++		{ key: "netPrefix", label: t("editor.net.col.prefix"), type: "select", options: () => [[null, t("editor.none")], ...[...Array(10).keys()].map((n) => [n, String(n)])],
++			get: (r) => r.netPrefix, set: setPrefix, show: dmrBound, help: t("editor.net.prefix_help") },
++		{ key: "netWidth", label: t("editor.net.col.width"), type: "select", options: () => [1, 2, 3, 4, 5, 6, 7].map((n) => [n, String(n)]),
++			get: (r) => r.netWidth ?? DEFAULT_WIDTH, set: (r, v) => { r.netWidth = v; }, show: (r) => dmrBound(r) && r.netPrefix != null, help: t("editor.net.width_help") },
++		{ key: "netDefault", label: t("editor.net.col.default"), type: "text", parse: defaultParse(t), format: (v) => (v ? String(v) : ""),
++			show: dmrBound, help: t("editor.net.default_help") },
++		{ key: "netSends", type: "note", text: (value, r) => {
++			if (!dmrBound(r)) return "";
++			const typed = String(value("netDefault") ?? "").trim();
++			const w = { ...r, netDefault: /^\d+$/.test(typed) ? Number(typed) : r.netDefault };
++			return `${t("editor.net.col.sends")}: ${sendsText(w, t)}`;
++		} },
++	];
++}
++
++// --- Imports ---
++
++function pickFile(accept, then) {
++	const input = document.createElement("input");
++	input.type = "file";
++	input.accept = accept;
++	input.addEventListener("change", async () => {
++		const f = input.files?.[0];
++		if (f) then(f.name, await f.text());
++	});
++	input.click();
++}
++
++// A definitions file (TOML): its networks replace those of the same name or are added; its repeaters bind the
++// channels of their names
++export function importDefinitions(api) {
++	const { t, h, dialog, change, model: m } = api;
++	pickFile(".toml,.txt", (fileName, text) => {
++		let defs;
++		try {
++			defs = definitionsFrom(text);
++		} catch (e) {
++			if (!(e instanceof ImportError)) throw e;
++			return dialog(t("editor.net.import_title"), [h("p", { class: "notice bad" }, `${fileName}: ${e.message}`)], t("editor.close"), (close) => close());
++		}
++		const byName = new Map();
++		for (const c of m.channels) byName.set(c.name, [...(byName.get(c.name) ?? []), c]);
++		const missing = defs.repeaters.filter((r) => (byName.get(r.channel) ?? []).length !== 1);
++		const room = 32 - m.networks.filter((n) => !defs.networks.some((d) => d.name === n.name)).length;
++		const lines = [
++			h("p", {}, t("editor.net.import_summary", { networks: defs.networks.length, repeaters: defs.repeaters.length - missing.length })),
++			defs.lists ? h("p", { class: "small muted" }, t("editor.net.import_lists")) : null,
++			missing.length ? h("p", { class: "notice warn" }, t("editor.net.import_missing", { names: missing.map((r) => r.channel).join(", ") })) : null,
++			defs.networks.length > room ? h("p", { class: "notice bad" }, t("editor.net.import_full")) : null,
++		];
++		dialog(t("editor.net.import_title"), lines, t("editor.net.import"), (close) => {
++			if (defs.networks.length > room) return;
++			close();
++			change(t("editor.net.import"), () => {
++				for (const d of defs.networks) {
++					const have = m.networks.find((n) => n.name === d.name);
++					if (have) Object.assign(have, { ...d, number: have.number, raw: have.raw });
++					else m.networks.push(d);
++				}
++				api.numberAll(m);
++				for (const r of defs.repeaters) {
++					const cs = byName.get(r.channel) ?? [];
++					if (cs.length !== 1) continue;
++					Object.assign(cs[0], { netNetwork: m.networks.find((n) => n.name === r.network), netPrefix: r.prefix, netWidth: r.width, netDefault: r.default });
++				}
++			});
++			api.show("networks");
++		});
++	});
++}
++
++// A Pi-Star DMRGateway file: each enabled network's prefix and width, put on the channels picked for it
++export function importDmrGateway(api) {
++	const { t, h, dialog, change, model: m } = api;
++	pickFile(".ini,.conf,.txt,*", (fileName, text) => {
++		const rows = fromDmrGateway(text, m.networks.map((n) => n.name));
++		if (!rows.length) return dialog(t("editor.net.gateway_title"), [h("p", { class: "notice warn" }, t("editor.net.gateway_none", { file: fileName }))], t("editor.close"), (close) => close());
++		const dmr = [...m.channels].filter((c) => netMode(c) === "dmr").sort((a, b) => a.number - b.number);
++		const picks = rows.map((row) => {
++			const netSel = h("select", {}, h("option", { value: "" }, t("editor.none")),
++				...m.networks.map((n, i) => h("option", { value: String(i), selected: n.name === row.network }, n.name)));
++			const chanSel = h("select", { multiple: true, size: Math.min(6, Math.max(2, dmr.length)) },
++				...dmr.map((c, i) => h("option", { value: String(i) }, `${c.number} · ${c.name}`)));
++			return { row, netSel, chanSel };
++		});
++		const prefixText = (row) => (row.prefix == null ? t("editor.none") : t("editor.net.prefix_width", { p: row.prefix, w: row.width }));
++		const table = h("table", { class: "data" },
++			h("thead", {}, h("tr", {}, ...["editor.net.gw.section", "editor.net.col.prefix", "editor.net.col.network", "editor.net.gw.channels"].map((k) => h("th", {}, t(k))))),
++			h("tbody", {}, ...picks.map(({ row, netSel, chanSel }) => h("tr", {},
++				h("td", {}, `${row.label}`, h("br"), h("span", { class: "small muted" }, row.address || row.section)),
++				h("td", {}, prefixText(row), ...row.notes.map((n) => h("div", { class: `small ${row.usable ? "muted" : "ed-err"}` }, t(`editor.net.gw.${n}`)))),
++				h("td", {}, row.usable ? netSel : t("editor.net.gw.skipped")),
++				h("td", {}, row.usable ? chanSel : "")))));
++		dialog(t("editor.net.gateway_title"), [h("p", {}, t("editor.net.gw.help")), h("div", { class: "table-wrap" }, table),
++			m.networks.length ? null : h("p", { class: "notice warn" }, t("editor.net.gateway_no_networks"))], t("editor.apply"), (close) => {
++			close();
++			change(t("editor.net.gateway_title"), () => {
++				for (const { row, netSel, chanSel } of picks) {
++					if (!row.usable || netSel.value === "") continue;
++					const net = m.networks[Number(netSel.value)];
++					for (const o of chanSel.selectedOptions) {
++						const c = dmr[Number(o.value)];
++						if (c.netNetwork !== net) Object.assign(c, { netNetwork: net, netDefault: 0 });
++						c.netPrefix = row.prefix;
++						c.netWidth = row.width;
++						if (c.netDefault && numberOut(c.netPrefix, c.netWidth, c.netDefault) == null) c.netDefault = 0;
++					}
++				}
++			});
++			api.show("channels");
++		});
++	});
++}
+diff --git a/static/js/editor/undo.js b/static/js/editor/undo.js
+index b4641ce..a9c58db 100644
+--- a/static/js/editor/undo.js
++++ b/static/js/editor/undo.js
+@@ -6,7 +6,7 @@
+ // under the model (base, which holds the DMR ID database) is kept by reference: a change to it puts a new image in
+ // place, never edits the old one.
+ 
+-const TABLES = ["channels", "zones", "contacts", "rxLists", "dtmfContacts", "aprs", "systems"];
++const TABLES = ["channels", "zones", "contacts", "rxLists", "dtmfContacts", "aprs", "systems", "networks"];
+ const LIMIT = 100;
+ 
+ function snapshot(m) {
+diff --git a/static/js/editor/views.js b/static/js/editor/views.js
+index b311529..ffa01b1 100644
+--- a/static/js/editor/views.js
++++ b/static/js/editor/views.js
+@@ -12,6 +12,7 @@ import { keyValid } from "../codeplug/kv.js?v=0b03c0496e";
+ import { kindRow, kindName, offeredKinds } from "../codeplug/modes.js?v=d0af9dc2fd";
+ import { KEY_ALGS, validKeyHex, setKind } from "../codeplug/channelmodes.js?v=dfce712279";
+ import { specField } from "./modefields.js?v=c16ffd9bbf";
++import { networkColumns, channelNetworkColumns, channelNetworkFields, networksShown } from "./networksview.js";
+ 
+ // --- Parsers shared by the columns and the forms ---
+ 
+@@ -272,8 +273,12 @@ export function columns(table, m, t, { features = null } = {}) {
+ 				set: (r, v) => { if (!isLowFm(r)) rxOnlySet(r, v); },
+ 			},
+ 			col("zoneSkip", "editor.col.zone_skip", "bool", bool),
++			// a channel's network, prefix and default talkgroup: only in a codeplug with networks (dmr-networks.md 10)
++			...(networksShown(m) ? channelNetworkColumns(m, t) : []),
+ 		];
+ 	}
++	case "networks":
++		return networkColumns(m, t);
+ 	case "zones":
+ 		return [
+ 			col("name", "editor.col.name", "text", name(LIMITS.name)(t)),
+@@ -541,6 +546,7 @@ export function channelForm(m, t, { features = null } = {}) {
+ 		dmr(sel("aliasTs1", "editor.col.alias_ts1", () => aliasOptions(t))),
+ 		dmr(sel("aliasTs2", "editor.col.alias_ts2", () => aliasOptions(t))),
+ 		dmr(chk("noBeep", "editor.col.no_beep")),
++		...channelNetworkFields(m, t),
+ 		{ group: t("editor.form.scan") },
+ 		chk("zoneSkip", "editor.col.zone_skip"),
+ 		chk("allSkip", "editor.col.all_skip"),
+diff --git a/tests/networks.test.mjs b/tests/networks.test.mjs
+new file mode 100644
+index 0000000..04c2d2b
+--- /dev/null
++++ b/tests/networks.test.mjs
+@@ -0,0 +1,382 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Channel networks in the codeplug editor (DM32-nxdn-p25 docs/spec/dmr-networks.md 2): the definitions and bindings
++// must be the bytes tools/net_write.py writes, and an edit must keep every other key of the settings area.
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { CodeplugImage } from "../static/js/codeplug/image.js";
++import { empty, decode, encode, validate, remove, newChannel, newContact } from "../static/js/codeplug/model.js";
++import { areaForWrite, decodeArea, getValue, putArea } from "../static/js/codeplug/kv.js";
++import { NET_KEY, decodeDef, encodeDef, decodeBind, encodeBind, newNetwork, sends, fits, numberOut, networksForWrite } from "../static/js/codeplug/networks.js";
++import { holdChannels, planChannelPaste } from "../static/js/editor/channelclipboard.js";
++
++const hex = (s) => Uint8Array.from(s.match(/../g).map((x) => parseInt(x, 16)));
++const toHex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
++// Made with net_write.py's encode_def and encode_bind
++const TGIF = "010154474946000000000000000000000000000000005447494620202020001004000000a00f0088130006270000000014035b00001c0c00b17b00";
++const PARROT = "0100506172726f74204e6574000000000000614d2f0050524e20202020200103010900000000000000000000000000000000";
++const BIND_TGIF = "0101d0c705005b0000";	// network 2, "Hotspot TGIF", prefix 5, width 6, default 91
++const BIND_BM = "010014b2ff07000000";	// network 1, "QX1ABC BM", no prefix, width 7
++
++test("definitions read and write as the loader's bytes", () => {
++	const t = decodeDef(hex(TGIF));
++	assert.equal(t.name, "TGIF");
++	assert.equal(t.tag, "TGIF");
++	assert.deepEqual([t.disconnect, t.status, t.statusPrivate, t.echo, t.modes, t.keyTime], [4000, 5000, true, 9990, 1, 20]);
++	assert.deepEqual(t.favorites, [91, 3100, 31665]);
++	assert.equal(toHex(encodeDef(t)), TGIF);
++	const p = decodeDef(hex(PARROT));
++	assert.deepEqual([p.dialed, p.slotLocked, p.listenOnly, p.connectPrivate, p.kind, p.gateway, p.ownId], [true, true, true, true, 1, 9, 3100001]);
++	assert.equal(toHex(encodeDef(p)), PARROT);
++	assert.equal(decodeDef(Uint8Array.of(0)), null);
++	// another layout: a direct network with its directory and no commands
++	const odd = hex(TGIF);
++	odd[0] = 2;
++	assert.deepEqual([decodeDef(odd).name, decodeDef(odd).disconnect, decodeDef(odd).favorites.length], ["TGIF", 0, 0]);
++});
++
++test("bindings read and write as the loader's bytes", () => {
++	assert.deepEqual(decodeBind(hex(BIND_TGIF)), { network: 1, check: 0xC7D0, prefix: 5, width: 6, default: 91 });
++	assert.equal(toHex(encodeBind(1, "Hotspot TGIF", 5, 6, 91)), BIND_TGIF);
++	assert.equal(toHex(encodeBind(0, "QX1ABC BM", null, 7, 0)), BIND_BM);
++});
++
++function codeplug() {
++	const m = empty();
++	const tg = newContact({ name: "TG 91", id: 91 });
++	m.contacts.push(tg);
++	m.channels.push(newChannel({ name: "Hotspot TGIF", mode: "dmr", contact: tg }), newChannel({ name: "QX1ABC BM", mode: "dmr", contact: tg }),
++		newChannel({ name: "FM simplex", mode: "fm" }));
++	m.networks.push(newNetwork({ name: "BrandMeister", tag: "BM", disconnect: 4000 }), { ...decodeDef(hex(TGIF)), number: null });
++	m.channels[0].netNetwork = m.networks[1];
++	Object.assign(m.channels[0], { netPrefix: 5, netWidth: 6, netDefault: 91 });
++	m.channels[1].netNetwork = m.networks[0];
++	m.channels[1].netWidth = 7;
++	return m;
++}
++
++test("a codeplug's networks and bindings go into the settings area and come back", () => {
++	const img = encode(codeplug());
++	const entries = decodeArea(img.bytes).entries;
++	assert.equal(toHex(getValue(entries, NET_KEY.def + 1)), TGIF);
++	assert.equal(toHex(getValue(entries, NET_KEY.bind + 0)), BIND_TGIF);
++	assert.equal(toHex(getValue(entries, NET_KEY.bind + 1)), BIND_BM);
++	assert.equal(getValue(entries, NET_KEY.bind + 2), null);
++	const back = decode(img);
++	assert.deepEqual(back.networks.map((n) => [n.number, n.name]), [[1, "BrandMeister"], [2, "TGIF"]]);
++	assert.equal(back.channels[0].netNetwork, back.networks[1]);
++	assert.deepEqual([back.channels[0].netPrefix, back.channels[0].netWidth, back.channels[0].netDefault], [5, 6, 91]);
++	assert.equal(back.channels[2].netNetwork, null);
++	// unedited: byte for byte
++	assert.deepEqual(encode(back).bytes, img.bytes);
++	assert.deepEqual(validate(back).filter((p) => p.level === "error"), []);
++});
++
++test("other keys are kept, a renamed channel's binding follows it, a deleted channel's goes", () => {
++	const img = encode(codeplug());
++	const unknown = { key: 0x7F00, value: Uint8Array.of(1, 2, 3) };
++	const state = { key: NET_KEY.state, value: Uint8Array.of(1, 0) };
++	putArea(img.bytes, [...decodeArea(img.bytes).entries, unknown, state]);
++	const m = decode(img);
++	m.channels[0].name = "Hotspot TGIF 2";
++	remove(m, "channels", [m.channels[1]]);
++	const out = decodeArea(encode(m).bytes).entries;
++	assert.deepEqual(getValue(out, unknown.key), unknown.value);
++	assert.deepEqual(getValue(out, state.key), state.value);
++	assert.equal(decodeBind(getValue(out, NET_KEY.bind + 0)).check, decodeBind(encodeBind(1, "Hotspot TGIF 2", 5, 6, 91)).check);
++	assert.equal(getValue(out, NET_KEY.bind + 1), null);
++});
++
++test("a stale binding (another name's) is kept and not shown", () => {
++	const img = encode(empty());
++	putArea(img.bytes, [{ key: NET_KEY.bind + 4, value: encodeBind(0, "Gone", null, 6, 0) }]);
++	const m = decode(img);
++	m.channels.push(newChannel({ number: 5, name: "Other", mode: "dmr" }));
++	const back = decode(encode(m));
++	assert.equal(back.channels[0].netNetwork, null);
++	assert.ok(getValue(decodeArea(encode(m).bytes).entries, NET_KEY.bind + 4));
++});
++
++test("deleting a network unbinds its channels and removes its record", () => {
++	const m = decode(encode(codeplug()));
++	remove(m, "networks", [m.networks[1]]);
++	assert.equal(m.channels[0].netNetwork, null);
++	const out = decodeArea(encode(m).bytes).entries;
++	assert.equal(getValue(out, NET_KEY.def + 1), null);
++	assert.equal(getValue(out, NET_KEY.bind + 0), null);
++	assert.ok(getValue(out, NET_KEY.bind + 1));
++});
++
++test("a write to the radio merges the network keys into the radio's own area", () => {
++	const base = encode(empty());
++	const m = decode(base);
++	m.channels.push(newChannel({ name: "Hotspot TGIF", mode: "dmr" }));
++	m.networks.push({ ...decodeDef(hex(TGIF)), number: null });
++	m.channels[0].netNetwork = m.networks[0];
++	const file = encode(m);
++	const radio = base.clone();
++	const kept = { key: 0x0003, value: Uint8Array.of(0) };
++	putArea(radio.bytes, [kept]);
++	areaForWrite(file.bytes, radio.bytes, base.bytes);
++	const out = decodeArea(file.bytes).entries;
++	assert.deepEqual(getValue(out, kept.key), kept.value);
++	assert.equal(toHex(getValue(out, NET_KEY.def)), TGIF);
++	assert.ok(getValue(out, NET_KEY.bind));
++});
++
++test("the prefix: what a channel sends, and the checks", () => {
++	assert.equal(numberOut(5, 6, 91), 5000091);
++	assert.equal(numberOut(4, 6, 4000), 4004000);
++	assert.equal(numberOut(5, 6, 1000000), null);	// more digits than the width
++	assert.equal(numberOut(1, 7, 6776415), 16776415);
++	assert.equal(numberOut(1, 7, 6776416), null);	// above the largest ID
++	assert.equal(numberOut(null, 6, 91), 91);
++	const m = codeplug();
++	const c = m.channels[0];
++	assert.deepEqual(sends(c), { id: 5000091 });
++	c.netDefault = 0;
++	assert.deepEqual(sends(c), { id: 5000091 });	// the contact, TG 91, with the prefix
++	c.contact.id = 5003100;	// a contact that already carries the prefix
++	assert.deepEqual(sends(c), { id: 5003100 });
++	c.netDefault = 1234567;
++	assert.deepEqual(sends(c), { tooLong: true });
++	// the radio stores this (a width step keeps the default): a warning, never an error that blocks a write
++	const found = validate(m).filter((p) => p.table === "channels" && p.code === "net_too_long");
++	assert.deepEqual(found.map((p) => p.level), ["warning"]);
++	c.netDefault = 91;
++	m.networks[1].disconnect = 4000000;	// the prefix can't send it
++	assert.ok(validate(m).some((p) => p.code === "net_prefix_command" && p.level === "warning"));
++	assert.ok(!validate(m).some((p) => p.level === "error" && p.table === "channels"));
++});
++
++test("which channels a network fits", () => {
++	const net = newNetwork({ name: "N" });
++	assert.ok(fits(net, "dmr") && fits(net, "p25") && fits(net, "nxdn") && !fits(net, "dstar"));
++	assert.ok(!fits({ ...net, dialed: true, gateway: 9 }, "p25"));
++	assert.ok(fits({ ...net, kind: 2 }, "dstar") && !fits({ ...net, kind: 2 }, "dmr"));
++	assert.ok(!fits({ ...net, modes: 2 }, "dmr") && fits({ ...net, modes: 2 }, "p25"));
++	const m = codeplug();
++	m.channels[2].netNetwork = m.networks[0];	// the FM channel
++	assert.ok(validate(m).some((p) => p.code === "net_not_fit" && p.item === m.channels[2]));
++});
++
++test("problems of the definitions", () => {
++	const m = empty();
++	m.networks.push(newNetwork({ name: "A", tag: "bad tag" }), newNetwork({ name: "A", dialed: true }));
++	const codes = validate(m).filter((p) => p.table === "networks").map((p) => p.code);
++	for (const c of ["net_tag", "net_name_duplicate", "net_dialed_gateway"]) assert.ok(codes.includes(c), c);
++});
++
++// --- Imports ---
++import { definitionsFrom, fromDmrGateway, parseToml, rewritePrefix, ImportError } from "../static/js/codeplug/netimport.js";
++
++const GATEWAY = `\uFEFF[General]
++Timeout=10
++[DMR Network 1]
++Enabled=1
++Name=BM_United_States_3102
++Address=3102.master.brandmeister.network
++Password=secret
++PassAllTG=1
++[DMR Network 2]
++Enabled=0
++Name=DMR+_IPSC2-QX
++TGRewrite0=2,8009990,2,9990,1
++[DMR Network 4]
++Enabled=1
++Name=TGIF_Network
++Address=tgif.network
++TGRewrite0=1,5000001,1,1,999999
++TGRewrite1=2,5000001,2,1,999999
++TGRewrite2=2,5009990,2,9990,1
++[DMR Network 5]
++Enabled=1
++Name=Odd one
++Address=example.org
++TGRewrite0=2,7000001,2,1,99
++TGRewrite1=2,8000001,2,1,999999
++TGRewrite2=2,9000001,2,1,999999
++[XLX Network]
++Enabled=1
++`;
++
++test("a DMRGateway file gives each enabled network's prefix, as net_write.py --from-dmrgateway does", () => {
++	const rows = fromDmrGateway(GATEWAY);
++	assert.deepEqual(rows.map((r) => [r.section, r.network, r.prefix, r.width, r.usable]), [
++		["DMR Network 1", "BrandMeister", null, 6, true],
++		["DMR Network 4", "TGIF", 5, 6, true],
++		["DMR Network 5", null, 8, 6, false],
++	]);
++	assert.deepEqual(rows[0].notes, ["pass_all"]);
++	assert.deepEqual(rows[2].notes, ["two_prefixes", "odd_rules"]);
++	// matched against the codeplug's own names
++	assert.equal(fromDmrGateway(GATEWAY, ["BM", "TGIF Net"])[1].network, "TGIF Net");
++	assert.equal(fromDmrGateway(GATEWAY, ["Brandmeister US"])[0].network, "Brandmeister US");
++	assert.deepEqual(rewritePrefix([["tgrewrite0", "2,20000001,2,1,9999999"]]).prefixes, [[2, 7]]);
++	assert.equal(fromDmrGateway("[DMR Network 3]\nEnabled=1\nAddress=x\nTGRewrite0=2,20000001,2,1,9999999\n")[0].usable, false);	// past the largest ID
++});
++
++const DEFS = `# sample networks (Q-prefix calls are never issued)
++[[network]]
++name = "BrandMeister"
++tag = "BM"
++list = "bm.csv"
++columns = { name = 1 }
++disconnect = 4000
++status = { number = 5000, call = "private" }
++echo = 9990
++favorites = [91, 3100,
++  31665]   # multi-line array
++modes = ["dmr"]
++key_time = 2.0
++
++[[network]]
++name = 'Parrot Net'
++select = "dialed"
++gateway = 9
++kind = "reflectors"
++slot_locked = true
++
++[[repeater]]
++channel = "Hotspot BM"
++network = "BrandMeister"
++
++[[repeater]]
++channel = "QX1ABC TGIF"
++network = "BrandMeister"
++prefix = 5
++default = 91
++
++[[repeater]]
++channel = "Not stored"
++network = "Parrot Net"
++`;
++
++test("a definitions file gives the loader's networks and repeaters", () => {
++	const d = definitionsFrom(DEFS);
++	assert.equal(d.lists, 1);
++	const bm = d.networks[0];
++	assert.equal(toHex(encodeDef(bm)), toHex(encodeDef(decodeDef(encodeDef(bm)))));
++	assert.deepEqual([bm.tag, bm.disconnect, bm.status, bm.statusPrivate, bm.favorites, bm.modes, bm.keyTime], ["BM", 4000, 5000, true, [91, 3100, 31665], 1, 20]);
++	assert.deepEqual([d.networks[1].dialed, d.networks[1].gateway, d.networks[1].kind, d.networks[1].slotLocked], [true, 9, 1, true]);
++	assert.deepEqual(d.repeaters[1], { channel: "QX1ABC TGIF", network: "BrandMeister", prefix: 5, width: 6, default: 91 });
++	assert.deepEqual(parseToml('a = "x\\ty"\nb = -3\nc = 0x1F\n[t]\nd = true'), { a: "x\ty", b: -3, c: 31, t: { d: true } });
++});
++
++test("a definitions file the loader refuses is refused", () => {
++	for (const [text, why] of [
++		['[[network]]\nname = "A"\nmode = ["dmr"]', /no such key "mode"/],
++		['[[network]]\nname = "A"\n[[network]]\nname = "A"', /name of its own/],
++		['[[network]]\nname = "A"\nselect = "dialed"', /gateway/],
++		['[[network]]\nname = "A"\ntag = "bad tag"', /tag/],
++		['[[network]]\nname = "A"\nfavorites = [1,2,3,4,5,6,7,8,9]', /favorites/],
++		['[[network]]\nname = "A"\ndisconnect = 4000\n[[repeater]]\nchannel = "C"\nnetwork = "A"\nprefix = 5\nwidth = 3', /disconnect/],
++		['[[repeater]]\nchannel = "C"\nnetwork = "B"', /no network/],
++		['[[network]]\nname = "A"\nname = "B"', /twice/],
++		['a.b = 1', /dotted/],
++	]) assert.throws(() => definitionsFrom(text), (e) => e instanceof ImportError && why.test(e.message), why.source);
++});
++
++test("a new channel starts with no network and the usual width", () => {
++	const c = newChannel({ mode: "dmr" });
++	assert.deepEqual([c.netNetwork, c.netPrefix, c.netWidth, c.netDefault], [null, null, 6, 0]);
++	// a channel made elsewhere without the fields still writes width 6
++	const m = empty();
++	m.networks.push(newNetwork({ name: "N" }));
++	const bare = newChannel({ name: "Bare", mode: "dmr" });
++	delete bare.netWidth;
++	bare.netNetwork = m.networks[0];
++	m.channels.push(bare);
++	const v = getValue(decodeArea(encode(m).bytes).entries, NET_KEY.bind);
++	assert.equal(decodeBind(v).width, 6);
++});
++
++// --- Found by the network-logic-verifier ---
++
++test("short records read as the firmware reads them (net_cfg.c)", () => {
++	assert.equal(decodeDef(hex(TGIF).slice(0, 17)), null);	// under 18 octets: no record
++	assert.equal(decodeDef(hex(TGIF).slice(0, 18)).name, "TGIF");
++	const four = hex(BIND_TGIF).slice(0, 4);
++	assert.deepEqual(decodeBind(four), { network: 1, check: 0xC7D0, prefix: null, width: 6, default: 0 });
++	assert.equal(decodeBind(hex(BIND_TGIF).slice(0, 5)).prefix, 5);
++	assert.equal(decodeBind(hex(BIND_TGIF).slice(0, 3)), null);
++});
++
++test("a deleted channel's binding goes even when it is stale (net_bind_deleted)", () => {
++	const m = empty();
++	m.channels.push(newChannel({ number: 7, name: "Seven", mode: "dmr" }));
++	const img = encode(m);
++	putArea(img.bytes, [...decodeArea(img.bytes).entries, { key: NET_KEY.bind + 6, value: encodeBind(0, "Other name", null, 6, 0) }]);
++	const kept = decode(img);
++	assert.ok(getValue(decodeArea(encode(kept).bytes).entries, NET_KEY.bind + 6));	// channel still there: stale kept
++	remove(kept, "channels", [kept.channels[0]]);
++	assert.equal(getValue(decodeArea(encode(kept).bytes).entries, NET_KEY.bind + 6), null);
++});
++
++test("a write to a radio whose network numbers mean other networks takes the file's whole family", () => {
++	// the radio holds X at number 1; the file was made elsewhere with A at 1 and B at 2
++	const radioModel = empty();
++	radioModel.networks.push(newNetwork({ name: "X" }));
++	const radio = encode(radioModel);
++	const m = empty();
++	m.channels.push(newChannel({ name: "Ch B", mode: "dmr" }));
++	m.networks.push(newNetwork({ name: "A" }), newNetwork({ name: "B" }));
++	m.channels[0].netNetwork = m.networks[1];
++	const base = encode(m);
++	const file = encode(decode(base));
++	const before = decodeArea(file.bytes).entries;
++	areaForWrite(file.bytes, radio.bytes, base.bytes);
++	assert.ok(networksForWrite(before, file.bytes, radio.bytes, base.bytes));
++	const back = decode(file);
++	assert.deepEqual(back.networks.map((n) => n.name), ["A", "B"]);
++	assert.equal(back.channels[0].netNetwork.name, "B");
++	// the same networks on the radio: key by key stands, a favorite picked on the radio is kept
++	const r2 = decode(base);
++	r2.networks[0].favorites = [91];
++	const radio2 = encode(r2);
++	const file2 = encode(decode(base));
++	const before2 = decodeArea(file2.bytes).entries;
++	areaForWrite(file2.bytes, radio2.bytes, base.bytes);
++	assert.equal(networksForWrite(before2, file2.bytes, radio2.bytes, base.bytes), false);
++	assert.deepEqual(decode(file2).networks[0].favorites, [91]);
++});
++
++test("a pasted copy of a bound channel is on the network itself", () => {
++	const m = decode(encode(codeplug()));
++	const clip = holdChannels([m.channels[0]], false);
++	const copy = planChannelPaste(m, clip, null)();
++	assert.notEqual(copy, m.channels[0]);
++	assert.equal(copy.netNetwork, m.networks[1]);
++	remove(m, "networks", [m.networks[1]]);	// deleting the network unbinds the copy too
++	assert.equal(copy.netNetwork, null);
++});
++
++test("imports follow the loader's number and text rules", () => {
++	const one = (extra) => definitionsFrom(`[[network]]\nname = "N"\n${extra}`).networks[0];
++	assert.equal(one("key_time = 0.25").keyTime, 2);	// Python rounds halves to even
++	assert.equal(one("key_time = 1.45").keyTime, 14);
++	assert.equal(one("key_time = 0.35").keyTime, 4);
++	assert.equal(one('key_time = "2"').keyTime, 20);
++	assert.throws(() => one('key_time = "abc"'), ImportError);
++	assert.throws(() => one("own_id = -1"), ImportError);
++	assert.throws(() => one("own_id = 5000000000"), ImportError);
++	assert.equal(one('gateway = "91"').gateway, 91);
++	assert.equal(one("gateway = true").gateway, 1);
++	assert.equal(one('tag = "BM-US"').tag, "BM-US");	// the loader's tag characters
++	assert.equal(definitionsFrom('[[network]]\nname = "  Two  spaces  "').networks[0].name, "Two spaces");
++	assert.equal(definitionsFrom('[[network]]\nname = "A very long network name"').networks[0].name, "A very long netw");
++	assert.equal(definitionsFrom('[[network]]\nname = "A\u2013B"').networks[0].name, "A B");
++	assert.throws(() => definitionsFrom('[[network]]\nname = "N"\n[[repeater]]\nchannel = "C"\nnetwork = "N"\ndefault = -5'), ImportError);
++	const d = definitionsFrom('[[network]]\nname = "Net  One"\n[[repeater]]\nchannel = "A channel name over 16"\nnetwork = "Net  One"');
++	assert.deepEqual([d.repeaters[0].channel, d.repeaters[0].network], ["A channel name o", "Net One"]);
++	// a definitions file with a tag the loader takes validates clean
++	const m = empty();
++	m.networks.push(newNetwork({ name: "BM", tag: "BM-US" }));
++	assert.ok(!validate(m).some((p) => p.code === "net_tag"));
++});
++
++test("DMRGateway: a signed range rule and old Mac line endings", () => {
++	assert.deepEqual(rewritePrefix([["tgrewrite0", "2,+3000001,2,1,999999"]]).prefixes, [[3, 6]]);
++	const rows = fromDmrGateway("[DMR Network 4]\rEnabled=1\rAddress=tgif.network\rTGRewrite0=1,5000001,1,1,999999\r");
++	assert.deepEqual(rows.map((r) => [r.network, r.prefix, r.width]), [["TGIF", 5, 6]]);
++});

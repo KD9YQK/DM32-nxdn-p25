@@ -1,0 +1,550 @@
+diff --git a/core/p25/p25_follow.c b/core/p25/p25_follow.c
+index 3648b89..3171e51 100644
+--- a/core/p25/p25_follow.c
++++ b/core/p25/p25_follow.c
+@@ -273,4 +273,15 @@ static void patch_heard(p25_follow_t *f, const p25_tsbk_t *m, uint32_t now)
+ }
+ 
++void p25_follow_hold(p25_follow_t *f, uint16_t tg)
++{
++	// A queued key event can outlive the grant. Never adopt a replacement call or change the TX target.
++	if (tg && (f->view.state != P25_FOLLOW_VOICE || f->view.unit_call || f->view.req == P25_REQ_TALK ||
++		   f->view.tg != tg))
++		return;
++	if (f->held_tg && !tg)
++		f->hold_tg = 0;	// release even if the timed reply window has not expired
++	f->held_tg = tg;
++}
++
+ static bool group_wanted(const p25_follow_t *f, uint16_t tg, bool patched, uint32_t now)
+ {
+@@ -279,4 +290,6 @@ static bool group_wanted(const p25_follow_t *f, uint16_t tg, bool patched, uint3
+ 	if (!tg)
+ 		return false;
++	if (f->held_tg)
++		return tg == f->held_tg;
+ 	if (f->hold_tg && c->hold_ms && !elapsed(now, f->t_hold, c->hold_ms) && tg != f->hold_tg)
+ 		return false;
+@@ -312,5 +325,6 @@ static bool consider(p25_follow_t *f, uint8_t op, bool patched, bool unit, uint1
+ 
+ 	if (unit) {
+-		if ((c->flags & P25_FOLLOW_NO_UNIT) || !c->unit_id || (dst != c->unit_id && src != c->unit_id)) {
++		if (f->held_tg || (c->flags & P25_FOLLOW_NO_UNIT) || !c->unit_id ||
++		    (dst != c->unit_id && src != c->unit_id)) {
+ 			reject_grant(f, P25_GRANT_REJECT_UNIT);
+ 			return false;
+diff --git a/core/p25/p25_follow.h b/core/p25/p25_follow.h
+index 4236ba0..7cddf2e 100644
+--- a/core/p25/p25_follow.h
++++ b/core/p25/p25_follow.h
+@@ -221,11 +221,12 @@ typedef struct {
+ 	uint32_t backoff;	// ms
+ 	uint16_t hold_tg, left_tg, left_ch;
++	uint16_t held_tg;	// manual RX hold, across voice channels and control channel reacquisition
+ 	uint16_t learn[P25_FOLLOW_LEARN];
+ 	uint8_t nlearn;
+ 	uint8_t good;		// the last control channel that answered, 0xFF none
+ 	uint8_t tried;		// candidates tried in this pass
+-	uint8_t phase;		// in a hunt: dwell, identity wait, backoff
+-	uint8_t left_reason;	// why left_ch / left_tg was left or skipped
+-	bool voice_heard;	// at least one voice unit on the current grant
++	uint8_t phase : 3;	// hunt phase (PH_*)
++	uint8_t left_reason : 3;	// why left_ch / left_tg was left or skipped
++	bool voice_heard : 1;	// at least one voice unit on the current grant
+ 	struct {
+ 		uint32_t at;
+@@ -258,4 +259,6 @@ void p25_follow_tick(p25_follow_t *f, uint32_t now);
+ // A copy of the view for another task
+ void p25_follow_view(const p25_follow_t *f, p25_follow_view_t *out);
++// Pin the active group grant for reception, or release it with zero. Called inside the follower guard.
++void p25_follow_hold(p25_follow_t *f, uint16_t tg);
+ 
+ // ── The transmit side (cfg.flags P25_FOLLOW_TX) ──
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 6720c37..32e27ca 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -764,4 +764,7 @@ void radio_req_p25_settings(const radio_p25_settings_t *s);
+ // VFO these are the RAM settings themselves
+ void radio_req_p25_quick(const radio_p25_settings_t *s, uint8_t mask);
++#if CONFIG_P25_TRUNK
++void radio_req_p25_hold(uint16_t channel, uint16_t tg);
++#endif
+ #endif
+ #if CONFIG_NXDN
+diff --git a/core/radio/radio_p25.c b/core/radio/radio_p25.c
+index d9c8b0b..fb21279 100644
+--- a/core/radio/radio_p25.c
++++ b/core/radio/radio_p25.c
+@@ -51,4 +51,5 @@ typedef struct {
+ 	bool ptt, talk_end;
+ 	uint8_t ptt_seq, ptt_done;
++	uint16_t want_hold;	// apply on the next turn inside the follower
+ } p25_trunk_t;
+ _Static_assert(P25_CP_IDEN_MAX == P25_FOLLOW_IDENS, "one identifier plan size");
+@@ -516,4 +517,8 @@ static void trunk_service(p25_mem_t *m)
+ 		p25_follow_retuned(&t->f, now);
+ 	}
++	if (t->want_hold != t->f.held_tg) {
++		p25_follow_hold(&t->f, t->want_hold);
++		t->want_hold = t->f.held_tg;
++	}
+ 	if (t->talk_end) {
+ 		t->talk_end = false;
+@@ -555,4 +560,10 @@ void radio_p25_trunk_view(radio_p25_trunk_view_t *out)
+ }
+ 
++void radio_p25_trunk_hold(uint16_t tg)
++{
++	if (radio_p25_trunked())
++		mem->trunk.want_hold = tg;
++}
++
+ bool radio_p25_trunk_tx(void)
+ {
+@@ -767,4 +778,5 @@ bool radio_p25_begin(const channel_t *ch, uint16_t number, uint32_t own_id)
+ 		t->ptt = t->talk_end = false;
+ 		t->ptt_seq = t->ptt_done = 0;
++		t->want_hold = 0;
+ 		twhy = RADIO_P25T_WHY_NONE;
+ 		t->owed = false;
+@@ -910,4 +922,5 @@ bool radio_p25_poll(radio_p25_view_t *v)
+ #if CONFIG_P25_TRUNK
+ 		n.control_nac = 0;
++		n.held_tg = 0;
+ 		n.control_hz = n.voice_hz = 0;
+ #endif
+@@ -952,4 +965,5 @@ bool radio_p25_poll(radio_p25_view_t *v)
+ 		n.control_nac = n.trunk == RADIO_P25_TRUNK_HUNT ? 0 : tview.v.nac;
+ 		n.control_hz = tview.v.cc_hz;
++		n.held_tg = mem->trunk.f.held_tg;
+ 		if (n.trunk == RADIO_P25_TRUNK_VOICE)
+ 			n.voice_hz = tview.v.voice_hz;
+diff --git a/core/radio/radio_p25.h b/core/radio/radio_p25.h
+index 36f68fa..acc8984 100644
+--- a/core/radio/radio_p25.h
++++ b/core/radio/radio_p25.h
+@@ -72,4 +72,5 @@ typedef struct {
+ #if CONFIG_P25_TRUNK
+ 	uint16_t control_nac;
++	uint16_t held_tg;	// group pinned by the operator, zero for normal reception
+ 	uint32_t control_hz, voice_hz;
+ #endif
+@@ -101,4 +102,5 @@ typedef struct {
+ #include "p25/p25_follow.h"
+ 
++void radio_p25_trunk_hold(uint16_t tg);	// radio task, zero releases
+ // The follower's view as the radio task last copied it (any task reads it)
+ typedef struct {
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 33ded35..178a613 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -5982,4 +5982,14 @@ static bool scan_on_trunk(const radio_sm_t *sm)
+ }
+ 
++static bool scan_group_held(const radio_sm_t *sm)
++{
++#if CONFIG_P25_TRUNK
++	return scan_on_trunk(sm) && sm->view.p25.held_tg;
++#else
++	(void)sm;
++	return false;
++#endif
++}
++
+ // The signal strength also counts on digital modes, whose noise reading can stay high on a burst. Only use it
+ // after the settle: a reading right after a retune can belong to the previous frequency (gotchas 17.3–17.4).
+@@ -6203,5 +6213,6 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 	}
+ #endif
+-	scan_pause(sc, sm->view.monitor, now_ms);
++	// Keep the zone scan and its skip list alive while the trunk follower retunes for replies.
++	scan_pause(sc, sm->view.monitor || scan_group_held(sm), now_ms);
+ 	bool dmr = sm->view.ch.mode == RADIO_MODE_DMR;
+ 	bool air = air_mode(sm->view.ch.mode);
+@@ -8037,4 +8048,5 @@ static void air_stop(radio_sm_t *sm)
+ #if CONFIG_P25
+ #if CONFIG_P25_TRUNK
++	sm->view.p25.held_tg = 0;
+ 	sm->view.p25.control_nac = 0;
+ 	sm->view.p25.control_hz = sm->view.p25.voice_hz = 0;
+@@ -8532,5 +8544,6 @@ static void ptt_down(radio_sm_t *sm, uint32_t now_ms)
+ 	if (scan_on(&sm->scan)) {
+ 		// On a signal: talk back on it. Still searching: back to the start channel
+-		bool on_signal = sm->scan.phase == SCAN_PH_HOLD || sm->scan.phase == SCAN_PH_RESUME;
++		bool on_signal = sm->scan.phase == SCAN_PH_HOLD || sm->scan.phase == SCAN_PH_RESUME ||
++				 scan_group_held(sm);
+ 		scan_stop(sm, !on_signal, now_ms);
+ 	}
+@@ -12588,4 +12601,12 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ #endif
+ #if CONFIG_P25
++#if CONFIG_P25_TRUNK
++	case RREQ_P25_HOLD:
++		if (!busy && !sm->ptt && !sm->view.vfo && sm->view.ch.kind == CODEPLUG_KIND_P25_TRUNK &&
++		    sm->view.ch.mode == RADIO_MODE_P25 && req->arg2 == sm->view.channel_number &&
++		    req->arg >= 0 && req->arg <= UINT16_MAX)
++			radio_p25_trunk_hold((uint16_t)req->arg);
++		break;
++#endif
+ 	case RREQ_P25_SET:
+ 		// radio_task.c copied the settings in: the engine takes them now, or when its transmission is done (air_tick)
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index cf190d9..7f1c006 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -217,4 +217,5 @@ typedef enum {
+ 	RREQ_T3_POLL,		// poll MS arg2 for its short data, as the system's poll setting says (CONFIG_DMR_TRUNK_TX)
+ 	RREQ_T3_DIAL,		// the digits a call through a gateway sends (CONFIG_DMR_TRUNK_GW): radio_req_t3_dial()
++	RREQ_P25_HOLD,		// arg = active RX group or zero to release, arg2 = channel number
+ 	RREQ_P25_SET,		// radio_task.c: the pending P25 settings were copied (radio_p25_set_settings); applied here
+ 	RREQ_AIR_BENCH,		// the air interface bench (CONFIG_AIR_RAW): arg 1 take the modem, 0 give it back
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index 341becf..f893f7a 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -958,4 +958,10 @@ static void p25_post(const radio_p25_settings_t *s, uint8_t quick)
+ void radio_req_p25_settings(const radio_p25_settings_t *s) { p25_post(s, 0); }
+ void radio_req_p25_quick(const radio_p25_settings_t *s, uint8_t mask) { p25_post(s, mask); }
++#if CONFIG_P25_TRUNK
++void radio_req_p25_hold(uint16_t channel, uint16_t tg)
++{
++	post_pair(RREQ_P25_HOLD, tg, channel, pdMS_TO_TICKS(50));
++}
++#endif
+ #endif
+ #if CONFIG_NXDN
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 5155bf5..0aa2e4a 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -6278,4 +6278,9 @@ msgid "RAN only"
+ msgstr "Solo RAN"
+ 
++#: core/ui/ui_app.c
++msgctxt "P25T_NO_ACTIVE_TG"
++msgid "No active TG"
++msgstr "Sin TG activo"
++
+ #: core/ui/ui_screens.c
+ msgctxt "HOME_STATE_P25T_HUNT"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 3abfeb5..057f162 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -6278,4 +6278,9 @@ msgid "RAN only"
+ msgstr "RAN seul"
+ 
++#: core/ui/ui_app.c
++msgctxt "P25T_NO_ACTIVE_TG"
++msgid "No active TG"
++msgstr "Aucun TG actif"
++
+ #: core/ui/ui_screens.c
+ msgctxt "HOME_STATE_P25T_HUNT"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 18d8297..b2f9c16 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -6278,4 +6278,9 @@ msgid "RAN only"
+ msgstr "Solo RAN"
+ 
++#: core/ui/ui_app.c
++msgctxt "P25T_NO_ACTIVE_TG"
++msgid "No active TG"
++msgstr "Nessun TG attivo"
++
+ #: core/ui/ui_screens.c
+ msgctxt "HOME_STATE_P25T_HUNT"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 04339a6..3a69783 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -6280,4 +6280,9 @@ msgid "RAN only"
+ msgstr "仅 RAN"
+ 
++#: core/ui/ui_app.c
++msgctxt "P25T_NO_ACTIVE_TG"
++msgid "No active TG"
++msgstr "无 TG"
++
+ #: core/ui/ui_screens.c
+ msgctxt "HOME_STATE_P25T_HUNT"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 16318a6..da7f0f2 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1464,4 +1464,18 @@ bool ui_home_key(const input_event_t *ev)
+ 	}
+ 	if (d >= 0 && ev->gesture == GESTURE_LONG && !view->vfo) {
++#if CONFIG_P25_TRUNK
++		if (d == 9 && !view->hotspot && view->ch.mode == RADIO_MODE_P25 &&
++		    view->ch.kind == CODEPLUG_KIND_P25_TRUNK) {
++			const radio_p25_view_t *p = &view->p25;
++			if (p->held_tg)
++				radio_req_p25_hold(view->channel_number, 0);
++			else if (p->trunk == RADIO_P25_TRUNK_VOICE && p->treq != P25_REQ_TALK &&
++				 !(p->flags & RADIO_P25_UNIT) && p->dst && p->dst <= UINT16_MAX)
++				radio_req_p25_hold(view->channel_number, (uint16_t)p->dst);
++			else
++				ui_toast(TR(P25T_NO_ACTIVE_TG, "No active TG"));
++			return true;
++		}
++#endif
+ #if CONFIG_YSF
+ 		// Speed dial 9 links the stored room only on an explicit hold. Tuning never sends a request.
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 0240cca..f7c1c60 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -2245,5 +2245,10 @@ static void draw_p25_trunk(const radio_view_t *v, const ui_state_t *s, int y)
+ 
+ 	sb_init(&b, buf, sizeof buf);
+-	if (p->voice_hz) {
++	if (p->held_tg) {
++		sb_str(&b, "HOLD TG ");
++		sb_u32(&b, p->held_tg, 1);
++		sb_chr(&b, ' ');
++	}
++	if (p->voice_hz && (!p->held_tg || w >= 200)) {
+ 		sb_str(&b, "VC ");
+ 		sb_freq(&b, p->voice_hz);
+@@ -2251,5 +2256,5 @@ static void draw_p25_trunk(const radio_view_t *v, const ui_state_t *s, int y)
+ 	}
+ 	// A short panel has room for the active frequency and NAC only.
+-	if (p->control_hz && (!p->voice_hz || w >= 200)) {
++	if (p->control_hz && (p->held_tg ? !p->voice_hz && w >= 200 : !p->voice_hz || w >= 200)) {
+ 		sb_str(&b, "CC ");
+ 		sb_freq(&b, p->control_hz);
+@@ -2271,5 +2276,5 @@ static void draw_p25_trunk(const radio_view_t *v, const ui_state_t *s, int y)
+ 		x += (w - x - gfx_text_width(f, buf)) / 2;
+ 	y += (ui_layout.small->h - f->h) / 2;
+-	gfx_text(f, x, y, buf, ui_col.fg);
++	gfx_text(f, x, y, buf, p->held_tg ? ui_col.rx : ui_col.fg);
+ }
+ #endif
+diff --git a/docs/spec/p25-trunking.md b/docs/spec/p25-trunking.md
+index b1a8c78..0f45086 100644
+--- a/docs/spec/p25-trunking.md
++++ b/docs/spec/p25-trunking.md
+@@ -196,4 +196,5 @@ to or from `unit_id`, unless `P25_FOLLOW_NO_UNIT`):
+ | A call left on its terminator | its updates are not followed for 1.5 s; a new grant is |
+ | Voice channel with no decoded voice units | it cools down for 5 s without arming talk group hold |
++| Manual RX hold | Only group grants for the held ID are followed, across control and voice channel changes. Private calls are skipped. Releasing clears the current reply timer. The configured transmit group and affiliation are unchanged. |
+ | `hold_ms` after a heard group call | only that group is followed |
+ | Otherwise | `tune(hz, GROUP or UNIT, group or target)`, state VOICE |
+diff --git a/docs/user/04-programming.md b/docs/user/04-programming.md
+index eb6af61..17fa654 100644
+--- a/docs/user/04-programming.md
++++ b/docs/user/04-programming.md
+@@ -211,5 +211,5 @@ transmit.
+ | Control channels | RX in MHz, tried top to bottom. TX, identifier and channel number can stay 0 when the control channel announces them |
+ | Skip encrypted calls | Don't follow a grant for an encrypted call |
+-| Hold after a call | Seconds on the voice channel after a call ends. 0: back to the control channel at once |
++| Hold after a call | Seconds to follow only the same group after a call. Zero disables the timer. Holding **9** on Home during a group call keeps the group until you release it or leave the channel |
+ | Use only the channel plan entered here (sites and roaming) | Ignore the plan the control channel sends |
+ | Change site below (sites and roaming) | Kept in the codeplug; the radio doesn't change site on signal level yet |
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index 26f3a05..51b02d4 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -393,7 +393,10 @@ on a computer ([P25 and NXDN in the editor](04-programming.md#p25-and-nxdn)). A
+ - A system set to listen only, a channel set to RX only, or one without a unit ID or talkgroup never transmits: PTT
+   says "RX only".
+-- Calls to other talkgroups are followed only when the channel is set to follow every group of the system.
+-- Calls to one unit, emergency and Phase 2 (TDMA) voice channels are not there yet.
+-- Scan skips these channels and dual watch doesn't take them: a trunked channel follows its system instead.
++- The channel can follow one talkgroup, an RX group list, or all talkgroups.
++- On Home, hold **9** while receiving a group call. **HOLD TG** and the number stay visible between replies.
++  The radio follows that group even when the site assigns a different voice channel. An active zone scan pauses.
++  Hold **9** again, even between calls, to restore normal reception and let the scan continue.
++  Changing channels clears the hold. It never changes your PTT target or your saved channel.
++- Zone scan can visit trunked channels. Dual watch skips them.
+ - This has run against a test control channel only, not yet on a working system.
+ 
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+index 07dc675..5c16209 100644
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -65,4 +65,5 @@ If dual watch is running, starting a scan stops it. The radio stays on the selec
+ |---|---|
+ | **PTT** | Stops on the channel that last held the scan and talks there. While the scan is still searching, it goes back to the start channel and talks there |
++| Hold **9** during a P25 trunked group call | Keeps the scan on this site and follows the same group across voice channels. Hold **9** again to resume |
+ | **#** | Opens the scan actions for the last channel that stopped the scan, even after scanning resumes or a message banner appears |
+ | Key assigned to **Scan skip** | Skips that last received channel immediately; assign a press or a hold in **Settings > Keys** |
+diff --git a/tests/host/p25TrunkTest.c b/tests/host/p25TrunkTest.c
+index 63470a4..85edf88 100644
+--- a/tests/host/p25TrunkTest.c
++++ b/tests/host/p25TrunkTest.c
+@@ -498,4 +498,62 @@ static void testInbound(void)
+ }
+ 
++static void testManualHold(void)
++{
++	static const p25_follow_cc_t cc[] = { { .hz = HZ_CC1 } };
++	static p25_follow_t f;
++	const p25_follow_cfg_t cfg = {
++		.wacn = WACN, .sysid = SYSID, .nac = NAC, .unit_id = OUR_UNIT, .talk_group = 300,
++		.flags = P25_FOLLOW_ALL_GROUPS, .ncc = 1, .cc = cc, .hold_ms = 3000,
++	};
++	uint8_t b[P25_TSBK_BYTES];
++	ntunes = 0;
++	now_ms = 1000;
++	p25_follow_begin(&f, &cfg, &fhooks, NULL, now_ms);
++	retune(&f);
++	mk_net(b, WACN, SYSID);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	mk_iden(b, P25_OP_IDEN_UP, 1, 0, 851006250, 50);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	p25_follow_hold(&f, 100);
++	CHECK(!f.held_tg, "no hold on idle control");
++	mk_grant(b, P25_OP_GRP_V_GRANT, 0, 0x100A, 100, 111);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	retune(&f);
++	p25_follow_hold(&f, 200);
++	CHECK(!f.held_tg, "stale key ignored");
++	p25_follow_hold(&f, 100);
++	CHECK(f.held_tg == 100 && f.cfg->talk_group == 300, "manual hold affects reception only");
++	unit_duid(&f, P25_DUID_LDU1);
++	unit_duid(&f, P25_DUID_TDU);
++	retune(&f);
++	cc_alive = true;
++	run_ms(&f, 5000);
++	cc_alive = false;
++	mk_grant(b, P25_OP_GRP_V_GRANT, 0, 0x100B, 200, 222);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	CHECK(view(&f).state == P25_FOLLOW_CONTROL, "hold outlasts timed filter even on follow-all");
++	mk_grant(b, P25_OP_UU_V_GRANT, 0, 0x100D, OUR_UNIT, 4242);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	CHECK(view(&f).state == P25_FOLLOW_CONTROL, "unit call cannot interrupt hold");
++	mk_grant(b, P25_OP_GRP_V_GRANT, 0, 0x100C, 100, 333);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	CHECK(view(&f).state == P25_FOLLOW_VOICE && view(&f).tg == 100 &&
++	      view(&f).voice_hz == HZ_VA + 12500, "reply moves to a different voice frequency");
++	retune(&f);
++	unit_duid(&f, P25_DUID_LDU1);
++	unit_duid(&f, P25_DUID_TDU);
++	retune(&f);
++	p25_follow_hold(&f, 0);
++	mk_grant(b, P25_OP_GRP_V_GRANT, 0, 0x100B, 200, 222);
++	p25_follow_tsbk(&f, b, NAC, now_ms);
++	CHECK(!f.held_tg && view(&f).tg == 200 && view(&f).state == P25_FOLLOW_VOICE, "release restores all groups");
++	retune(&f);
++	p25_follow_hold(&f, 200);
++	p25_follow_end(&f);
++	p25_follow_begin(&f, &cfg, &fhooks, NULL, now_ms);
++	CHECK(!f.held_tg, "new session starts with normal reception");
++	p25_follow_end(&f);
++}
++
+ static void testGrantRecovery(void)
+ {
+@@ -801,4 +859,6 @@ static void testFollowHand(void)
+ 	CHECK(v.state == P25_FOLLOW_VOICE && v.unit_call && v.dst == OUR_UNIT && v.src == 4242 && ntunes == n + 9 &&
+ 	      tunes[n + 8].what == P25_FOLLOW_TUNE_UNIT && tunes[n + 8].id == OUR_UNIT, "unit call to us");
++	p25_follow_hold(&f, OUR_UNIT);
++	CHECK(!f.held_tg, "no manual hold on unit calls");
+ 	retune(&f);
+ 	unit_duid(&f, P25_DUID_LDU1);
+@@ -2024,4 +2084,5 @@ int main(void)
+ 	testMotorolaPatch();
+ 	testFollowHand();
++	testManualHold();
+ 	testGrantRecovery();
+ 	testFollowZeroAny();
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 6a4af16..a7fc8a1 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -9400,4 +9400,28 @@ static void test_p25_trunk_scan(void)
+ 	run(RADIO_SCAN_P25T_ACQ_MS + RADIO_SCAN_P25T_DWELL_MS);
+ 	CHECK(sm.view.channel_number == 3 && sm.view.scan_phase == SCAN_PH_HOLD && sm.view.scan == SCAN_ZONE);
++	// A long 9 holds only the grant the user saw, including through a gap longer than the scan delay.
++	radio_req_t hold = { .type = RREQ_P25_HOLD, .arg = 201, .arg2 = 6 };
++	radio_sm_request(&sm, &hold, now);
++	run(200);
++	CHECK(!v->held_tg);
++	hold.arg2 = 3;
++	radio_sm_request(&sm, &hold, now);
++	run(200);
++	CHECK(v->held_tg == 201 && sm.view.scan_phase == SCAN_PH_PAUSED && hw.rx_hz == TS_VOICE);
++	p25_engine_tx_stop(&far_eng);
++	site.grant_tg = 0;
++	run(RADIO_SCAN_DELAY_MS + 4200);
++	CHECK(!far_tx && sm.view.channel_number == 3 && sm.view.scan == SCAN_ZONE && sm.view.scan_phase == SCAN_PH_PAUSED);
++	CHECK(v->held_tg == 201 && v->trunk == RADIO_P25_TRUNK_CONTROL && hw.rx_hz == TS_CC1);
++	far_begin(TS_NAC, 1002, false, 201);
++	site.grant_tg = 201;
++	CHECK(p25_engine_tx_prepare(&far_eng) && p25_engine_tx_go(&far_eng));
++	far_tx = true;
++	run(1600);
++	CHECK(v->held_tg == 201 && sm.view.scan_phase == SCAN_PH_PAUSED && (v->flags & RADIO_P25_PLAYED));
++	hold.arg = 0;
++	radio_sm_request(&sm, &hold, now);
++	run(300);
++	CHECK(!v->held_tg && sm.view.scan_phase == SCAN_PH_HOLD && sm.view.scan == SCAN_ZONE);
+ 	// The call ends: back on the control channel, the scan's resume wait, then it goes on to site B
+ 	p25_engine_tx_stop(&far_eng);
+@@ -9431,4 +9455,25 @@ static void test_p25_trunk_scan(void)
+ 	CHECK(sm.view.scan == SCAN_OFF && sm.view.zone_pos == 0 && sm.view.channel_number == 1);
+ 
++	// Even between replies PTT must respect this channel's RX-only flag, never key the scan origin.
++	req(RREQ_SCAN, RSCAN_ZONE);
++	for (int i = 0; i < 400 && !(sm.view.channel_number == 3 && v->trunk == RADIO_P25_TRUNK_CONTROL); i++)
++		run(RADIO_POLL_MS);
++	site.grant_tg = 201;
++	for (int i = 0; i < 100 && v->trunk != RADIO_P25_TRUNK_VOICE; i++)
++		run(RADIO_POLL_MS);
++	hold.arg = 201;
++	radio_sm_request(&sm, &hold, now);
++	site.grant_tg = 0;
++	run(3500);
++	CHECK(v->held_tg == 201 && sm.view.scan_phase == SCAN_PH_PAUSED && v->trunk == RADIO_P25_TRUNK_CONTROL);
++	int keyed = hw.tx_calls;
++	req(RREQ_PTT, 1);
++	CHECK(sm.view.scan == SCAN_OFF && sm.view.channel_number == 3 && sm.view.tx_deny == TXDENY_RX_ONLY);
++	CHECK(hw.tx_calls == keyed && !hw.keyed);
++	req(RREQ_PTT, 0);
++	req(RREQ_ZONE_POS, 0);
++	run(200);
++	CHECK(!v->held_tg && sm.view.channel_number == 1);
++
+ 	far_stop();
+ 	site.on = false;
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index db237d1..b0fc4c2 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1715,4 +1715,14 @@ void radio_req_channel_step(int8_t dir)
+ 	load_channel();
+ }
++#if CONFIG_P25_TRUNK
++void radio_req_p25_hold(uint16_t channel, uint16_t tg)
++{
++	if (channel == view.channel_number) {
++		view.p25.held_tg = tg;
++		changed();
++	}
++}
++#endif
++
+ void radio_req_zone_pos(uint16_t pos) { retune(); view.vfo = false; view.zone_pos = pos; load_channel(); }
+ void radio_req_zone(uint16_t index) { retune(); view.zone_index = index; view.zone_pos = 0; load_channel(); }
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 274b2b4..d02b828 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -185,4 +185,12 @@ static const flow_t flows[] = {
+ 	{ "P25 dual watch: A in P25", "dlmode:p25", "quick 7", "dual=1 sel=A shows=P25 hides=No_tone hides=12.5k", 2, false },
+ #if CONFIG_P25_TRUNK
++	{ "P25T hold on the followed group", "dlmode:p25 p25t:3,65001,451012500,452012500,0B4",
++	  "long:9", "screen=home shows=HOLD_TG_65001 shows=NAC_0B4", 1, false },
++	{ "P25T hold stays visible between calls", "dlmode:p25 p25t:3,201 long:9",
++	  "p25t:2,0,451012500,0,0B4", "screen=home shows=HOLD_TG_201", 0, false },
++	{ "P25T release from the control channel", "dlmode:p25 p25t:3,201 long:9 p25t:2",
++	  "long:9", "screen=home hides=HOLD_TG shows=Control_channel", 1, false },
++	{ "P25T idle has no active talkgroup", "dlmode:p25 p25t:2,201",
++	  "long:9", "toast=No_active_TG hides=HOLD_TG", 1, false },
+ 	{ "P25 hunt hides the old NAC", "dlmode:p25 p25t:2,201,451012500,0,A27", "p25t:1,201,451025000,0,A27",
+ 	  "screen=home shows=CC_451.025 shows=NAC_--- hides=A27 hides=451.0125", 0, false },

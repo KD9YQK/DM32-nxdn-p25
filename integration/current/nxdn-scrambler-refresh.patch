@@ -1,0 +1,142 @@
+diff --git a/core/nxdn/nxdn.h b/core/nxdn/nxdn.h
+--- a/core/nxdn/nxdn.h
++++ b/core/nxdn/nxdn.h
+@@ -247,6 +247,7 @@
+ 	nxdn_call_stats_t stats;
+ #if CONFIG_NXDN_SCRAMBLER
+ 	uint16_t scramble_key;	// the seed of this call; 0 means unavailable
++	volatile bool scramble_recheck;	// keyring changed; re-evaluate before the next voice frame
+ 	int8_t scramble_part;	// previous conventional voice frame's checked SACCH position, -1 if unknown
+ #endif
+ #if CONFIG_AIR_AES
+diff --git a/core/nxdn/nxdn_call.c b/core/nxdn/nxdn_call.c
+--- a/core/nxdn/nxdn_call.c
++++ b/core/nxdn/nxdn_call.c
+@@ -270,6 +270,14 @@
+ 	uint8_t part = NXDN_SR_PART(f->sacch[0]);
+ 
+ 	c->stats.frames++;
++#if CONFIG_NXDN_SCRAMBLER
++	// Recheck here: a call waiting for its key cannot reach the voice callback.
++	if (c->scramble_recheck) {
++		c->scramble_recheck = false;
++		if (c->active && c->call.have_vcall && c->call.vcall.cipher == NXDN_CIPHER_SCRAMBLE && c->sink->update)
++			c->sink->update(&c->call, c->ctx);
++	}
++#endif
+ 	if (f->lich == NXDN_RTCH2_VOICE) {
+ 		type_d_frame(c, f, part);
+ 		return;
+diff --git a/core/nxdn/nxdn_engine.c b/core/nxdn/nxdn_engine.c
+--- a/core/nxdn/nxdn_engine.c
++++ b/core/nxdn/nxdn_engine.c
+@@ -62,9 +62,7 @@
+ 	bool readable = clear(c);
+ #if CONFIG_NXDN_SCRAMBLER
+ 	if (c->have_vcall && c->vcall.cipher == NXDN_CIPHER_SCRAMBLE && !c->iv) {
+-		if (start || !e->view.rx.have_vcall || c->vcall.cipher != e->view.rx.vcall.cipher ||
+-		    c->vcall.key_id != e->view.rx.vcall.key_id)
+-			e->rx.scramble_key = scramble_key(e, c->vcall.key_id);
++		e->rx.scramble_key = scramble_key(e, c->vcall.key_id);
+ 		readable = e->rx.scramble_key != 0;
+ 	} else
+ 		e->rx.scramble_key = 0;
+diff --git a/core/radio/radio_nxdn.c b/core/radio/radio_nxdn.c
+--- a/core/radio/radio_nxdn.c
++++ b/core/radio/radio_nxdn.c
+@@ -763,6 +763,13 @@
+ #if CONFIG_AIR_AES
+ 	n->tx_aes_ready = eng != NULL && eng->cfg.aes_tx && eng->cfg.aes_key != NULL;
+ #endif
++#if CONFIG_NXDN_SCRAMBLER
++	n->tx_scramble_ready = eng != NULL && eng->cfg.scramble_tx && !eng->cfg.trunk &&
++#if CONFIG_AIR_AES
++			       !eng->cfg.aes_tx &&
++#endif
++			       v_key(eng->cfg.scramble_kid, NULL) != 0;
++#endif
+ 	n->own_id = s.unit_id != 0 ? s.unit_id : nxdn_radio_unit_id();
+ 	n->talk = s.tx_dst;
+ 	n->fit = (uint16_t)radio_nxdn_fit(s.rate9600);
+@@ -789,8 +796,10 @@
+ 		n.tx = AIR_TX_IDLE;
+ 	} else {
+ #if CONFIG_NXDN_SCRAMBLER
+-		if (scramble_keys[scramble_slot].serial != codeplug_kv_serial())
++		if (scramble_keys[scramble_slot].serial != codeplug_kv_serial()) {
+ 			scramble_refresh();
++			eng->rx.scramble_recheck = true;
++		}
+ #endif
+ 		nxdn_engine_view(eng, &ev);
+ 		count(&ev);
+diff --git a/core/radio/radio_nxdn.h b/core/radio/radio_nxdn.h
+--- a/core/radio/radio_nxdn.h
++++ b/core/radio/radio_nxdn.h
+@@ -51,6 +51,7 @@
+ 	uint8_t flags;		// RADIO_NXDN_*
+ 	uint8_t tx;		// air_tx_state_t of the engine
+ 	bool tx_aes_ready;	// an active AES voice configuration has its key
++	bool tx_scramble_ready;	// conventional scrambler TX has an installed key
+ 	uint8_t ran;		// the RAN of the call heard
+ 	uint8_t rx_ran;		// the settings' (0: any)
+ 	uint8_t tx_ran;
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -721,7 +721,7 @@
+ #endif
+ #if CONFIG_NXDN
+ 	case RADIO_MODE_NXDN:
+-		return (v->nxdn.flags & RADIO_NXDN_ON) && v->nxdn.tx_aes_ready &&
++		return (v->nxdn.flags & RADIO_NXDN_ON) && (v->nxdn.tx_aes_ready || v->nxdn.tx_scramble_ready) &&
+ 		       (v->state != RS_TX || v->nxdn.tx == AIR_TX_ON || v->nxdn.tx == AIR_TX_ENDING);
+ #endif
+ 	default:
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -11097,6 +11097,7 @@
+ #if CONFIG_NXDN_SCRAMBLER
+ 	const uint8_t key4[] = { CODEPLUG_SYSTEM_NONE, NXDN_CIPHER_SCRAMBLE, 4, 0, 0, 0x34, 0x12 };
+ 	const uint8_t key7[] = { CODEPLUG_SYSTEM_NONE, NXDN_CIPHER_SCRAMBLE, 7, 0, 0, 0x10, 0x32 };
++	const uint8_t key8[] = { CODEPLUG_SYSTEM_NONE, NXDN_CIPHER_SCRAMBLE, 8, 0, 0, 0x2B, 0x1A };
+ 	kv_t3_clear();
+ 	kv_t3_set(CODEPLUG_KEY_TRAFFIC, key4, sizeof key4);
+ 	kv_t3_set(CODEPLUG_KEY_TRAFFIC + 1, key7, sizeof key7);
+@@ -11119,6 +11120,18 @@
+ 		char buf[1400];
+ 		nxdn_view_text(buf, sizeof buf);
+ 		CHECK(strstr(buf, "nxdn.rx_cipher=1\n") && strstr(buf, "nxdn.rx_key_id=7\n"));
++		CHECK(sm.view.nxdn.tx_scramble_ready && !sm.view.nxdn.tx_aes_ready);
++		// The channel stays tuned while the keyring changes during a call.
++		kv_t3_clear();
++		run(450);
++		CHECK(!sm.view.nxdn.tx_scramble_ready);
++		CHECK((sm.view.nxdn.flags & (RADIO_NXDN_ENC | RADIO_NXDN_PLAYED)) == RADIO_NXDN_ENC);
++		kv_t3_set(CODEPLUG_KEY_TRAFFIC, key4, sizeof key4);
++		run(450);
++		CHECK((sm.view.nxdn.flags & (RADIO_NXDN_ENC | RADIO_NXDN_PLAYED)) == RADIO_NXDN_ENC);
++		kv_t3_set(CODEPLUG_KEY_TRAFFIC + 1, key7, sizeof key7);
++		run(450);
++		CHECK((sm.view.nxdn.flags & (RADIO_NXDN_ENC | RADIO_NXDN_PLAYED)) == (RADIO_NXDN_ENC | RADIO_NXDN_PLAYED));
+ 		nxdn_engine_tx_stop(&nfar);
+ 		run(550);
+ #if CONFIG_DMR_REPLAY
+@@ -11132,8 +11145,16 @@
+ 		CHECK((sm.view.nxdn.flags & (RADIO_NXDN_ENC | RADIO_NXDN_PLAYED)) == RADIO_NXDN_ENC);
+ 		nxdn_view_text(buf, sizeof buf);
+ 		CHECK(strstr(buf, "nxdn.rx_cipher=1\n") && strstr(buf, "nxdn.rx_key_id=8\n"));
++		// A call that started without the key must also recover in place.
++		kv_t3_set(CODEPLUG_KEY_TRAFFIC + 2, key8, sizeof key8);
++		run(450);
++		CHECK((sm.view.nxdn.flags & (RADIO_NXDN_ENC | RADIO_NXDN_PLAYED)) == (RADIO_NXDN_ENC | RADIO_NXDN_PLAYED));
+ 		nxdn_engine_tx_stop(&nfar);
+ 		run(550);
++		kv_t3_clear();
++		kv_t3_set(CODEPLUG_KEY_TRAFFIC, key4, sizeof key4);
++		kv_t3_set(CODEPLUG_KEY_TRAFFIC + 1, key7, sizeof key7);
++		run(100);
+ 		nfar_scramble_tx = false;
+ 		nfar_begin(rate != 0, 1, 2001, false, 20);
+ 		req(RREQ_PTT, 1);

@@ -1,0 +1,1312 @@
+diff --git a/Makefile b/Makefile
+index 11abc8a..aade8e7 100644
+--- a/Makefile
++++ b/Makefile
+@@ -399,7 +399,8 @@ $(shell python3 tools/gen_about.py AUTHORS platform/$(PLATFORM)/THIRD_PARTY $(BU
+ # (tr_keys.h, rewritten only when a key changed: the dependency files rebuild those); i18n.o is rebuilt when the tables
+ # changed. A failure stops the build: the old tables would link without a word
+ I18N_OMIT := $(if $(filter y,$(CONFIG_MONITOR_SCAN)),,--without-monitor-scan) \
+-             $(if $(filter y,$(CONFIG_CW)),,--without-cw)
++             $(if $(filter y,$(CONFIG_CW)),,--without-cw) \
++             $(if $(filter y,$(CONFIG_CALLER_DETAILS)),,--without-caller-details)
+ I18N_GEN := $(shell python3 tools/i18n.py --gen $(BUILD)/gen/lang_tables.h $(I18N_OMIT) || echo i18n-failed)
+ ifneq ($(filter i18n-failed,$(I18N_GEN)),)
+ $(error tools/i18n.py --gen failed (above))
+diff --git a/config/features.mk b/config/features.mk
+index 08704be..75c044f 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -230,6 +230,10 @@ CONFIG_P25_GPS ?= n
+ # The caller's name in a P25 call's low speed data (docs/spec/p25.md 4.2): read from the manufacturer-specific message
+ # some radios repeat there, and shown on the call line; ours sent the same way where the channel asks. Needs P25
+ CONFIG_P25_ALIAS ?= n
++# Tools > Caller details (docs/spec/ui.md 10): the last station heard in any mode, kept after its call ends, with what
++# it sent: name or call sign, where its call went, its text, and its position, distance and movement where the
++# build reads them (DMR GPS Info, and P25_GPS, P25_ALIAS, YSF_GPS, M17_GPS, DSTAR_GPS)
++CONFIG_CALLER_DETAILS ?= n
+ # the contact editor: a new contact from Find, a call's actions or a typed number, its name, ID, type and timeslot
+ # (docs/spec/ui.md 2.4): with the channel editor (its text entry) and DMR
+ CONFIG_CONTACT_EDIT ?= $(if $(and $(filter y,$(CONFIG_CHANNEL_EDIT)),$(filter y,$(CONFIG_DMR))),y,n)
+@@ -405,7 +409,7 @@ FEATURES += P25_ADP
+ # The panel's width in pixels: the display class the board's board.toml names (hardware.gallery = "160x128", the width
+ # first). Empty when it names none, which counts as a narrow panel
+ PANEL_W := $(shell sed -n 's/^gallery = "\([0-9][0-9]*\)x.*/\1/p' boards/$(BOARD)/board.toml 2>/dev/null)
+-FEATURES += SIG_TONES TALKAROUND P25_GPS P25_ALIAS
++FEATURES += SIG_TONES TALKAROUND P25_GPS P25_ALIAS CALLER_DETAILS
+ # M17 receive through the high-fidelity Codec 2 decoder (core/codec2/codec2_hifi_3200_dec.c, docs/spec/m17.md 6): the
+ # reference decoder's steps in integers, close to its output, instead of the smaller and faster fixed-point spectral
+ # synthesis of core/codec2/codec2_fixed_3200.c. About 18 KB more flash and 11 KB more of the codec's arena (lookup
+diff --git a/core/config.h b/core/config.h
+index 36b527c..46e21cf 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -269,6 +269,10 @@
+ #ifndef CONFIG_P25_ALIAS
+ #define CONFIG_P25_ALIAS		0
+ #endif
++// Tools > Caller details (docs/spec/ui.md 10): the last station heard in any mode, kept after its call
++#ifndef CONFIG_CALLER_DETAILS
++#define CONFIG_CALLER_DETAILS		0
++#endif
+ #ifndef CONFIG_ZONE_EDIT
+ #define CONFIG_ZONE_EDIT		CONFIG_CHANNEL_EDIT
+ #endif
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index cf781ad..716def5 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -1222,7 +1222,7 @@ msgctxt "APRS_EMPTY_NOTHING_HEARD"
+ msgid "Nothing heard yet"
+ msgstr "Aún nada oído"
+ 
+-#: core/ui/ui_aprs.c core/ui/ui_dstar.c core/ui/ui_menus.c
++#: core/ui/ui_aprs.c core/ui/ui_caller.c core/ui/ui_dstar.c core/ui/ui_menus.c
+ msgctxt "WORD_MESSAGE"
+ msgid "Message"
+ msgstr "Mensaje"
+@@ -1252,7 +1252,7 @@ msgctxt "APRS_LABEL_POSITION_AGE"
+ msgid "{Position age|Pos age}"
+ msgstr "{Edad posición|Edad pos}"
+ 
+-#: core/ui/ui_aprs.c core/ui/ui_gps.c
++#: core/ui/ui_aprs.c core/ui/ui_caller.c core/ui/ui_gps.c
+ msgctxt "LABEL_SPEED"
+ msgid "Speed"
+ msgstr "Velocidad"
+@@ -1277,6 +1277,76 @@ msgctxt "HINT_OK_CHOOSE_BACK"
+ msgid "OK choose  Back"
+ msgstr "OK elegir  Atrás"
+ 
++#: core/ui/ui_caller.c
++msgctxt "CALLER_BODY_NONE"
++msgid "No caller heard yet. A call in any mode shows here."
++msgstr "Aún no se ha oído a nadie. Aquí aparece una llamada de cualquier modo."
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_STATION"
++msgid "Station"
++msgstr "Estación"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_MODE"
++msgid "Mode"
++msgstr "Modo"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_TO"
++msgid "To"
++msgstr "Para"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_HEARD"
++msgid "Heard"
++msgstr "Oídas"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_TEXT_AGE"
++msgid "Text age"
++msgstr "Antig. texto"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_LAT"
++msgid "Latitude"
++msgstr "Latitud"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_LON"
++msgid "Longitude"
++msgstr "Longitud"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_POSITION_AGE"
++msgid "Position age"
++msgstr "Antig. posición"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_DISTANCE"
++msgid "Distance"
++msgstr "Distancia"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_ALTITUDE"
++msgid "Altitude"
++msgstr "Altitud"
++
++#: core/ui/ui_caller.c core/ui/ui_menus.c
++msgctxt "CALLER_TITLE"
++msgid "Caller details"
++msgstr "Datos del llamante"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_HINT"
++msgid "OK text  Back"
++msgstr "OK texto  Atrás"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_NO_TEXT"
++msgid "No text received"
++msgstr "Sin texto recibido"
++
+ #: core/ui/ui_dstar.c
+ msgctxt "DSTAR_RX_FROM"
+ msgid "Station"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 774e243..aea6f86 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -1222,7 +1222,7 @@ msgctxt "APRS_EMPTY_NOTHING_HEARD"
+ msgid "Nothing heard yet"
+ msgstr "Rien entendu"
+ 
+-#: core/ui/ui_aprs.c core/ui/ui_dstar.c core/ui/ui_menus.c
++#: core/ui/ui_aprs.c core/ui/ui_caller.c core/ui/ui_dstar.c core/ui/ui_menus.c
+ msgctxt "WORD_MESSAGE"
+ msgid "Message"
+ msgstr "Message"
+@@ -1252,7 +1252,7 @@ msgctxt "APRS_LABEL_POSITION_AGE"
+ msgid "{Position age|Pos age}"
+ msgstr "{Âge position|Âge pos}"
+ 
+-#: core/ui/ui_aprs.c core/ui/ui_gps.c
++#: core/ui/ui_aprs.c core/ui/ui_caller.c core/ui/ui_gps.c
+ msgctxt "LABEL_SPEED"
+ msgid "Speed"
+ msgstr "Vitesse"
+@@ -1277,6 +1277,76 @@ msgctxt "HINT_OK_CHOOSE_BACK"
+ msgid "OK choose  Back"
+ msgstr "OK choisir  Retour"
+ 
++#: core/ui/ui_caller.c
++msgctxt "CALLER_BODY_NONE"
++msgid "No caller heard yet. A call in any mode shows here."
++msgstr "Aucun appelant entendu. Un appel dans n'importe quel mode s'affiche ici."
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_STATION"
++msgid "Station"
++msgstr "Station"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_MODE"
++msgid "Mode"
++msgstr "Mode"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_TO"
++msgid "To"
++msgstr "À"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_HEARD"
++msgid "Heard"
++msgstr "Entendu"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_TEXT_AGE"
++msgid "Text age"
++msgstr "Âge du texte"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_LAT"
++msgid "Latitude"
++msgstr "Latitude"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_LON"
++msgid "Longitude"
++msgstr "Longitude"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_POSITION_AGE"
++msgid "Position age"
++msgstr "Âge position"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_DISTANCE"
++msgid "Distance"
++msgstr "Distance"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_ALTITUDE"
++msgid "Altitude"
++msgstr "Altitude"
++
++#: core/ui/ui_caller.c core/ui/ui_menus.c
++msgctxt "CALLER_TITLE"
++msgid "Caller details"
++msgstr "Détails de l'appelant"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_HINT"
++msgid "OK text  Back"
++msgstr "OK texte  Retour"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_NO_TEXT"
++msgid "No text received"
++msgstr "Aucun texte reçu"
++
+ #: core/ui/ui_dstar.c
+ msgctxt "DSTAR_RX_FROM"
+ msgid "Station"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index d28f9a8..af7f690 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -1222,7 +1222,7 @@ msgctxt "APRS_EMPTY_NOTHING_HEARD"
+ msgid "Nothing heard yet"
+ msgstr "Ancora niente sentito"
+ 
+-#: core/ui/ui_aprs.c core/ui/ui_dstar.c core/ui/ui_menus.c
++#: core/ui/ui_aprs.c core/ui/ui_caller.c core/ui/ui_dstar.c core/ui/ui_menus.c
+ msgctxt "WORD_MESSAGE"
+ msgid "Message"
+ msgstr "Messaggio"
+@@ -1252,7 +1252,7 @@ msgctxt "APRS_LABEL_POSITION_AGE"
+ msgid "{Position age|Pos age}"
+ msgstr "{Età posizione|Età pos}"
+ 
+-#: core/ui/ui_aprs.c core/ui/ui_gps.c
++#: core/ui/ui_aprs.c core/ui/ui_caller.c core/ui/ui_gps.c
+ msgctxt "LABEL_SPEED"
+ msgid "Speed"
+ msgstr "Velocità"
+@@ -1277,6 +1277,76 @@ msgctxt "HINT_OK_CHOOSE_BACK"
+ msgid "OK choose  Back"
+ msgstr "OK scegli  Indietro"
+ 
++#: core/ui/ui_caller.c
++msgctxt "CALLER_BODY_NONE"
++msgid "No caller heard yet. A call in any mode shows here."
++msgstr "Nessun chiamante ancora. Qui appare una chiamata in qualsiasi modo."
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_STATION"
++msgid "Station"
++msgstr "Stazione"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_MODE"
++msgid "Mode"
++msgstr "Modo"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_TO"
++msgid "To"
++msgstr "A"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_HEARD"
++msgid "Heard"
++msgstr "Sentite"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_TEXT_AGE"
++msgid "Text age"
++msgstr "Età testo"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_LAT"
++msgid "Latitude"
++msgstr "Latitudine"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_LON"
++msgid "Longitude"
++msgstr "Longitudine"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_POSITION_AGE"
++msgid "Position age"
++msgstr "Età posizione"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_DISTANCE"
++msgid "Distance"
++msgstr "Distanza"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_ALTITUDE"
++msgid "Altitude"
++msgstr "Altitudine"
++
++#: core/ui/ui_caller.c core/ui/ui_menus.c
++msgctxt "CALLER_TITLE"
++msgid "Caller details"
++msgstr "Dettagli chiamante"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_HINT"
++msgid "OK text  Back"
++msgstr "OK testo  Indietro"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_NO_TEXT"
++msgid "No text received"
++msgstr "Nessun testo ricevuto"
++
+ #: core/ui/ui_dstar.c
+ msgctxt "DSTAR_RX_FROM"
+ msgid "Station"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 009b8e9..269b6a8 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -1224,7 +1224,7 @@ msgctxt "APRS_EMPTY_NOTHING_HEARD"
+ msgid "Nothing heard yet"
+ msgstr "尚未收到"
+ 
+-#: core/ui/ui_aprs.c core/ui/ui_dstar.c core/ui/ui_menus.c
++#: core/ui/ui_aprs.c core/ui/ui_caller.c core/ui/ui_dstar.c core/ui/ui_menus.c
+ msgctxt "WORD_MESSAGE"
+ msgid "Message"
+ msgstr "消息"
+@@ -1254,7 +1254,7 @@ msgctxt "APRS_LABEL_POSITION_AGE"
+ msgid "{Position age|Pos age}"
+ msgstr "{位置时间|位置时间}"
+ 
+-#: core/ui/ui_aprs.c core/ui/ui_gps.c
++#: core/ui/ui_aprs.c core/ui/ui_caller.c core/ui/ui_gps.c
+ msgctxt "LABEL_SPEED"
+ msgid "Speed"
+ msgstr "速度"
+@@ -1279,6 +1279,76 @@ msgctxt "HINT_OK_CHOOSE_BACK"
+ msgid "OK choose  Back"
+ msgstr "OK 选  返回"
+ 
++#: core/ui/ui_caller.c
++msgctxt "CALLER_BODY_NONE"
++msgid "No caller heard yet. A call in any mode shows here."
++msgstr "尚未收到呼叫。任何模式的呼叫会显示在此。"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_STATION"
++msgid "Station"
++msgstr "电台"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_MODE"
++msgid "Mode"
++msgstr "模式"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_TO"
++msgid "To"
++msgstr "至"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_HEARD"
++msgid "Heard"
++msgstr "收到"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_TEXT_AGE"
++msgid "Text age"
++msgstr "文本时间"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_LAT"
++msgid "Latitude"
++msgstr "纬度"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_LON"
++msgid "Longitude"
++msgstr "经度"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_POSITION_AGE"
++msgid "Position age"
++msgstr "位置时间"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_DISTANCE"
++msgid "Distance"
++msgstr "距离"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_ALTITUDE"
++msgid "Altitude"
++msgstr "海拔"
++
++#: core/ui/ui_caller.c core/ui/ui_menus.c
++msgctxt "CALLER_TITLE"
++msgid "Caller details"
++msgstr "呼叫方信息"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_HINT"
++msgid "OK text  Back"
++msgstr "OK 文本  返回"
++
++#: core/ui/ui_caller.c
++msgctxt "CALLER_NO_TEXT"
++msgid "No text received"
++msgstr "无接收文本"
++
+ #: core/ui/ui_dstar.c
+ msgctxt "DSTAR_RX_FROM"
+ msgid "Station"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 1138d1d..01e20ba 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2691,6 +2691,9 @@ void ui_app_init(void)
+ 	ui_dual_reset();
+ #endif
+ 	recent_n = 0;
++#if CONFIG_CALLER_DETAILS
++	ui_caller_reset();
++#endif
+ #if CONFIG_DMR
+ 	recent_seen_ms = 0;
+ 	recent_tx = false;
+@@ -3476,6 +3479,9 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ #if CONFIG_UI_KAWAII
+ 	ui_classic_recent_update(v, now);
+ #endif
++#if CONFIG_CALLER_DETAILS
++	ui_caller_update(v, now);
++#endif
+ #if CONFIG_YSF
+ 	ui_ysf_recent_update(v, now);
+ #endif
+diff --git a/core/ui/ui_caller.c b/core/ui/ui_caller.c
+new file mode 100644
+index 0000000..ae39fba
+--- /dev/null
++++ b/core/ui/ui_caller.c
+@@ -0,0 +1,409 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Tools > Caller details (docs/spec/ui.md 10, CONFIG_CALLER_DETAILS): the last station heard, in any mode, kept after
++// its call ends: who it was (call sign, name or ID), where its call went, the text it sent, where it was and how far
++// and which way, how it moved. Each mode gives what its format carries and what the build reads of it: DMR the ID,
++// contact or talker alias and the ETSI GPS Info; P25 the unit ID, the name its low speed data said (CONFIG_P25_ALIAS)
++// and its position (CONFIG_P25_GPS); NXDN the unit ID; YSF, M17 and D-STAR the call sign and, with their switches
++// (CONFIG_YSF_GPS, CONFIG_M17_GPS, CONFIG_DSTAR_GPS), the position; D-STAR its text. A row shows only what was said.
++#include "config.h"
++#if CONFIG_CALLER_DETAILS
++#include <string.h>
++#include "ui_nav.h"
++#include "ui_app.h"
++#include "fmt.h"
++#if CONFIG_DSTAR
++#include "ui_svc_dstar.h"
++#endif
++
++#define CALLER_TEXT_MAX	48
++#define CALLER_NONE	0xFFFFu		// speed_kmh, course, bearing: not said
++#define CALLER_NO_ALT	INT32_MIN	// alt_m: not said
++
++typedef struct {
++	bool have;
++	uint8_t mode;			// radio_mode_t
++	uint32_t id;			// DMR, P25, NXDN: the unit ID (0: none)
++	char call[CODEPLUG_NAME_LEN + 1];	// the call sign, else the name (talker alias, Soft ID, contact)
++	char to[CODEPLUG_NAME_LEN + 8];	// where the call went: "TG 91 World", "CQCQCQ", "ALL"
++	uint32_t heard_ms;
++	bool text_ok;
++	char text[CALLER_TEXT_MAX + 1];
++	uint32_t text_ms;
++	bool pos_ok, range;
++	int32_t lat, lon;		// 1e-7 degree
++	uint32_t pos_ms, dist_m;
++	uint16_t bearing;		// CALLER_NONE: the distance alone (no bearing said)
++	int32_t alt_m;			// CALLER_NO_ALT
++	uint16_t speed_kmh, course;	// CALLER_NONE
++} caller_t;
++
++static caller_t caller;
++
++// The station heard now: the same one again (mode and ID, or mode and call sign) keeps what it said before; another
++// starts afresh, so no field of one caller is shown with another's
++static void take(uint8_t mode, uint32_t id, const char *call, uint32_t now)
++{
++	bool same = caller.have && caller.mode == mode &&
++		    (id != 0 ? caller.id == id : call != NULL && !strcmp(caller.call, call));
++	if (!same) {
++		memset(&caller, 0, sizeof caller);
++		caller.have = true;
++		caller.mode = mode;
++		caller.id = id;
++		caller.bearing = CALLER_NONE;
++		caller.alt_m = CALLER_NO_ALT;
++		caller.speed_kmh = caller.course = CALLER_NONE;
++	}
++	if (call != NULL && call[0] != '\0')
++		str_copy(caller.call, sizeof caller.call, call);
++	caller.heard_ms = now;
++}
++
++#if CONFIG_DSTAR
++static void take_text(const char *text, uint32_t now)
++{
++	if (text == NULL || text[0] == '\0')
++		return;
++	if (!caller.text_ok || strcmp(caller.text, text) != 0) {
++		str_copy(caller.text, sizeof caller.text, text);
++		caller.text_ms = now;
++	}
++	caller.text_ok = true;
++}
++#endif
++
++#if CONFIG_DMR || CONFIG_P25_GPS || CONFIG_YSF_GPS || CONFIG_M17_GPS || CONFIG_DSTAR
++static void take_pos(int32_t lat, int32_t lon, uint32_t now)
++{
++	if (!caller.pos_ok || caller.lat != lat || caller.lon != lon)
++		caller.pos_ms = now;
++	caller.pos_ok = true;
++	caller.lat = lat;
++	caller.lon = lon;
++}
++
++// A position with how far and which way from us (range: our own position was known)
++static void take_place(int32_t lat, int32_t lon, bool range, uint32_t dist_m, uint16_t bearing, uint32_t now)
++{
++	take_pos(lat, lon, now);
++	caller.range = range;
++	caller.dist_m = dist_m;
++	caller.bearing = bearing;
++}
++#endif
++
++#if CONFIG_DMR || CONFIG_P25 || CONFIG_NXDN
++static void take_to_id(bool group, uint32_t dst, const char *name)
++{
++	sbuf_t b;
++	sb_init(&b, caller.to, sizeof caller.to);
++	if (group)
++		sb_str(&b, "TG ");
++	sb_u32(&b, dst, 1);
++	if (name != NULL && name[0] != '\0') {
++		sb_chr(&b, ' ');
++		sb_str(&b, name);
++	}
++}
++#endif
++
++#if CONFIG_DMR
++static void take_dmr(const radio_dmr_call_t *c, const char *alias, uint32_t now)
++{
++	take(RADIO_MODE_DMR, c->src, alias != NULL && alias[0] != '\0' ? alias : c->src_name, now);
++	take_to_id(c->group, c->dst, c->dst_name);
++	if (c->gps_valid)
++		take_place(c->gps_lat, c->gps_lon, c->gps_range, c->gps_dist_m, c->gps_bearing, now);
++}
++#endif
++
++#if CONFIG_YSF_GPS || CONFIG_M17_GPS || CONFIG_DSTAR_GPS
++// The YSF, M17 or D-STAR caller's position and movement (the mode view's pos), while its call is heard
++static void take_heard(const radio_heard_pos_t *p, uint32_t now)
++{
++	if (!p->valid)
++		return;
++	take_place(p->lat, p->lon, p->range, p->dist_m, p->bearing, now);
++	if (p->alt_m != RADIO_HEARD_NO_ALT)
++		caller.alt_m = p->alt_m;
++	if (p->speed_kmh != RADIO_HEARD_NONE) {
++		caller.speed_kmh = p->speed_kmh;
++		caller.course = p->course;
++	}
++}
++#endif
++
++void ui_caller_update(const radio_view_t *v, uint32_t now)
++{
++#if CONFIG_DMR
++	// DMR keeps its last call (dmr.last) when it ends: a new one, or the one heard now with its talker alias
++	static uint32_t dmr_seen_ms;
++	const radio_dmr_view_t *d = &v->dmr;
++	if (v->state == RS_RX && v->ch.mode == RADIO_MODE_DMR && d->state == RDMR_RX && d->call.src != 0 &&
++	    d->call.src != d->own_id) {
++		take_dmr(&d->call, d->alias, now);
++	} else if (d->last_ms != 0 && d->last_ms != dmr_seen_ms && d->last.src != 0 && d->last.src != d->own_id) {
++		take_dmr(&d->last, NULL, now);
++		caller.heard_ms = d->last_ms;
++	}
++	dmr_seen_ms = d->last_ms;
++#endif
++	if (v->state != RS_RX)
++		return;
++	switch (v->ch.mode) {
++#if CONFIG_P25
++	case RADIO_MODE_P25: {
++		if (!(v->p25.flags & RADIO_P25_RX) || v->p25.src == 0)
++			return;
++		const char *name = v->air_src_name;
++#if CONFIG_P25_ALIAS
++		if (v->p25.alias[0] != '\0')
++			name = v->p25.alias;
++#endif
++		take(RADIO_MODE_P25, v->p25.src, name, now);
++		take_to_id((v->p25.flags & RADIO_P25_UNIT) == 0, v->p25.dst, v->air_dst_name);
++#if CONFIG_P25_GPS
++		if (v->p25.pos_valid)
++			take_place(v->p25.pos_lat, v->p25.pos_lon, v->p25.pos_range, v->p25.pos_dist_m, v->p25.pos_bearing,
++				   now);
++#endif
++		break;
++	}
++#endif
++#if CONFIG_NXDN
++	case RADIO_MODE_NXDN:
++		if (!(v->nxdn.flags & RADIO_NXDN_RX) || v->nxdn.src == 0)
++			return;
++		take(RADIO_MODE_NXDN, v->nxdn.src, v->air_src_name, now);
++		take_to_id((v->nxdn.flags & RADIO_NXDN_UNIT) == 0, v->nxdn.dst, v->air_dst_name);
++		break;
++#endif
++#if CONFIG_YSF
++	case RADIO_MODE_YSF:
++		if (!(v->ysf.flags & RADIO_YSF_RX) || v->ysf.src[0] == '\0')
++			return;
++		take(RADIO_MODE_YSF, 0, v->ysf.src, now);
++		str_copy(caller.to, sizeof caller.to, v->ysf.dest);
++#if CONFIG_YSF_GPS
++		take_heard(&v->ysf.pos, now);
++#endif
++		break;
++#endif
++#if CONFIG_M17
++	case RADIO_MODE_M17:
++		if (!(v->m17.flags & RADIO_M17_RX) || v->m17.src[0] == '\0')
++			return;
++		take(RADIO_MODE_M17, 0, v->m17.src, now);
++		str_copy(caller.to, sizeof caller.to, v->m17.dst);
++#if CONFIG_M17_GPS
++		take_heard(&v->m17.pos, now);
++#endif
++		break;
++#endif
++#if CONFIG_DSTAR
++	case RADIO_MODE_DSTAR:
++		if (!v->dstar.rx || v->dstar.source[0] == '\0')
++			return;
++		take(RADIO_MODE_DSTAR, 0, v->dstar.source, now);
++		str_copy(caller.to, sizeof caller.to, v->dstar.destination);
++		take_text(v->dstar.message, now);
++#if CONFIG_DSTAR_GPS
++		take_heard(&v->dstar.pos, now);
++#endif
++		break;
++#endif
++	default:
++		break;
++	}
++}
++
++void ui_caller_reset(void)
++{
++	memset(&caller, 0, sizeof caller);
++}
++
++#if CONFIG_DSTAR
++// The D-STAR service keeps the last checked text and position of its last caller with their own times
++// (radio_dstar_received, the record Quick > D-STAR RX shows): what it holds for the station shown, or for a newer
++// D-STAR caller, comes in too
++static void take_dstar_received(void)
++{
++	ui_dstar_received_t r;
++	ui_svc_dstar_received(&r);
++	if (r.rx.source[0] == '\0')
++		return;
++	uint32_t newest = r.rx.has_message ? r.rx.message_ms : 0;
++	if (r.rx.has_position && r.rx.position_ms - newest < 0x80000000u)
++		newest = r.rx.position_ms;
++	bool same = caller.have && caller.mode == RADIO_MODE_DSTAR && !strcmp(caller.call, r.rx.source);
++	if (!same && caller.have && newest - caller.heard_ms >= 0x80000000u)
++		return;		// another station, heard before the one shown
++	if (!same) {
++		take(RADIO_MODE_DSTAR, 0, r.rx.source, newest);
++		caller.to[0] = '\0';
++	}
++	if (r.rx.has_message) {
++		take_text(r.rx.message, r.rx.message_ms);
++		caller.text_ms = r.rx.message_ms;
++	}
++	if (r.rx.has_position) {
++		bool moved = !caller.pos_ok || caller.lat != r.rx.lat_e7 || caller.lon != r.rx.lon_e7;
++		take_pos(r.rx.lat_e7, r.rx.lon_e7, r.rx.position_ms);
++		caller.pos_ms = r.rx.position_ms;
++		if (moved)
++			caller.bearing = CALLER_NONE;	// the service measures the distance only
++		caller.range = r.distance_valid;
++		caller.dist_m = r.distance_m;
++	}
++}
++#endif
++
++// --- The screen: a list of what was said, then the text on a page of its own ---
++
++enum { CR_STATION, CR_ID, CR_MODE, CR_TO, CR_HEARD, CR_TEXT, CR_TEXT_AGE, CR_LAT, CR_LON, CR_POS_AGE, CR_DISTANCE,
++       CR_SPEED, CR_ALT, CR_COUNT };
++
++static uint8_t rows[CR_COUNT], row_n;
++static uint16_t text_first, text_max;
++
++static bool row_shown(uint8_t r)
++{
++	switch (r) {
++	case CR_STATION: case CR_MODE: case CR_HEARD: return true;
++	case CR_ID: return caller.id != 0 && caller.call[0] != '\0';
++	case CR_TO: return caller.to[0] != '\0';
++	case CR_TEXT: case CR_TEXT_AGE: return caller.text_ok;
++	case CR_LAT: case CR_LON: case CR_POS_AGE: return caller.pos_ok;
++	case CR_DISTANCE: return caller.pos_ok && caller.range;
++	case CR_SPEED: return caller.speed_kmh != CALLER_NONE;
++	case CR_ALT: return caller.alt_m != CALLER_NO_ALT;
++	default: return false;
++	}
++}
++
++static uint16_t caller_count(void)
++{
++#if CONFIG_DSTAR
++	take_dstar_received();
++#endif
++	row_n = 0;
++	if (!caller.have)
++		return 0;
++	for (uint8_t r = 0; r < CR_COUNT; r++)
++		if (row_shown(r))
++			rows[row_n++] = r;
++	return row_n;
++}
++
++static const char *caller_body(void)
++{
++	return caller.have ? NULL : TR(CALLER_BODY_NONE, "No caller heard yet. A call in any mode shows here.");
++}
++
++static void caller_item(uint16_t i, ui_item_t *it)
++{
++	static const tr_id_t names[CR_COUNT] = {
++		[CR_STATION] = TRN(CALLER_STATION, "Station"), [CR_ID] = TRX(CALLER_ID, "ID"),
++		[CR_MODE] = TRN(CALLER_MODE, "Mode"), [CR_TO] = TRN(CALLER_TO, "To"),
++		[CR_HEARD] = TRN(CALLER_HEARD, "Heard"), [CR_TEXT] = TRN(WORD_MESSAGE, "Message"),
++		[CR_TEXT_AGE] = TRN(CALLER_TEXT_AGE, "Text age"), [CR_LAT] = TRN(CALLER_LAT, "Latitude"),
++		[CR_LON] = TRN(CALLER_LON, "Longitude"), [CR_POS_AGE] = TRN(CALLER_POSITION_AGE, "Position age"),
++		[CR_DISTANCE] = TRN(CALLER_DISTANCE, "Distance"), [CR_SPEED] = TRN(LABEL_SPEED, "Speed"),
++		[CR_ALT] = TRN(CALLER_ALTITUDE, "Altitude"),
++	};
++	if (i >= row_n)
++		return;
++	uint8_t r = rows[i];
++	str_copy(it->label, sizeof it->label, tr(names[r]));
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	switch (r) {
++	case CR_STATION:
++		if (caller.call[0] != '\0')
++			sb_str(&b, caller.call);
++		else
++			sb_u32(&b, caller.id, 1);
++		break;
++	case CR_ID: sb_u32(&b, caller.id, 1); break;
++	case CR_MODE: sb_str(&b, ui_mode_name(caller.mode)); break;
++	case CR_TO: sb_str(&b, caller.to); break;
++	case CR_HEARD: sb_age_long(&b, ui_st.now_ms - caller.heard_ms); break;
++	case CR_TEXT: sb_str(&b, caller.text); break;
++	case CR_TEXT_AGE: sb_age_long(&b, ui_st.now_ms - caller.text_ms); break;
++	case CR_LAT: sb_degrees(&b, caller.lat); break;
++	case CR_LON: sb_degrees(&b, caller.lon); break;
++	case CR_POS_AGE: sb_age_long(&b, ui_st.now_ms - caller.pos_ms); break;
++	case CR_DISTANCE:
++		sb_range(&b, caller.dist_m, caller.bearing != CALLER_NONE ? caller.bearing : 0);
++		if (caller.bearing == CALLER_NONE) {	// the distance alone: the compass point off
++			char *sp = strrchr(it->value, ' ');
++			if (sp != NULL)
++				*sp = '\0';
++		}
++		break;
++	case CR_SPEED:
++		sb_u32(&b, caller.speed_kmh, 1);
++		sb_str(&b, " km/h");
++		if (caller.speed_kmh != 0 && caller.course != CALLER_NONE) {
++			sb_chr(&b, ' ');
++			sb_compass(&b, caller.course);
++		}
++		break;
++	case CR_ALT:
++		sb_i32(&b, caller.alt_m);
++		sb_str(&b, " m");
++		break;
++	default: break;
++	}
++	if (r != CR_TEXT)
++		it->flags |= UI_ITEM_DIM;
++}
++
++static void caller_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	if (i < row_n && rows[i] == CR_TEXT)
++		ui_push(SCR_CALLER_TEXT, 0);	// the whole text, a page that scrolls
++}
++
++const ui_scr_def_t ui_caller_screen = {
++	.name = "caller", .flags = SF_LIST | SF_FIELD, .prefix = TRN(CALLER_TITLE, "Caller details"),
++	.hint = TRN(CALLER_HINT, "OK text  Back"), .count = caller_count, .item = caller_item, .select = caller_select,
++	.body = caller_body,
++};
++
++static void text_draw(void)
++{
++	char title[CODEPLUG_NAME_LEN + 1];
++	str_copy(title, sizeof title, caller.call[0] != '\0' ? caller.call : ui_mode_name(caller.mode));
++	text_max = (uint16_t)ui_draw_text_page(ui_view(), &ui_st, title,
++		caller.text_ok ? caller.text : TR(CALLER_NO_TEXT, "No text received"), &text_first, false);
++}
++
++static bool text_key(const input_event_t *ev)
++{
++	int step = 0;
++	if (ev->action == ACT_ENC_STEP && ev->gesture != GESTURE_UP) {
++		step = ev->value;
++	} else if (ev->gesture == GESTURE_PRESS || ev->gesture == GESTURE_LONG || ev->gesture == GESTURE_REPEAT) {
++		if (ev->action == ACT_NAV_UP) step = -1;
++		if (ev->action == ACT_NAV_DOWN) step = 1;
++	}
++	if (step == 0)
++		return false;
++	int next = (int)text_first + step;
++	text_first = (uint16_t)(next < 0 ? 0 : next > text_max ? text_max : next);
++	ui_dirty();
++	return true;
++}
++
++static void text_enter(void)
++{
++	text_first = text_max = 0;
++}
++
++const ui_scr_def_t ui_caller_text_screen = {
++	.name = "caller-text", .flags = 0, .draw = text_draw, .key = text_key, .enter = text_enter,
++};
++#endif
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 25641d4..6ffcf74 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -7958,7 +7958,7 @@ static bool mixed_rx_start(void)
+ // Internal tool IDs stay independent of the shortcuts assigned to visible rows.
+ enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_BATTERY, T_ZONE_OFFER,
+        T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW,
+-       T_SATELLITE, T_NXDN_CHMAP, T_FREQ_COPY, T_DTMF, T_COUNT };
++       T_SATELLITE, T_NXDN_CHMAP, T_FREQ_COPY, T_DTMF, T_CALLER, T_COUNT };
+ 
+ // Defined with the generic settings groups below; appended to Tools so every existing tool keeps its number
+ #if CONFIG_SCAN && CONFIG_UI_SETTINGS
+@@ -7971,6 +7971,8 @@ static bool tool_shown(uint16_t i)
+ {
+ 	if (i == T_DTMF)
+ 		return CONFIG_DTMF_MEMORY && CONFIG_DTMF && ui_view()->ch.mode == RADIO_MODE_FM;
++	if (i == T_CALLER)
++		return CONFIG_CALLER_DETAILS;
+ 	if (i == T_NXDN_CHMAP) {
+ #if UI_CHMAP
+ 		return ui_view()->ch.mode == RADIO_MODE_NXDN;	// on an NXDN channel or VFO
+@@ -8063,6 +8065,9 @@ static void tools_item(uint16_t row, ui_item_t *it)
+ #endif
+ #if CONFIG_DTMF_MEMORY && CONFIG_DTMF
+ 		[T_DTMF] = TRX(TOOLS_DTMF, "DTMF"),
++#if CONFIG_CALLER_DETAILS
++		[T_CALLER] = TRN(CALLER_TITLE, "Caller details"),
++#endif
+ #endif
+ #if CONFIG_CW
+ 		[T_CW] = TRN(MORSE_TOOL_TITLE, "Morse"),
+@@ -8167,6 +8172,11 @@ static void tools_select(uint16_t row, bool hold)
+ 		ui_push(SCR_DTMF_MEMORY, 0);
+ 		return;
+ #endif
++#if CONFIG_CALLER_DETAILS
++	case T_CALLER:
++		ui_push(SCR_CALLER, 0);
++		return;
++#endif
+ #if UI_CHMAP
+ 	case T_NXDN_CHMAP:
+ 		ui_push(SCR_NXDN_CHMAP, 0);
+@@ -11288,6 +11298,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #if CONFIG_DSTAR
+ 	[SCR_DSTAR_RX] = &ui_dstar_received_screen, [SCR_DSTAR_MESSAGE] = &ui_dstar_message_screen,
+ #endif
++#if CONFIG_CALLER_DETAILS
++	[SCR_CALLER] = &ui_caller_screen, [SCR_CALLER_TEXT] = &ui_caller_text_screen,
++#endif
+ #if CONFIG_YSF
+ 	[SCR_YSF_WX] = &wx_screen,
+ #endif
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index c39a946..a1d3459 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -90,6 +90,9 @@ typedef enum {
+ #endif
+ #if CONFIG_DTMF_MEMORY && CONFIG_DTMF
+ 	SCR_DTMF_MEMORY,
++#endif
++#if CONFIG_CALLER_DETAILS
++	SCR_CALLER, SCR_CALLER_TEXT,	// Tools > Caller details (ui_caller.c): the last station heard, any mode; its text
+ #endif
+ 	SCR_COUNT
+ } ui_scr_t;
+@@ -173,6 +176,12 @@ const radio_view_t *ui_view(void);
+ #if CONFIG_DSTAR
+ extern const ui_scr_def_t ui_dstar_received_screen, ui_dstar_message_screen;
+ #endif
++#if CONFIG_CALLER_DETAILS
++extern const ui_scr_def_t ui_caller_screen, ui_caller_text_screen;
++// Caller details: what each mode's view says of the station heard, taken every tick (ui_app_tick); forgotten at init
++void ui_caller_update(const radio_view_t *v, uint32_t now);
++void ui_caller_reset(void);
++#endif
+ #if CONFIG_RSSI_GRAPH
+ extern const ui_scr_def_t ui_rssi_graph_screen;
+ void ui_rssi_reset(void);
+diff --git a/docs/build-config.md b/docs/build-config.md
+index b6dd8d8..e4ccc86 100644
+--- a/docs/build-config.md
++++ b/docs/build-config.md
+@@ -191,6 +191,7 @@ below are for an STM32F4 radio.
+ | `CONFIG_YSF_GPS` | n | A YSF caller's position on Home (`docs/spec/position.md` 9): from the station record in its V/D data units, shown as distance and bearing with its speed and course. Receive only. Needs `CONFIG_YSF` and `CONFIG_DMR_GPS` |
+ | `CONFIG_M17_GPS` | n | An M17 caller's position on Home (`docs/spec/position.md` 10): from the GNSS data in its stream's META field, shown as distance and bearing with its speed, course and altitude. Receive only. Needs `CONFIG_M17` and `CONFIG_DMR_GPS` |
+ | `CONFIG_P25_ALIAS` | n | The caller's name in a P25 voice call (`docs/spec/p25.md` 4.2): read from the manufacturer-specific message some radios repeat in the low speed data, checked by its two Reed-Solomon octets, and shown on Home before the caller's ID. Also sends our radio name the same way on a stored conventional channel whose Talker alias row is on (off by default). Needs `CONFIG_P25` |
++| `CONFIG_CALLER_DETAILS` | n | Tools > Caller details (`docs/spec/ui.md` 10): the last station heard in any mode, kept after its call ends: its call sign, name or ID, where its call went, its text (D-STAR), and where it was, how far and which way, how fast and how high, as far as the build reads them (DMR GPS Info; `CONFIG_P25_GPS`, `CONFIG_P25_ALIAS`, `CONFIG_YSF_GPS`, `CONFIG_M17_GPS`, `CONFIG_DSTAR_GPS`). Receive only |
+ | `CONFIG_ZONE_EDIT` | = `CHANNEL_EDIT` | the zone editor in a zone's list: add, move, copy here and remove channels; rename, copy and delete zones (`docs/spec/ui.md` 2.2). Needs `CONFIG_CHANNEL_EDIT`; without it a zone's list only goes to its channels |
+ | `CONFIG_CONTACT_EDIT` | = `CHANNEL_EDIT` and `DMR` | the contact editor: a new contact from Find's Create contact or Save as contact in actions (`docs/spec/ui.md` 2.4). Needs `CONFIG_CHANNEL_EDIT` and `CONFIG_DMR`; without it contacts come only from a CPS |
+ | `CONFIG_KEY_ASSIGN` | y | key assignment: Settings > Keys and the codeplug's quick-key slots say what the board's programmable keys do (`docs/spec/ui.md` 3.1) |
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 4c5dfc1..aef7c1f 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -804,3 +804,38 @@ checksums. Objects, items and third-party positions are excluded. A checked no-f
+ sentence invalidates that source's received position; malformed or incomplete data is ignored. This path shares
+ position parsing code with APRS without requiring the APRS service, and does not inject packets into an RF or
+ Internet forwarding path. The UI and its service are omitted when `CONFIG_DSTAR` is off.
++
++## 10. Caller details
++
++With `CONFIG_CALLER_DETAILS` (off by default), Tools ends with **Caller details** (`caller`, `core/ui/ui_caller.c`): the
++last station heard, in any mode, kept after its call ends and across mode changes until another station is heard. A
++restart clears it. The row is appended, so every existing tool keeps its place and shortcut. Quick > D-STAR RX
++(section 9) stays as it is: it has our own position too, and Caller details shows D-STAR's retained record with the
++other modes' calls.
++
++`ui_caller_update` reads the radio view each tick. A call heard now in the channel's mode, or a new DMR last call
++(`dmr.last`), is the station shown. The same station again (mode and unit ID, or mode and call sign) keeps what it said
++before and adds what it says now; another station starts an empty record, so no field of one caller is shown with
++another's.
++
++| Row | Value | Modes, and the switch that reads it |
++|---|---|---|
++| Station | The call sign; for DMR, P25 and NXDN the talker alias, P25 name (`CONFIG_P25_ALIAS`) or stored contact name, else the ID | All |
++| ID | The unit ID, when Station shows a name | DMR, P25, NXDN |
++| Mode, Heard | The mode, and how long ago the station was last heard | All |
++| To | Where the call went: `TG 91 World`, `CQCQCQ`, `ALL` | All |
++| Message, Text age | The text the station sent and when; OK opens it whole (`caller-text`, a page that scrolls) | D-STAR |
++| Latitude, Longitude, Position age | The station's last reported position, in degrees, and when | DMR (GPS Info, `CONFIG_DMR_GPS`), P25 (`CONFIG_P25_GPS`), YSF (`CONFIG_YSF_GPS`), M17 (`CONFIG_M17_GPS`), D-STAR (its retained record; `CONFIG_DSTAR_GPS` while the call is heard) |
++| Distance | How far and which way, from our own position then (`850 m W`); D-STAR's retained record gives the distance alone | As above, with our own position known |
++| Speed, Altitude | How fast and which way the station moved (`45 km/h W`), how high it was (`1250 m`) | YSF (speed), M17 and D-STAR (both), where the station said them |
++
++A row shows only what was said; with nothing heard the list is empty and says so. The values are drawn dimmed: Message
++is the row that opens something, and has the focus when there is one. Distances are in meters and kilometers.
++
++D-STAR's text and position also come from the D-STAR service's retained record (`radio_dstar_received`, section 9),
++which keeps the last checked text and position with their own receive times: what it holds for the station shown, or
++for a D-STAR station newer than it, is merged in when the list is drawn.
++
++Tests: `uiFlowTestDstar` (every caller switch on) and `uiFlowTestCaller` (none of them) run the Caller details flows
++(`caller_checks`): an empty list, a DMR call after it ended, P25 with and without its name, YSF, M17 and D-STAR with
++their positions, the whole D-STAR text, a new station replacing the old one, and Quick > D-STAR RX unchanged.
+diff --git a/docs/user/10-messages-and-signaling.md b/docs/user/10-messages-and-signaling.md
+index 8bdd3d1..2441b80 100644
+--- a/docs/user/10-messages-and-signaling.md
++++ b/docs/user/10-messages-and-signaling.md
+@@ -149,6 +149,24 @@ conventional DMR channel that allows transmit. The result shows the coordinates
+ without a fix, or a timeout. Changing frequency, slot, or color code ends the request. Both radios need interoperable
+ LRRP on UDP 4001. Replies are unauthenticated; use the action only with stations that agreed to share their location.
+ 
++## Caller details: the last station heard
++
++In firmware built with `CONFIG_CALLER_DETAILS`, **Tools > Caller details** shows the last station you heard, in any
++mode, after its call has ended:
++
++1. Open **Tools > Caller details** (the last row of Tools). The list shows the station (call sign, name or ID), its
++   mode, where its call went and how long ago it was heard.
++2. If it sent text (D-STAR), **Message** has the focus: press **OK** for the full text. Use **Up** and **Down** to
++   scroll, then **Back** to return.
++3. If it sent its position, the list shows its latitude and longitude, **Position age**, and **Distance** with the
++   direction; then its speed and altitude when it said them. Which modes' positions the radio reads depends on the
++   firmware (DMR GPS Info, and P25, YSF, M17 and D-STAR positions where built in).
++
++Only what the station sent is listed. The next station heard replaces the list; restarting the radio clears it.
++**Text age** and **Position age** are separate: new text does not make an older position current. Distance is
++measured from your own position, which follows **Settings > Location > Position source** (GPS, Computer or Fixed);
++without one, Distance is left out.
++
+ ## D-STAR text and positions
+ 
+ In a build with D-STAR, complete incoming DV text appears on Home during the call. To read it afterward:
+diff --git a/tests/hil/features.toml b/tests/hil/features.toml
+index 35e4b77..ebcdf59 100644
+--- a/tests/hil/features.toml
++++ b/tests/hil/features.toml
+@@ -123,6 +123,12 @@ switch = "P25_ALIAS"
+ spec = "docs/spec/p25.md"
+ source = ["core/p25/p25_lsd.c", "core/p25/p25_call.c", "core/radio/radio_p25.c"]
+ 
++# Tools > Caller details: the last station heard in any mode; needs calls on the air in each mode to check its rows
++[feature.caller_details]
++switch = "CALLER_DETAILS"
++spec = "docs/spec/ui.md"
++source = ["core/ui/ui_caller.c"]
++
+ [feature.nxdn]
+ switch = "NXDN"
+ spec = "docs/spec/nxdn.md"
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 1c34eee..84d7b62 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -913,7 +913,7 @@ i18nTestDefault: i18nTest.c $(I18N) $(LANG_H) $(wildcard $(CORE)/ui/*.h $(CORE)/
+ # the long-press rules; uiSim renders screens to PNG (make ui-gallery: docs/ux/screens/, contact sheets in
+ # docs/ux/screens/sheets/). Built without the __attribute__ override above so the weak service stubs
+ # (ui_svc_stub.c) give way to the simulator's.
+-UIAPP   := $(UI) $(CORE)/ui/ui_app.c $(CORE)/ui/ui_menus.c $(CORE)/ui/ui_find.c $(CORE)/ui/ui_aprs.c $(CORE)/ui/ui_position.c $(CORE)/ui/ui_gps.c $(CORE)/ui/ui_satellite.c $(CORE)/ui/ui_rssi.c $(CORE)/ui/ui_dual.c $(CORE)/ui/ui_dstar.c $(CORE)/radio/tones.c \
++UIAPP   := $(UI) $(CORE)/ui/ui_app.c $(CORE)/ui/ui_menus.c $(CORE)/ui/ui_find.c $(CORE)/ui/ui_aprs.c $(CORE)/ui/ui_position.c $(CORE)/ui/ui_gps.c $(CORE)/ui/ui_satellite.c $(CORE)/ui/ui_rssi.c $(CORE)/ui/ui_dual.c $(CORE)/ui/ui_dstar.c $(CORE)/ui/ui_caller.c $(CORE)/radio/tones.c \
+            $(CORE)/codeplug/codeplug_talk.c $(CORE)/codeplug/zone_edit.c $(CORE)/codeplug/zone_shift.c $(CORE)/radio/radio_am.c \
+            $(CORE)/radio/radio_bcast.c sim/ui_sim.c sim/ui_png.c
+ # The About page's data header, as the firmware build makes it (tools/gen_about.py; the STM32F4 list stands in)
+@@ -960,11 +960,17 @@ uiFlowTest: uiFlowTest.c $(UIDEPS)
+ 
+ TESTS += uiFlowTestDstar
+ uiFlowTestDstar: uiFlowTest.c $(UIDEPS) $(CORE)/dstar/dstar_codeplug.c $(CORE)/dstar/dstar_codeplug.h $(CORE)/aprs/aprs_fmt.c
+-	$(CC) $(UIFLAGS) -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_P25_GPS=1 -DCONFIG_P25_ALIAS=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -DCONFIG_YSF_GPS=1 -DCONFIG_M17=1 -DCONFIG_M17_GPS=1 -DCONFIG_DSTAR=1 -DCONFIG_DSTAR_GPS=1 -o $@ uiFlowTest.c $(UIAPP) $(CORE)/dstar/dstar_codeplug.c $(CORE)/aprs/aprs_fmt.c -lz -lm
++	$(CC) $(UIFLAGS) -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_P25_GPS=1 -DCONFIG_P25_ALIAS=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -DCONFIG_YSF_GPS=1 -DCONFIG_M17=1 -DCONFIG_M17_GPS=1 -DCONFIG_DSTAR=1 -DCONFIG_DSTAR_GPS=1 -DCONFIG_CALLER_DETAILS=1 -o $@ uiFlowTest.c $(UIAPP) $(CORE)/dstar/dstar_codeplug.c $(CORE)/aprs/aprs_fmt.c -lz -lm
+ 
+ uiSimDstar: uiSim.c $(UIDEPS) $(CORE)/dstar/dstar_codeplug.c $(CORE)/aprs/aprs_fmt.c $(CJK)
+ 	$(CC) $(UIFLAGS) $(UI_LANG_FLAG) -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_DSTAR=1 -o $@ uiSim.c $(UIAPP) $(CORE)/dstar/dstar_codeplug.c $(CORE)/aprs/aprs_fmt.c $(CJK) -lz -lm
+ 
++# Caller details (CONFIG_CALLER_DETAILS) with none of the caller position or name switches: the rows the modes give
++# without them
++TESTS += uiFlowTestCaller
++uiFlowTestCaller: uiFlowTest.c $(UIDEPS)
++	$(CC) $(UIFLAGS) -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -DCONFIG_CALLER_DETAILS=1 -o $@ uiFlowTest.c $(UIAPP) -lz -lm
++
+ uiFlowTestNxdnScrambler: uiFlowTest.c $(UIDEPS)
+ 	$(CC) $(UIFLAGS) -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -DCONFIG_NXDN_SCRAMBLER=1 -o $@ uiFlowTest.c $(UIAPP) -lz -lm
+ 
+@@ -1027,7 +1033,7 @@ ui-sheets: uiSim
+ 	UI_GALLERY_COLORS="$(UI_GALLERY_COLORS)" ./uiSim --sheets out/sheets $(GEOM)
+ 
+ run: run-ui
+-run-ui: gfxTest gfxTestZh i18nTest i18nTestNoLang i18nTestDefault uiFlowTest uiFlowTestNoColor uiFlowTestMdc uiFlowTestNxdnScrambler uiSim beepReel
++run-ui: gfxTest gfxTestZh i18nTest i18nTestNoLang i18nTestDefault uiFlowTest uiFlowTestNoColor uiFlowTestMdc uiFlowTestNxdnScrambler uiFlowTestCaller uiSim beepReel
+ 	./gfxTest
+ 	./gfxTestZh
+ 	./i18nTest
+@@ -1036,6 +1042,7 @@ run-ui: gfxTest gfxTestZh i18nTest i18nTestNoLang i18nTestDefault uiFlowTest uiF
+ 	./uiFlowTest
+ 	./uiFlowTestNoColor
+ 	./uiFlowTestMdc
++	./uiFlowTestCaller
+ 	./uiFlowTestNxdnScrambler
+ 	./uiSim --layout
+ 	./beepReel --out out/beep-reel --no-frames > /dev/null	# checks every beep has a scene and the scenes still run
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 12b1bf0..8381833 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -33,10 +33,19 @@
+ #define ADV_BELOW_DIAG_N	0
+ #endif
+ 
++// Caller details (CONFIG_CALLER_DETAILS) is the last row of Tools: the flows that reach a row from the bottom press Up
++// once more
++#if CONFIG_CALLER_DETAILS
++#define TOOLS_CALLER_UP		"up "
++#define TOOLS_CALLER_N		1
++#else
++#define TOOLS_CALLER_UP		""
++#define TOOLS_CALLER_N		0
++#endif
+ #if CONFIG_RSSI_GRAPH
+-#define TOOLS_LAST_EXISTING "ok 6 up up"
++#define TOOLS_LAST_EXISTING "ok 6 " TOOLS_CALLER_UP "up up"
+ #else
+-#define TOOLS_LAST_EXISTING "ok 6 up"
++#define TOOLS_LAST_EXISTING "ok 6 " TOOLS_CALLER_UP "up"
+ #endif
+ 
+ static int fails, flows_run;
+@@ -424,11 +433,11 @@ static const flow_t flows[] = {
+ 	{ "Tools omits Hotspot, USB network and Single-freq repeater", "", "ok 6",
+ 	  "screen=tools hides=Hotspot hides=USB_network hides=Single-freq_repeater", 2, false },
+ #if CONFIG_RSSI_GRAPH
+-	{ "RSSI graph from Tools", "", "ok 6 up ok rssi:-113 expect:screen=rssi-graph expect:shows=-113 up ok rssi:-72",
+-	  "screen=rssi-graph shows=-72 shows=10_s shows=Auto", 6, false },
+-	{ "RSSI graph shows a gap for unavailable measurements", "ok 6 up ok rssi:-113", "rssi:0",
++	{ "RSSI graph from Tools", "", "ok 6 " TOOLS_CALLER_UP "up ok rssi:-113 expect:screen=rssi-graph expect:shows=-113 up ok rssi:-72",
++	  "screen=rssi-graph shows=-72 shows=10_s shows=Auto", 6 + TOOLS_CALLER_N, false },
++	{ "RSSI graph shows a gap for unavailable measurements", "ok 6 " TOOLS_CALLER_UP "up ok rssi:-113", "rssi:0",
+ 	  "screen=rssi-graph shows=--_dBm", 0, false },
+-	{ "RSSI graph exits with Back", "ok 6 up ok", "back", "screen=tools", 1, false },
++	{ "RSSI graph exits with Back", "ok 6 " TOOLS_CALLER_UP "up ok", "back", "screen=tools", 1, false },
+ #endif
+ 	{ "Tools shortcut 3 opens Roaming", "ok 6", "3", "screen=roaming", 1, false },
+ 	{ "Tools shortcut opens APRS", "ok 6", SIM_TOOLS_APRS, "screen=aprs", 1, false },
+@@ -487,7 +496,8 @@ static const flow_t flows[] = {
+ 	{ "DMR encrypted RX without a usable cipher warns", "cipher:ready", "rx:9991234,201,e", "nomarkbefore=Joe shows=Encrypted:", 0, false },
+ 	{ "DMR clear RX ignores the transmit key", "cipher:ready", "rx:9991234,201,g", "nomarkbefore=Joe hides=Encrypted:", 0, false },
+ #if CONFIG_TONE_SCAN
+-	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS", 4 + CONFIG_RSSI_GRAPH, false },
++	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS",
++	  4 + CONFIG_RSSI_GRAPH + TOOLS_CALLER_N, false },
+ 	{ "11 tone search shows the detected DCS code", "down tone-search " TOOLS_LAST_EXISTING " ok", "down ok",
+ 	  "screen=tonescan shows=D023I", 2, false },
+ #endif
+@@ -1334,12 +1344,12 @@ static const flow_t flows[] = {
+ 	{ "S VFO DMR: Up past AES-128 reaches Enhanced", "vfokey quick 4 back", "quick 5 up up up up ok", "vfoaes=777", 7,
+ 	  false },
+ 	// Tools, Trunk table on an NXDN VFO: a voice channel number and its RX frequency, typed without the point
+-	{ "S NXDN trunk table: add a voice channel", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok",
+-	  "screen=trunk-table shows=748 shows=464.678125 toast=Saved", 19, false },
+-	{ "S NXDN trunk table: # deletes a row", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok ctx",
+-	  "screen=trunk-table hides=748 toast=Deleted", 20, false },
+-	{ "S NXDN trunk table: a short frequency is refused", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 9 ok 1 2 ok",
+-	  "screen=trunk-table hides=Ch_9 toast=Type_MHz_and_decimals,_no_point", 10, false },
++	{ "S NXDN trunk table: add a voice channel", "nxdn vfokey quick 4 4 4 back", "ok 6 " TOOLS_CALLER_UP "up ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok",
++	  "screen=trunk-table shows=748 shows=464.678125 toast=Saved", 19 + TOOLS_CALLER_N, false },
++	{ "S NXDN trunk table: # deletes a row", "nxdn vfokey quick 4 4 4 back", "ok 6 " TOOLS_CALLER_UP "up ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok ctx",
++	  "screen=trunk-table hides=748 toast=Deleted", 20 + TOOLS_CALLER_N, false },
++	{ "S NXDN trunk table: a short frequency is refused", "nxdn vfokey quick 4 4 4 back", "ok 6 " TOOLS_CALLER_UP "up ok ok 9 ok 1 2 ok",
++	  "screen=trunk-table hides=Ch_9 toast=Type_MHz_and_decimals,_no_point", 10 + TOOLS_CALLER_N, false },
+ 	{ "S NXDN trunk table: hidden off NXDN", "", "ok 6", "screen=tools hides=Trunk_table", 2, false },
+ 	{ "S VFO NXDN: digits type an AES ID", "nxdn vfokey quick 4 4 4 back", "quick 3 0 ok", "vfoaes=0", 4, false },
+ #if CONFIG_NXDN_SCRAMBLER
+@@ -3548,6 +3558,91 @@ static void p25_name_checks(void)
+ }
+ #endif
+ 
++#if CONFIG_CALLER_DETAILS
++// Tools > Caller details (ui_caller.c): the last station heard in any mode, kept after its call. The last row of Tools
++#define TOOLS_CALLER "ok 6 up ok"
++static void caller_run(const char *name, const char *geom, const char *script)
++{
++	char err[256];
++	sim_reset(sim_geom_find(geom), SIM_MAP_K);
++	if (!sim_run(script, err, sizeof err)) {
++		printf("FAIL Caller details: %s [%s]: %s\n", name, geom, err);
++		fails++;
++		return;
++	}
++	printf("# PASS Caller details: %s [%s]\n", name, geom);
++}
++
++static void caller_checks(void)
++{
++	static const char *const sizes[] = { "128x64", "160x120i5", "240x320", "240x320i10x5" };
++	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; ++g)
++		caller_run("nobody heard yet", sizes[g], TOOLS_CALLER " expect:screen=caller expect:count=0"
++			   " expect:shows=No_caller_heard_yet");
++	caller_run("a DMR call, after it ended", "240x320",
++		"call:9991234,91,g wait:11000 " TOOLS_CALLER " expect:screen=caller expect:focus=Station "
++		"expect:shows=DMR expect:shows=TG_91 expect:shows=Heard expect:hides=Latitude");
++	caller_run("Back returns to Tools", "240x320", TOOLS_CALLER " back expect:screen=tools");
++#if CONFIG_P25
++	caller_run("a P25 call", "240x320",
++		"dlmode:p25 p25rx:3101234,7 p25rxend " TOOLS_CALLER " expect:screen=caller expect:shows=3101234 "
++		"expect:shows=P25 expect:shows=TG_7");
++#if CONFIG_P25_ALIAS
++	caller_run("a P25 caller's name, its ID below", "240x320",
++		"dlmode:p25 p25rx:3101234,7 p25name:Q1ABC p25rxend " TOOLS_CALLER " expect:focus=Station expect:shows=Q1ABC "
++		"expect:shows=ID expect:shows=3101234");
++#endif
++#endif
++#if CONFIG_YSF
++	caller_run("a YSF caller", "240x320",
++		"dlmode:ysf ysfrx:Q1ABC ysfrxend dlmode:fm " TOOLS_CALLER " expect:screen=caller expect:shows=Q1ABC "
++		"expect:shows=YSF expect:hides=Distance");
++#if CONFIG_YSF_GPS
++	caller_run("a YSF caller's range and speed", "240x320",
++		"dlmode:ysf ysfheard:Q1ABC,850,270,45,270 ysfrxend dlmode:fm " TOOLS_CALLER " expect:shows=Q1ABC "
++		"expect:shows=850_m_W expect:shows=45_km/h_W expect:shows=Latitude expect:hides=Altitude");
++	caller_run("another caller starts afresh", "240x320",
++		"dlmode:ysf ysfheard:Q7YSF,850,270 ysfrxend dlmode:fm call:9991234,91,g wait:11000 " TOOLS_CALLER
++		" expect:shows=DMR expect:hides=Q7YSF expect:hides=Distance expect:hides=Latitude");
++	caller_run("a position with ours unknown: no distance", "240x320",
++		"dlmode:ysf ysfheard:Q1ABC,p,0 ysfrxend dlmode:fm " TOOLS_CALLER " expect:shows=Latitude expect:hides=Distance");
++#endif
++#endif
++#if CONFIG_M17
++	caller_run("an M17 caller", "240x320",
++		"dlmode:m17 m17rx:Q1ABC,ALL,0 m17rxend dlmode:fm " TOOLS_CALLER " expect:shows=Q1ABC expect:shows=M17 "
++		"expect:shows=ALL");
++#if CONFIG_M17_GPS
++	caller_run("an M17 caller's range, speed and altitude", "240x320",
++		"dlmode:m17 m17heard:Q1ABC,12300,45,45,270,1250 m17rxend dlmode:fm " TOOLS_CALLER
++		" expect:shows=12.3_km_NE expect:shows=45_km/h_W expect:shows=1250_m expect:shows=48.1173");
++#endif
++#endif
++#if CONFIG_DSTAR
++	// D-STAR: the text and position the D-STAR service retains (radio_dstar_received) come in as well
++	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; ++g)
++		caller_run("the whole D-STAR text, kept", sizes[g],
++			"dstar dlmode:dstar dstarmessage:ABCDEFGHIJKLMNOPQRST dstarrxend " TOOLS_CALLER
++			" expect:screen=caller expect:focus=Message ok expect:screen=caller-text"
++			" expect:shows=ABCDEFGHIJKLMNOPQRST back expect:screen=caller expect:focus=Message");
++	caller_run("a D-STAR position and distance", "240x320",
++		"dstar dlmode:dstar dstarmessage:GPS_TEST dstarposition:423601000,-710000000 dstarrxend " TOOLS_CALLER
++		" expect:shows=4.8_km expect:hides=4.8_km_ expect:shows=Position_age expect:shows=-71.0000"
++		" expect:shows=42.3601");
++	caller_run("no distance without our own position", "240x320",
++		"dstar dlmode:dstar dstarmessage:NO_FIX dstarposition:423601000,-710000000 dstarnofix dstarrxend "
++		TOOLS_CALLER " expect:hides=Distance");
++#if CONFIG_DSTAR_GPS
++	caller_run("a D-STAR caller's range and movement", "240x320",
++		"dstar dlmode:dstar dstarheard:Q1ABC,12300,45,45,270,1250 dstarrxend " TOOLS_CALLER
++		" expect:shows=Q1ABC expect:shows=12.3_km_NE expect:shows=45_km/h_W expect:shows=1250_m");
++#endif
++	// The fork's Quick > D-STAR RX stays as it was
++	caller_run("D-STAR tile 9 is still D-STAR RX", "240x320", "dlmode:dstar quick 9 expect:screen=dstar-rx");
++#endif
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+     (void)argc; (void)argv;
+@@ -3579,6 +3674,9 @@ int main(int argc, char **argv)
+ #if CONFIG_DSTAR
+ 	dstar_received_checks();
+ #endif
++#if CONFIG_CALLER_DETAILS
++	caller_checks();
++#endif
+ #if CONFIG_UI_COLOR && CONFIG_M17
+ 	m17_metadata_checks();
+ #endif
+diff --git a/tools/i18n.py b/tools/i18n.py
+index b10df1b..390aca8 100755
+--- a/tools/i18n.py
++++ b/tools/i18n.py
+@@ -912,11 +912,13 @@ def main():
+     args = sys.argv[1:]
+     try:
+         if args[:1] == ["--gen"] and len(args) >= 2:
+-            optional = {"--without-monitor-scan": "MSCAN_", "--without-cw": "MORSE_TOOL_"}
++            optional = {"--without-monitor-scan": "MSCAN_", "--without-cw": "MORSE_TOOL_",
++                        "--without-caller-details": "CALLER_"}
+             if set(args[2:]) - optional.keys():
+                 raise I18nError("unknown generator option: %s" % " ".join(args[2:]))
+             omit = [optional[flag] for flag in args[2:]]
+-            if len(set(omit)) == len(optional):
++            # The signal tools' shared texts go when both of them are left out
++            if {"MSCAN_", "MORSE_TOOL_"} <= set(omit):
+                 omit.append("SIGNAL_TOOLS_")
+             generate(args[1], omit=tuple(omit))
+             return 0

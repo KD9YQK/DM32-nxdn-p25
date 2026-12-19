@@ -1,0 +1,1133 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index d5ffba6..33ded35 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -8048,7 +8048,8 @@ static void air_stop(radio_sm_t *sm)
+ 	sm->view.nxdn.tx = AIR_TX_IDLE;
+ #endif
+ #if CONFIG_YSF
+-	sm->view.ysf.flags &= (uint8_t)~(RADIO_YSF_ON | RADIO_YSF_RX | RADIO_YSF_PLAYED);
++	sm->view.ysf.flags &= (uint8_t)~(RADIO_YSF_ON | RADIO_YSF_RX | RADIO_YSF_PLAYED | RADIO_YSF_HAS_ROOM);
++	sm->view.ysf.saved_room = 0;
+ 	sm->view.ysf.tx = AIR_TX_IDLE;
+ 	sm->view.ysf.wx_state = RADIO_WX_IDLE;
+ #endif
+@@ -12627,8 +12628,13 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 				radio_ysf_wx_refused();
+ 		} else {
+ 			air_key(sm, now_ms, sm->view.ch.tx_hz);
+-			if (sm->view.state != RS_TX)
++			if (sm->view.state != RS_TX) {
+ 				radio_ysf_wx_refused();
++			} else if ((uint8_t)req->arg == YSF_WX_LINK && !sm->view.vfo && sm->view.channel_number) {
++				// A manual link can be saved like Quick DG-ID. Recalling the preset alone changes nothing.
++				sm->temp_air = radio_ysf_quick_room((uint32_t)req->arg >> 8);
++				set_temporary(sm);
++			}
+ 		}
+ 		radio_ysf_poll(&sm->view.ysf);
+ 		changed(sm);
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 0d4ce5f..7c94959 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -53,6 +53,7 @@ static struct {
+ 	uint8_t progress;  // provider to radio task: total in upper nibble, contiguous FN in lower
+ 	ysf_wx_reply_t reply;
+ 	uint32_t room, started_ms;
++	uint32_t saved_room;	// YSF_WX_ID_MAX + 1 when this channel has no preset
+ 	uint8_t unit[YSF_WX_UNIT], sequence, command, expected;
+ 	// The RX provider fills reply while ready is false. The radio task
+ 	// copies it to view before releasing that mailbox.
+@@ -102,6 +103,8 @@ void radio_ysf_set_settings(const radio_ysf_settings_t *s)
+ void radio_ysf_set_quick(const radio_ysf_settings_t *s, uint8_t mask, bool vfo)
+ {
+ 	radio_ysf_settings_t *to = vfo ? &set : &quick;
++	if (mask & RADIO_YSF_QUICK_ROOM)
++		to->room = s->room;
+ 	if (mask & RADIO_YSF_QUICK_DGID) {
+ 		to->rx_dgid = s->rx_dgid <= RADIO_YSF_DGID_MAX ? s->rx_dgid : 0;
+ 		to->tx_dgid = s->tx_dgid <= RADIO_YSF_DGID_MAX ? s->tx_dgid : 0;
+@@ -119,6 +122,17 @@ void radio_ysf_set_quick(const radio_ysf_settings_t *s, uint8_t mask, bool vfo)
+ 	quick_mask = vfo ? 0 : (uint8_t)(quick_mask | (mask & ~RADIO_YSF_QUICK_DT));
+ }
+ 
++bool radio_ysf_quick_room(uint32_t room)
++{
++	if (room == wx.saved_room)
++		quick_mask &= (uint8_t)~RADIO_YSF_QUICK_ROOM;
++	else {
++		quick.room = room;
++		quick_mask |= RADIO_YSF_QUICK_ROOM;
++	}
++	return quick_mask != 0;
++}
++
+ uint8_t radio_ysf_quick_settings(radio_ysf_settings_t *out)
+ {
+ 	*out = quick;
+@@ -231,7 +245,10 @@ static void params_channel(const channel_t *ch, uint16_t number, ysf_engine_cfg_
+ 	c->silence = dmr_ambe_silence;
+ 	c->cm = YSF_CM_GROUP;
+ 	c->mr = YSF_MR_DIRECT;
++	wx.saved_room = YSF_WX_ID_MAX + 1u;
+ 	if (number != 0 && ysf_conv_load(number, ch, &cc)) {
++		if (cc.conv.has_room)
++			wx.saved_room = cc.conv.room;
+ 		c->dt = cc.conv.dt;
+ 		c->narrow = cc.conv.narrow;
+ 		c->rx_dgid = cc.conv.rx_dgid;
+@@ -716,6 +733,7 @@ static void count(const ysf_engine_view_t *ev)
+ // The engine's configuration as settings: what the screen, the view and the debug link show
+ static void cfg_settings(const ysf_engine_cfg_t *c, radio_ysf_settings_t *out)
+ {
++	out->room = 0;	// a room is never part of a voice configuration
+ 	out->dt = c->dt;
+ 	out->narrow = c->narrow;
+ 	out->rx_dgid = c->rx_dgid;
+@@ -785,6 +803,12 @@ bool radio_ysf_poll(radio_ysf_view_t *v)
+ 		strcpy(n.dest, ev.rx.dest);
+ 		strcpy(n.src, ev.rx.src);
+ 	}
++	if (eng != NULL && wx.saved_room <= YSF_WX_ID_MAX) {
++		n.flags |= RADIO_YSF_HAS_ROOM;
++		n.saved_room = wx.saved_room;
++	} else {
++		n.saved_room = 0;
++	}
+ 	n.wx_state = wx.view.state;
+ 	settings_view(&n);
+ 	bool changed = memcmp(&n, v, sizeof(n)) != 0;
+diff --git a/core/radio/radio_ysf.h b/core/radio/radio_ysf.h
+index f9772c7..1fd1b42 100644
+--- a/core/radio/radio_ysf.h
++++ b/core/radio/radio_ysf.h
+@@ -27,6 +27,7 @@ typedef struct {
+ 	char src[YSF_CALLSIGN_LEN + 1];	// this radio's call sign, empty when unset
+ 	char down[YSF_CALLSIGN_LEN + 1];	// the downlink call sign, empty when unset
+ 	char up[YSF_CALLSIGN_LEN + 1];	// the uplink call sign, empty when unset
++	uint32_t room;		// only used by RADIO_YSF_QUICK_ROOM
+ } radio_ysf_settings_t;
+ 
+ #define RADIO_YSF_DGID_MAX	127
+@@ -38,6 +39,7 @@ typedef struct {
+ #define RADIO_YSF_PLAYED	0x04u	// ... and passes the squelch (its voice plays)
+ #define RADIO_YSF_LATE		0x08u	// ... was entered without its header
+ #define RADIO_YSF_NARROW	0x10u	// the deviation in force is Narrow, else Wide
++#define RADIO_YSF_HAS_ROOM	0x20u	// a saved WIRES-X room is available
+ 
+ enum {
+ 	RADIO_WX_IDLE, RADIO_WX_WAITING, RADIO_WX_LINKED, RADIO_WX_UNLINKED,
+@@ -68,6 +70,7 @@ typedef struct {
+ 	char src[YSF_CALLSIGN_LEN + 1];	// its source call sign
+ 	uint8_t wx_state;	// RADIO_WX_*; node and room details publish separately
+ 	char talk[YSF_CALLSIGN_LEN + 1];	// what PTT calls (the settings' destination)
++	uint32_t saved_room;	// channel memory, independent of the node's reported room
+ } radio_ysf_view_t;
+ 
+ // Counters for the debug link (any task reads them; the radio task writes them while YSF runs)
+@@ -103,9 +106,11 @@ void radio_ysf_set_settings(const radio_ysf_settings_t *s);	// radio task (RREQ_
+ #define RADIO_YSF_QUICK_DGID	0x01u	// the DG-ID (receive and transmit)
+ #define RADIO_YSF_QUICK_DEST	0x02u	// the destination call sign PTT calls
+ #define RADIO_YSF_QUICK_DT	0x04u	// voice data type in the VFO
++#define RADIO_YSF_QUICK_ROOM	0x08u	// WIRES-X ID to keep with Save channel
+ void radio_ysf_set_quick(const radio_ysf_settings_t *s, uint8_t mask, bool vfo);	// radio task
+ uint8_t radio_ysf_quick_settings(radio_ysf_settings_t *out);	// the mask in force, the values in out (any task)
+ void radio_ysf_clear_quick(void);
++bool radio_ysf_quick_room(uint32_t room);	// remember an accepted link request until Save or a retune
+ 
+ // The parameters in force, as settings: false when the engine isn't running. Any task: a read that crosses a change
+ // of channel may mix the two (diagnostics only)
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -2697,6 +2702,11 @@ msgctxt "CHAN_LABEL_DEST"
+ msgid "Destination"
+ msgstr "Destino"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_WX_ROOM"
++msgid "WIRES-X room"
++msgstr "Sala WIRES-X"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_LABEL_TRUNK"
+ msgid "Trunk"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -2697,6 +2702,11 @@ msgctxt "CHAN_LABEL_DEST"
+ msgid "Destination"
+ msgstr "Destination"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_WX_ROOM"
++msgid "WIRES-X room"
++msgstr "Salon WIRES-X"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_LABEL_TRUNK"
+ msgid "Trunk"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -2697,6 +2702,11 @@ msgctxt "CHAN_LABEL_DEST"
+ msgid "Destination"
+ msgstr "Destinazione"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_WX_ROOM"
++msgid "WIRES-X room"
++msgstr "Stanza WIRES-X"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_LABEL_TRUNK"
+ msgid "Trunk"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -2699,6 +2704,11 @@ msgctxt "CHAN_LABEL_DEST"
+ msgid "Destination"
+ msgstr "目标"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_WX_ROOM"
++msgid "WIRES-X room"
++msgstr "WIRES-X ID"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_LABEL_TRUNK"
+ msgid "Trunk"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 7d215ff..16318a6 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1463,6 +1463,17 @@ bool ui_home_key(const input_event_t *ev)
+ 		return true;
+ 	}
+ 	if (d >= 0 && ev->gesture == GESTURE_LONG && !view->vfo) {
++#if CONFIG_YSF
++		// Speed dial 9 links the stored room only on an explicit hold. Tuning never sends a request.
++		if (d == 9 && !view->hotspot && view->ch.mode == RADIO_MODE_YSF && view->channel_number &&
++		    (view->ysf.flags & RADIO_YSF_HAS_ROOM)) {
++			ui_push(SCR_YSF_WX, 0);
++			if (view->ysf.wx_state != RADIO_WX_WAITING &&
++			    !ui_svc_ysf_wx(YSF_WX_LINK, view->ysf.saved_room, view->ch.rx_hz))
++				ui_toast(TR(YSF_WX_REFUSED, "TX refused"));
++			return true;
++		}
++#endif
+ 		static char msg[48];
+ 		sbuf_t b;
+ 		sb_init(&b, msg, sizeof msg);
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 704ba21..4184792 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -3005,7 +3005,7 @@ static const ui_scr_def_t chlist_screen = {
+ // ======================= One channel's settings, edited in place (ui.md 2.1) =======================
+ // Without CONFIG_CHANNEL_EDIT the rows are read only and OK goes to the channel
+ 
+-enum { CE_NAME, CE_NUMBER, CE_MODE, CE_CODE, CE_RATE, CE_DEST, CE_TRUNK, CE_URCALL, CE_RPT1, CE_RPT2,
++enum { CE_NAME, CE_NUMBER, CE_MODE, CE_CODE, CE_RATE, CE_DEST, CE_ROOM, CE_TRUNK, CE_URCALL, CE_RPT1, CE_RPT2,
+        CE_RX, CE_TX, CE_POWER, CE_RX_ONLY, CE_BW, CE_RX_TONE, CE_TX_TONE, CE_VOX,
+        CE_LOW_DEV, CE_BURST,
+        CE_ANI, CE_ANI_SEND, CE_ANI_ID, CE_ANI_DECODE,	// an FM channel's signaling ID (MDC-1200): its type, when it is sent, the ID, decode
+@@ -3170,6 +3170,7 @@ static bool ced_air_changed(uint8_t r)
+ 		return r == CE_CODE ? a->ysf.rx_dgid != b->ysf.rx_dgid || a->ysf.tx_dgid != b->ysf.tx_dgid :
+ 		       r == CE_RATE ? a->ysf.dt != b->ysf.dt :
+ 		       r == CE_LOW_DEV ? a->ysf.narrow != b->ysf.narrow :
++		       r == CE_ROOM ? a->ysf.has_room != b->ysf.has_room || a->ysf.room != b->ysf.room :
+ 		       r == CE_DEST ? strcmp(a->ysf.dest, b->ysf.dest) != 0 : false;
+ #endif
+ #if CONFIG_M17
+@@ -3197,7 +3198,7 @@ static bool ced_changed(uint8_t r)
+ 	if (r >= CE_ZONES)
+ 		return false;
+ #if CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_DSTAR
+-	if (r == CE_CODE || r == CE_RATE || r == CE_LOW_DEV || r == CE_DEST || r == CE_TRUNK || r == CE_NXDN_SCRAMBLER ||
++	if (r == CE_CODE || r == CE_RATE || r == CE_LOW_DEV || r == CE_DEST || r == CE_ROOM || r == CE_TRUNK || r == CE_NXDN_SCRAMBLER ||
+ 	    (r >= CE_URCALL && r <= CE_RPT2) ||
+ 	    (r == CE_AES && (ced_is_p25(&ced_ch) || ced_is_nxdn(&ced_ch))))
+ 		return ced_air_changed(r);
+@@ -3648,8 +3649,8 @@ static void ced_build(void)
+ 			continue;
+ 		bool air_row = air && !dstar && ((!m17 && ((r == CE_CONTACT && CONFIG_DMR) || r == CE_ID)) || (r == CE_DMO && p25) ||
+ 				       (r == CE_CODE && !into) || (r == CE_RATE && (nxdn || ysf) && !into) ||
+-				       (r == CE_LOW_DEV && ysf && !into) || (r == CE_DEST && (ysf || m17) && !into) || (r == CE_TRUNK && nxdn && !into));
+-		if (r == CE_CODE || r == CE_RATE || r == CE_LOW_DEV || r == CE_DEST || r == CE_TRUNK ? !air_row : air && (fm_only || (dmr_only && !air_row)))
++				       ((r == CE_LOW_DEV || r == CE_ROOM) && ysf && !into) || (r == CE_DEST && (ysf || m17) && !into) || (r == CE_TRUNK && nxdn && !into));
++		if (r == CE_CODE || r == CE_RATE || r == CE_LOW_DEV || r == CE_DEST || r == CE_ROOM || r == CE_TRUNK ? !air_row : air && (fm_only || (dmr_only && !air_row)))
+ 			continue;
+ 		if (nfm && (r == CE_TX_TONE || r == CE_VOX || r == CE_BURST || r == CE_TX ||
+ 			    r == CE_RX_ONLY || r == CE_POWER || r == CE_TOT))
+@@ -3881,7 +3882,7 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ {
+ 	static const tr_id_t labels[CE_COUNT] = { TRN(LABEL_NAME, "Name"), TRN(CHAN_LABEL_NUMBER, "Number"),
+ 		TRN(LABEL_MODE, "Mode"), TRX(CHAN_LABEL_NAC, "NAC"), TRN(CHAN_LABEL_RATE, "Rate"),
+-		TRN(CHAN_LABEL_DEST, "Destination"), TRN(CHAN_LABEL_TRUNK, "Trunk"),
++		TRN(CHAN_LABEL_DEST, "Destination"), TRN(CHAN_LABEL_WX_ROOM, "WIRES-X room"), TRN(CHAN_LABEL_TRUNK, "Trunk"),
+ 		TRX(CHAN_LABEL_URCALL, "URCALL"), TRX(CHAN_LABEL_RPT1, "RPT1"), TRX(CHAN_LABEL_RPT2, "RPT2"),
+ 		TRX(CHAN_LABEL_RX, "RX"), TRX(CHAN_LABEL_TX, "TX"), TRN(LABEL_POWER, "Power"),
+ 		TRN(WORD_RX_ONLY, "RX only"), TRN(CHAN_LABEL_BANDWIDTH, "Bandwidth"),
+@@ -3925,7 +3926,7 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 	sbuf_t b;
+ 	sb_init(&b, it->value, sizeof it->value);
+ #if CONFIG_CHANNEL_EDIT
+-	if (editing && (r == CE_RX || r == CE_TX || r == CE_ID || (r == CE_ANI_ID && ced_len > 0) ||
++	if (editing && (r == CE_RX || r == CE_TX || r == CE_ID || r == CE_ROOM || (r == CE_ANI_ID && ced_len > 0) ||
+ 			(r == CE_CODE && ced_is_p25(ch) && ced_len > 0))) {
+ 		// What has been typed so far: "446.07_", "3101_"
+ 		uint8_t mhz = ui_entry_mhz(ced_digits, ced_len);
+@@ -3984,6 +3985,12 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 		sb_ced_code(&b, ch, editing);
+ 		break;
+ #if CONFIG_YSF
++	case CE_ROOM:
++		if (ced_air.ysf.has_room)
++			sb_u32(&b, ced_air.ysf.room, 5);
++		else
++			sb_str(&b, TR(VALUE_OFF, "Off"));
++		break;
+ 	case CE_LOW_DEV:
+ 		sb_str(&b, ced_air.ysf.narrow ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+ 		break;
+@@ -4304,7 +4311,8 @@ static bool ced_write(uint16_t num, bool as_new)
+ 	if (ced_is_p25(&ced_ch) || ced_is_nxdn(&ced_ch) || ced_is_ysf(&ced_ch) || ced_is_m17(&ced_ch)) {
+ 		if (ced_ch.kind != ced_orig.kind || ced_ch.mode != ced_orig.mode)
+ 			return ui_svc_write_channel_air_own(num, &ced_ch, ced_src, &ced_air);
+-		if (ced_air_changed(CE_CODE) || ced_air_changed(CE_RATE) || ced_air_changed(CE_LOW_DEV) || ced_air_changed(CE_DEST) || ced_air_changed(CE_TRUNK) ||
++		if (ced_air_changed(CE_CODE) || ced_air_changed(CE_RATE) || ced_air_changed(CE_LOW_DEV) || ced_air_changed(CE_DEST) ||
++		    ced_air_changed(CE_ROOM) || ced_air_changed(CE_TRUNK) ||
+ 		    ced_air_changed(CE_AES) || ced_air_changed(CE_NXDN_SCRAMBLER))
+ 			return ui_svc_write_channel_air(num, &ced_ch, ced_src, &ced_air);
+ 	}
+@@ -4490,8 +4498,9 @@ static void ced_digit(char d)
+ 	case CE_TX:
+ 		ui_freq_entry_digit(ced_digits, &ced_len, d);
+ 		break;
++	case CE_ROOM:
+ 	case CE_ID:
+-		if (ced_len >= CE_ID_DIGITS)
++		if (ced_len >= (ced_edit == CE_ROOM ? 5 : CE_ID_DIGITS))
+ 			break;
+ 		if (v > CE_ID_MAX) {
+ 			ui_toast(TR(TOAST_ID_MAX_PRIVATE, "IDs go up to 16776415"));
+@@ -4641,6 +4650,16 @@ static void ced_commit(void)
+ 		}
+ 		break;
+ 	}
++#if CONFIG_YSF
++	case CE_ROOM:
++		if (ced_len != 0 && ced_len != 5) {
++			ui_toast(TR(YSF_WX_ENTER_ID, "Enter a 5-digit ID"));
++			return;
++		}
++		ced_air.ysf.has_room = ced_len != 0;
++		ced_air.ysf.room = (uint32_t)ced_val;
++		break;
++#endif
+ 	case CE_ID:
+ #if CONFIG_NXDN
+ 		if (ced_len > 0 && ced_is_nxdn(c) && ced_val > (int32_t)NXDN_CP_UNIT_MAX) {
+@@ -4886,7 +4905,7 @@ static bool chinfo_key(const input_event_t *ev)
+ 	int dir = ev->action == ACT_NAV_UP ? 1 : ev->action == ACT_NAV_DOWN ? -1 :
+ 		ev->action == ACT_ENC_STEP ? (ev->value > 0 ? 1 : -1) : 0;
+ 	if (dir != 0 && ev->gesture != GESTURE_UP) {
+-		if (ced_edit != CE_RX && ced_edit != CE_TX && ced_edit != CE_ID)
++		if (ced_edit != CE_RX && ced_edit != CE_TX && ced_edit != CE_ID && ced_edit != CE_ROOM)
+ 			ced_spin(dir);	// typed fields ignore the knob, so the focus can't move under them either
+ 		ui_dirty();
+ 		return true;
+@@ -4897,7 +4916,7 @@ static bool chinfo_key(const input_event_t *ev)
+ 		return true;
+ 	}
+ 	if (ev->action == ACT_BACK && ev->gesture == GESTURE_PRESS) {
+-		if ((ced_edit == CE_RX || ced_edit == CE_TX || ced_edit == CE_ID || ced_edit == CE_RX_TONE ||
++		if ((ced_edit == CE_RX || ced_edit == CE_TX || ced_edit == CE_ID || ced_edit == CE_ROOM || ced_edit == CE_RX_TONE ||
+ 		     ced_edit == CE_TX_TONE || ced_edit == CE_ANI_ID || (ced_edit == CE_CODE && ced_is_p25(&ced_ch))) && ced_len > 0) {
+ 			ced_digits[--ced_len] = 0;	// takes the last digit back
+ 			if (ced_edit != CE_CODE && ced_edit != CE_ANI_ID)
+@@ -5083,6 +5102,11 @@ static void chinfo_select(uint16_t i, bool hold)
+ 		break;
+ #endif
+ #if CONFIG_YSF
++	case CE_ROOM:
++		ced_edit = r;
++		ced_len = 0;
++		ced_val = 0;
++		break;
+ 	case CE_LOW_DEV:
+ 		ced_air.ysf.narrow = !ced_air.ysf.narrow;
+ 		break;
+@@ -11250,13 +11274,21 @@ enum { WX_FIND, WX_LINK, WX_UNLINK, WX_STATUS, WX_NODE, WX_ROOM, WX_ROWS };
+ 
+ static uint32_t wx_id;
+ static uint8_t wx_digits;
+-static bool wx_edit;
++static bool wx_edit, wx_replace;
++static uint16_t wx_channel;
+ 
+ static void wx_enter(void)
+ {
+-	wx_edit = false;
++	const radio_view_t *v = ui_view();
++	wx_channel = v->vfo ? 0 : v->channel_number;
++	wx_edit = wx_replace = false;
+ 	wx_digits = 0;
+ 	wx_id = 0;
++	if (wx_channel && (v->ysf.flags & RADIO_YSF_HAS_ROOM)) {
++		wx_id = v->ysf.saved_room;
++		wx_digits = 5;
++		ui_frame()->focus = WX_LINK;
++	}
+ }
+ 
+ static uint16_t wx_count(void) { return WX_ROWS; }
+@@ -11325,7 +11357,7 @@ static void wx_select(uint16_t i, bool hold)
+ 		return;
+ 	if (i == WX_LINK) {
+ 		if (!wx_edit) {
+-			wx_enter();
++			wx_replace = true;	// OK accepts the preset, the first digit replaces it
+ 			wx_edit = true;
+ 			return;
+ 		}
+@@ -11336,7 +11368,8 @@ static void wx_select(uint16_t i, bool hold)
+ 		wx_edit = false;
+ 	}
+ 	uint8_t command = i == WX_FIND ? YSF_WX_DX : i == WX_LINK ? YSF_WX_LINK : YSF_WX_UNLINK;
+-	if (!ui_svc_ysf_wx(command, i == WX_LINK ? wx_id : 0, ui_view()->ch.rx_hz))
++	if (wx_channel != (ui_view()->vfo ? 0 : ui_view()->channel_number) ||
++	    !ui_svc_ysf_wx(command, i == WX_LINK ? wx_id : 0, ui_view()->ch.rx_hz))
+ 		ui_toast(TR(YSF_WX_REFUSED, "TX refused"));
+ }
+ 
+@@ -11349,6 +11382,10 @@ static bool wx_key(const input_event_t *ev)
+ 	if (ev->gesture != GESTURE_PRESS)
+ 		return false;
+ 	if (ev->action >= ACT_DIGIT_0 && ev->action <= ACT_DIGIT_9) {
++		if (wx_replace) {
++			wx_id = wx_digits = 0;
++			wx_replace = false;
++		}
+ 		if (wx_digits < 5) {
+ 			wx_id = wx_id * 10u + (uint32_t)(ev->action - ACT_DIGIT_0);
+ 			wx_digits++;
+@@ -11356,6 +11393,7 @@ static bool wx_key(const input_event_t *ev)
+ 		return true;
+ 	}
+ 	if (ev->action == ACT_BACK) {
++		wx_replace = false;
+ 		if (wx_digits) {
+ 			wx_id /= 10u;
+ 			wx_digits--;
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 8a845e9..ebdd5c0 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -164,7 +164,7 @@ typedef union {
+ #endif
+ } ui_air_conv_t;
+ // ui_svc_write_channel for a P25, NXDN or YSF channel (ch's kind, or a plain one in that mode) with conv as its block:
+-// the channel editor's NAC, RAN and rate, or YSF's DG-ID, data type, deviation and destination. A plain channel takes
++// the channel editor's NAC, RAN and rate, or YSF's DG-ID, data type, deviation, destination and room. A plain channel takes
+ // its talk target and talkaround from the radio's settings as it does without conv
+ bool ui_svc_write_channel_air(uint16_t number, const channel_t *ch, uint16_t from, const ui_air_conv_t *conv);
+ // The same for a channel the editor's Mode row made P25, NXDN or YSF: it is no mode the radio is in, so its own talk
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 8a4d4e8..82f90db 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1670,6 +1670,10 @@ static bool air_quick_save(bool *ok, bool *missing)
+ 		}
+ 		if (job.air_quick_mask & RADIO_YSF_QUICK_DEST)
+ 			strcpy(conv.dest, job.air_quick.ysf.dest);
++		if (job.air_quick_mask & RADIO_YSF_QUICK_ROOM) {
++			conv.room = job.air_quick.ysf.room;
++			conv.has_room = true;
++		}
+ 		*ok = ysf_conv_save(job.channel, &job_ch, &conv);
+ 		return true;
+ 	}
+diff --git a/core/ysf/ysf_codeplug.c b/core/ysf/ysf_codeplug.c
+index 96a9d95..a50ffa1 100644
+--- a/core/ysf/ysf_codeplug.c
++++ b/core/ysf/ysf_codeplug.c
+@@ -4,6 +4,7 @@
+ #include <string.h>
+ #include "config.h"
+ #include "ysf/ysf_codeplug.h"
++#include "ysf/ysf_wiresx.h"
+ #include "codeplug/codeplug_tag.h"
+ #include "codeplug/codeplug_records.h"
+ 
+@@ -47,6 +48,15 @@ void ysf_conv_decode(const uint8_t *b, int len, ysf_conv_t *out)
+ 	uint8_t rx = len >= 2 ? b[1] : 0u;
+ 	uint8_t tx = len >= 3 ? b[2] : 0u;
+ 
++	out->has_room = false;
++	out->room = 0;
++	if ((f & YSF_CP_ROOM) && len >= (int)YSF_CP_CONV_LEN) {
++		uint32_t room = b[13] | ((uint32_t)b[14] << 8) | ((uint32_t)b[15] << 16);
++		if (room <= YSF_WX_ID_MAX) {
++			out->room = room;
++			out->has_room = true;
++		}
++	}
+ 	out->dt = (uint8_t)(f & YSF_CP_DT_MASK);
+ 	// Older firmware stored low deviation for DN and V/D-1. Hotspots default to normal deviation.
+ 	out->narrow = (f & (YSF_CP_EXPLICIT_DEV | YSF_CP_NARROW)) == (YSF_CP_EXPLICIT_DEV | YSF_CP_NARROW);
+@@ -73,7 +83,7 @@ void ysf_conv_decode(const uint8_t *b, int len, ysf_conv_t *out)
+ 	}
+ }
+ 
+-void ysf_conv_encode(const ysf_conv_t *c, uint8_t out[YSF_CP_CONV_LEN])
++uint16_t ysf_conv_encode(const ysf_conv_t *c, uint8_t out[YSF_CP_CONV_LEN])
+ {
+ 	uint8_t rx = c->rx_dgid <= YSF_CP_DGID_MAX ? c->rx_dgid : 0u;
+ 
+@@ -84,6 +94,14 @@ void ysf_conv_encode(const ysf_conv_t *c, uint8_t out[YSF_CP_CONV_LEN])
+ 		ysf_callsign_pack(YSF_CP_DEST_ALL, &out[3]);
+ 	else
+ 		ysf_callsign_pack(c->dest, &out[3]);
++	// Keep old records short. Clearing the flag also invalidates any tail preserved by tag_rewrite.
++	if (!c->has_room || c->room > YSF_WX_ID_MAX)
++		return YSF_CP_BASE_LEN;
++	out[0] |= YSF_CP_ROOM;
++	out[13] = (uint8_t)c->room;
++	out[14] = (uint8_t)(c->room >> 8);
++	out[15] = (uint8_t)(c->room >> 16);
++	return YSF_CP_CONV_LEN;
+ }
+ 
+ void ysf_identity_decode(const uint8_t *b, int len, ysf_identity_t *out)
+@@ -115,7 +133,7 @@ void ysf_identity_load(ysf_identity_t *out)
+ 
+ bool ysf_conv_load(uint16_t number, const channel_t *ch, ysf_conv_cfg_t *out)
+ {
+-	uint8_t b[YSF_CP_CONV_LEN + YSF_CP_IDENTITY_LEN + CODEPLUG_TAG_HEAD_MAX];
++	uint8_t b[YSF_CP_CONV_LEN + CODEPLUG_TAG_HEAD_MAX];
+ 	const int cap = (int)(sizeof b - CODEPLUG_TAG_HEAD_MAX);
+ 	int len;
+ 
+@@ -143,11 +161,11 @@ bool ysf_conv_save(uint16_t number, const channel_t *ch, const ysf_conv_t *conv)
+ 	c.system = system;
+ 	c.mode = RADIO_MODE_DMR;
+ 	c.rx_only = true;
+-	ysf_conv_encode(conv, blk);
++	uint16_t len = ysf_conv_encode(conv, blk);
+ 	// A tag of the kind that followed the record keeps its fallback, its other flags and what it stores after this
+ 	// block (an editor's or a later firmware's); else a new one
+-	return codeplug_set_channel(number, &c) && (codeplug_tag_rewrite(number, c.name, &t, blk, sizeof blk) ||
+-						     codeplug_tag_write(number, c.name, &t, blk, sizeof blk));
++	return codeplug_set_channel(number, &c) && (codeplug_tag_rewrite(number, c.name, &t, blk, len) ||
++						     codeplug_tag_write(number, c.name, &t, blk, len));
+ }
+ 
+ #endif	// CONFIG_YSF
+diff --git a/core/ysf/ysf_codeplug.h b/core/ysf/ysf_codeplug.h
+index 0d91c7a..1628d1c 100644
+--- a/core/ysf/ysf_codeplug.h
++++ b/core/ysf/ysf_codeplug.h
+@@ -15,7 +15,9 @@
+ #define YSF_CP_DEST_ALL		"ALL"	// the destination an all-spaces field reads as, and is written as
+ 
+ // A conventional channel's parameter block (2)
+-#define YSF_CP_CONV_LEN		13u
++#define YSF_CP_BASE_LEN		13u
++#define YSF_CP_CONV_LEN		16u	// with the optional 24-bit WIRES-X room
++#define YSF_CP_ROOM		0x10u	// byte 0 bit 4: room present (00000 is a valid ID)
+ #define YSF_CP_DT_MASK		0x03u	// byte 0 bits 0-1: the data type (YSF_DT_*)
+ #define YSF_CP_EXPLICIT_DEV	0x08u	// bit 3 distinguishes a user choice from old data-type-derived settings
+ #define YSF_CP_NARROW		0x04u	// legacy bit 2: older writers selected low deviation
+@@ -29,6 +31,8 @@ typedef struct {
+ 	uint8_t rx_dgid;	// 0: any DG-ID
+ 	uint8_t tx_dgid;	// the DG-ID sent (FICH SC)
+ 	char dest[YSF_CALLSIGN_LEN + 1];	// the destination call sign, NUL-terminated ("ALL" when unset)
++	bool has_room;
++	uint32_t room;		// WIRES-X link target, independent of voice addressing
+ } ysf_conv_t;
+ 
+ // The radio-wide call signs: this radio's identity, NUL-terminated, empty when unset
+@@ -45,9 +49,9 @@ void ysf_callsign_unpack(const uint8_t b[YSF_CALLSIGN_LEN], char out[YSF_CALLSIG
+ // Decode len bytes of a block (a short one, or none, takes the defaults); never fails: a value out of range is read as
+ // its default
+ void ysf_conv_decode(const uint8_t *b, int len, ysf_conv_t *out);
+-// The block for c (YSF_CP_CONV_LEN bytes): a TX DG-ID equal to the RX DG-ID is stored as "follows", a blank
++// Return the block length (YSF_CP_BASE_LEN or YSF_CP_CONV_LEN): a TX DG-ID equal to the RX DG-ID is stored as "follows", a blank
+ // destination as "ALL"
+-void ysf_conv_encode(const ysf_conv_t *c, uint8_t out[YSF_CP_CONV_LEN]);
++uint16_t ysf_conv_encode(const ysf_conv_t *c, uint8_t out[YSF_CP_CONV_LEN]);
+ // Decode len bytes of the radio-wide identity record (a short one, or none, leaves the rest empty); never fails
+ void ysf_identity_decode(const uint8_t *b, int len, ysf_identity_t *out);
+ // Load the radio-wide identity. An absent record gives empty call signs.
+diff --git a/docs/spec/ysf-codeplug.md b/docs/spec/ysf-codeplug.md
+index 48836e7..bdf61de 100644
+--- a/docs/spec/ysf-codeplug.md
++++ b/docs/spec/ysf-codeplug.md
+@@ -38,10 +38,16 @@ The tag ([channel-modes.md](channel-modes.md) 2): no system, flag bit 0 transmit
+ 
+ | Offset | Size | Field |
+ |---|---|---|
+-| 0 | 1 | Bits 0-1 DT: 0 V/D mode 1, 1 Data FR, 2 V/D mode 2 (DN), 3 Voice FR (VW). Bits 2 and 3 together select low deviation. Older records with only bit 2 use normal deviation. Bits 4–7 are reserved. |
++| 0 | 1 | Bits 0-1 DT: 0 V/D mode 1, 1 Data FR, 2 V/D mode 2 (DN), 3 Voice FR (VW). Bits 2 and 3 together select low deviation. Older records with only bit 2 use normal deviation. Bit 4 indicates a stored WIRES-X room. Bits 5–7 are reserved. |
+ | 1 | 1 | RX DG-ID, 0 to 127; 0 = any DG-ID (2.1). Above 127 reads as 0 |
+ | 2 | 1 | TX DG-ID: bit 7 set = bits 6-0 hold it (0 to 127); clear = the RX DG-ID |
+ | 3 | 10 | Destination call sign (Dest), 10 ASCII, space padded; all spaces (or all zero) reads as `ALL` |
++| 13 | 3 | Optional WIRES-X room ID, unsigned little-endian 0–99999, displayed as five digits |
++
++A room requires bit 4, all three bytes and an in-range value. Otherwise the memory has no room.
++A new memory without a room still uses 13 bytes. Clearing the flag disables the ID even if a
++rewrite preserves the tail. Voice frames use the original destination and DG-IDs. Only an
++explicit link request uses the room. The node's reply reports the actual link separately.
+ 
+ An absent block defaults to V/D mode 1, normal deviation, any DG-ID received and DG-ID 0 (none) sent, destination
+ `ALL`; with the tag's flag bit 0 clear, receive only. A block shorter than 13 octets reads with its missing fields
+@@ -94,7 +100,7 @@ kind 6 with no system, transmit allowed from the channel and a full parameter bl
+ data type, the deviation, the RX and TX DG-IDs, and the destination call sign. The settings' source, downlink and
+ uplink call signs are not stored: they are the radio-wide record's. Editing a channel that is YSF already rewrites
+ its record and lets the tag follow, the block kept byte for byte; a copy at another number takes the source's tag.
+-When the channel editor changed the DG-ID, the data type or the destination
++When the channel editor changed the DG-ID, the data type, the destination or the WIRES-X room
+ ([ui.md](ui.md) 2.1), the record is written as the safe stand-in and the tag follows it, then the edited block is
+ written over the front of the tag's ([channel-modes.md](channel-modes.md) 2.4): the system, the fallback, the other
+ flags and any later bytes of the block stay, and under a tag with the base-record flag the record keeps its own
+@@ -103,5 +109,5 @@ settings'.
+ 
+ ## 3. Sharing
+ 
+-A zone share carries a YSF channel's tag as it is ([zone-share.md](zone-share.md) 4.2): the block is 13 octets,
++A zone share carries a YSF channel's tag as it is ([zone-share.md](zone-share.md) 4.2): the block is 13 or 16 octets,
+ inside the share's limit of 64.
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index fdc09dd..26f3a05 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -465,6 +465,18 @@ A YSF channel comes from the radio (the VFO: in YSF, open **Channels**, **New ch
+ 
+ ### WIRES-X on YSF
+ 
++On a stored YSF channel, open **Quick → 9 WX → Connect by ID**, enter the five
++digits and press **OK**. Once the node replies, return to Home and hold **OK**
++to save the room along with any other temporary changes. You can also edit
++**WIRES-X room** in the channel editor or the web editor without transmitting.
++An empty field clears the preset. The CSV column is **YSF Room ID**.
++
++To link from memory, select the channel and **hold 9 on Home**. Wait for
++**Connected** before speaking. Tuning and scanning do not send requests.
++**Connect by ID** also offers the saved number. Press **OK** to edit it, then
++**OK** to link or type a different ID first. A disconnect leaves the preset
++intact. The voice destination and DG-ID remain independent of the room.
++
+ Use **Quick → 9 WX → Find node** on a YSF channel or VFO with your call
+ sign configured. A request takes about 1.2 seconds. After transmitting,
+ the radio listens for up to six seconds. **No reply** means that no
+diff --git a/site/i18n/en.json b/site/i18n/en.json
+index 3cacfe3..5d47240 100644
+--- a/site/i18n/en.json
++++ b/site/i18n/en.json
+@@ -2327,6 +2327,9 @@
+  "editor.ysf.rx_dgid": "RX DG-ID",
+  "editor.ysf.tx_dgid": "TX DG-ID (blank: the RX DG-ID)",
+  "editor.ysf.dgid_any": "0 receives every DG-ID.",
++ "editor.ysf.room": "WIRES-X room",
++ "editor.ysf.room_help": "Enter five digits or leave blank. Hold 9 on Home to connect to this room.",
++ "editor.problem.ysf_room": "Use exactly five digits for the WIRES-X room ID.",
+  "editor.ysf.dest": "Destination",
+  "editor.ysf.dest_help": "The call sign called, up to 10 characters. Blank: ALL.",
+  "editor.ysf.src": "Source call sign",
+diff --git a/site/i18n/es.json b/site/i18n/es.json
+index 3a93980..206f953 100644
+--- a/site/i18n/es.json
++++ b/site/i18n/es.json
+@@ -2327,6 +2327,9 @@
+  "editor.ysf.rx_dgid": "DG-ID RX",
+  "editor.ysf.tx_dgid": "DG-ID TX (en blanco: el DG-ID RX)",
+  "editor.ysf.dgid_any": "0 recibe todos los DG-ID.",
++ "editor.ysf.room": "Sala WIRES-X",
++ "editor.ysf.room_help": "Introduce cinco dígitos o deja el campo vacío. Mantén pulsado 9 en la pantalla principal para conectar.",
++ "editor.problem.ysf_room": "El ID de sala WIRES-X debe tener cinco dígitos.",
+  "editor.ysf.dest": "Destino",
+  "editor.ysf.dest_help": "El indicativo llamado, hasta 10 caracteres. En blanco: ALL.",
+  "editor.ysf.src": "Indicativo de origen",
+diff --git a/site/i18n/it.json b/site/i18n/it.json
+index 2b14582..e48279d 100644
+--- a/site/i18n/it.json
++++ b/site/i18n/it.json
+@@ -2327,6 +2327,9 @@
+  "editor.ysf.rx_dgid": "DG-ID RX",
+  "editor.ysf.tx_dgid": "DG-ID TX (vuoto: il DG-ID RX)",
+  "editor.ysf.dgid_any": "0 riceve tutti i DG-ID.",
++ "editor.ysf.room": "Stanza WIRES-X",
++ "editor.ysf.room_help": "Inserisci cinque cifre o lascia vuoto. Tieni premuto 9 nella schermata principale per connetterti.",
++ "editor.problem.ysf_room": "L’ID della stanza WIRES-X deve avere cinque cifre.",
+  "editor.ysf.dest": "Destinazione",
+  "editor.ysf.dest_help": "Il nominativo chiamato, fino a 10 caratteri. Vuoto: ALL.",
+  "editor.ysf.src": "Nominativo di origine",
+diff --git a/site/i18n/zh.json b/site/i18n/zh.json
+index 6549034..e3f5259 100644
+--- a/site/i18n/zh.json
++++ b/site/i18n/zh.json
+@@ -2327,6 +2327,9 @@
+  "editor.ysf.rx_dgid": "接收 DG-ID",
+  "editor.ysf.tx_dgid": "发送 DG-ID（留空：接收 DG-ID）",
+  "editor.ysf.dgid_any": "0 接收所有 DG-ID。",
++ "editor.ysf.room": "WIRES-X 房间",
++ "editor.ysf.room_help": "输入五位数字或留空。在主屏幕长按 9 连接此房间。",
++ "editor.problem.ysf_room": "WIRES-X 房间 ID 必须是五位数字。",
+  "editor.ysf.dest": "目标",
+  "editor.ysf.dest_help": "被叫呼号，最多 10 个字符。留空：ALL。",
+  "editor.ysf.src": "源呼号",
+diff --git a/site/static/js/codeplug/csv.js b/site/static/js/codeplug/csv.js
+index 1db300a..c0f8244 100644
+--- a/site/static/js/codeplug/csv.js
++++ b/site/static/js/codeplug/csv.js
+@@ -10,7 +10,7 @@ import { parseFreq, parseTone, mhz } from "./fields.js";
+ import { LIMITS, POWER_NAMES, CALL_TYPES, DMR_PRIV, SQUELCH_OPEN, validDtmf } from "./records.js";
+ import { newChannel, newContact, remove, assignNumbers } from "./model.js";
+ import { setKind } from "./channelmodes.js";
+-import { CALLSIGN_LEN, DGID_MAX, DT_DATA_FR, DT_VD1, DT_VD2, DT_VW } from "./mode_ysf.js";
++import { CALLSIGN_LEN, DGID_MAX, DT_DATA_FR, DT_VD1, DT_VD2, DT_VW, validYsfRoom } from "./mode_ysf.js";
+ import { SCRAMBLER_KIND } from "./mode_nxdn.js";
+ import { dstarKind, dstarCallValid } from "./mode_dstar.js";
+ 
+@@ -254,6 +254,10 @@ const dstarField = (key) => modeField(dstarKind.id, "a D-STAR channel", key, (s,
+ 	if (!dstarCallValid(key, value)) throw new Bad("bad_value", { value, allowed: `D-STAR ${key.toUpperCase()}` });
+ 	return value;
+ }, (p) => p[key]);
++const asYsfRoom = (s) => {
++	if (!validYsfRoom(s.trim())) throw new Bad("bad_value", { value: s.trim(), allowed: "a five-digit WIRES-X room ID" });
++	return s.trim();
++};
+ const asYsfDest = (s) => {
+ 	const v = s.trim();
+ 	if (v.length > CALLSIGN_LEN || /[^ -~]/.test(v))
+@@ -454,6 +458,8 @@ export const TABLES = {
+ 				...ysfField("narrow", (s) => asWord(YSF_DEVIATIONS)(s) === "narrow", (p) => p.narrow ? "Narrow" : "Wide") },
+ 			{ header: "RX DG-ID", key: "ysfRxDgid", aliases: ["Receive DG-ID", "YSF RX DG-ID"], ...ysfField("rxDgid", asInt(0, DGID_MAX, 0), (p) => String(p.rxDgid)) },
+ 			{ header: "TX DG-ID", key: "ysfTxDgid", aliases: ["Transmit DG-ID", "YSF TX DG-ID"], ...ysfField("txDgid", asInt(0, DGID_MAX, 0), (p) => String(p.txDgid), (p) => p.rxDgid) },
++			{ header: "YSF Room ID", key: "ysfRoom", aliases: ["WIRES-X Room", "WIRES-X Room ID", "YSF Room"],
++				...ysfField("room", asYsfRoom, (p) => p.room ?? "", () => "") },
+ 			{ header: "Destination", key: "ysfDest", aliases: ["YSF Destination"], ...ysfField("dest", asYsfDest, (p) => p.dest) },
+ 			{ header: "D-STAR URCALL", key: "dstarUr", aliases: ["URCALL"], ...dstarField("ur") },
+ 			{ header: "D-STAR RPT1", key: "dstarRpt1", aliases: ["RPT1"], ...dstarField("rpt1") },
+diff --git a/site/static/js/codeplug/mode_ysf.js b/site/static/js/codeplug/mode_ysf.js
+index 335019c..1044108 100644
+--- a/site/static/js/codeplug/mode_ysf.js
++++ b/site/static/js/codeplug/mode_ysf.js
+@@ -5,7 +5,7 @@
+ // layer (channelmodes.js). Bytes to fields and back, and the fields the pages show, as data. The destination call sign
+ // is the channel's; the source, downlink and uplink call signs are the radio's own (the radio-wide record).
+ 
+-import { u8, grow } from "./modebytes.js";
++import { u8, u24, put24, grow } from "./modebytes.js";
+ 
+ export const DGID_MAX = 127, TX_DGID_SET = 0x80, DT_MASK = 0x03, NARROW = 0x04, EXPLICIT_DEV = 0x08;
+ export const DT_VD1 = 0, DT_DATA_FR = 1, DT_VD2 = 2, DT_VW = 3;
+@@ -30,12 +30,16 @@ function packCall(v, off, s) {
+ 
+ // --- Conventional channel (2) ---
+ 
++const ROOM = 0x10;
++export const validYsfRoom = (v) => typeof v === "string" && /^[0-9]{5}$/.test(v);
++
+ export function decodeConv(b) {
+ 	const f = u8(b, 0);
+ 	let rx = u8(b, 1);
+ 	if (rx > DGID_MAX) rx = 0;
+ 	const t = u8(b, 2);
+ 	const dt = f & DT_MASK;
++	const room = (f & ROOM) && b.length >= 16 ? u24(b, 13) : null;
+ 	return {
+ 		dt,
+ 		narrow: (f & (NARROW | EXPLICIT_DEV)) === (NARROW | EXPLICIT_DEV),
+@@ -43,14 +47,20 @@ export function decodeConv(b) {
+ 		txDgid: (t & TX_DGID_SET) !== 0 ? t & DGID_MAX : rx,
+ 		// a destination of all spaces or all zeros reads as ALL
+ 		dest: unpackCall(b, 3) || DEST_ALL,
++		room: room !== null && room <= 99999 ? String(room).padStart(5, "0") : "",
+ 	};
+ }
+ 
+ export function encodeConv(p, prev = null) {
+-	const v = grow(prev, 13);
++	const hasRoom = validYsfRoom(p.room);
++	const v = grow(prev, hasRoom ? 16 : 13);
+ 	const rx = p.rxDgid >= 0 && p.rxDgid <= DGID_MAX ? p.rxDgid : 0;
+ 	const dt = p.dt & DT_MASK;
+-	v[0] = (v[0] & ~(DT_MASK | NARROW | EXPLICIT_DEV)) | dt | (p.narrow ? NARROW | EXPLICIT_DEV : 0);
++	v[0] = (v[0] & ~(DT_MASK | NARROW | EXPLICIT_DEV | ROOM)) | dt | (p.narrow ? NARROW | EXPLICIT_DEV : 0);
++	if (hasRoom) {
++		v[0] |= ROOM;
++		put24(v, 13, Number(p.room));
++	}
+ 	v[1] = rx;
+ 	v[2] = p.txDgid === rx ? 0 : TX_DGID_SET | (p.txDgid & DGID_MAX);
+ 	packCall(v, 3, !p.dest || p.dest === DEST_ALL ? DEST_ALL : p.dest);
+@@ -82,7 +92,7 @@ export const ysfKind = {
+ 	defaultTx: true,
+ 	recordFields: [],
+ 	flags: {},
+-	newParams: () => ({ dt: DT_VD1, narrow: false, rxDgid: 0, txDgid: 0, dest: DEST_ALL }),
++	newParams: () => ({ dt: DT_VD1, narrow: false, rxDgid: 0, txDgid: 0, dest: DEST_ALL, room: "" }),
+ 	decode: decodeConv,
+ 	encode: encodeConv,
+ 	fields: () => [
+@@ -91,9 +101,11 @@ export const ysfKind = {
+ 		dgidField("rxDgid", "editor.ysf.rx_dgid", { help: "editor.ysf.dgid_any" }),
+ 		// blank: the RX DG-ID
+ 		dgidField("txDgid", "editor.ysf.tx_dgid", { blank: (p) => p.rxDgid }),
++		{ key: "room", label: "editor.ysf.room", type: "text", help: "editor.ysf.room_help" },
+ 		{ key: "dest", label: "editor.ysf.dest", type: "text", blank: DEST_ALL, help: "editor.ysf.dest_help" },
+ 	],
+ 	validate(c, p, problem) {
++		if (p.room && !validYsfRoom(p.room)) problem.err("room", "ysf_room");
+ 		if (p.dest && (p.dest.length > CALLSIGN_LEN || /[^ -~]/.test(p.dest))) problem.warn("dest", "ysf_dest_chars");
+ 	},
+ 	settings: {
+diff --git a/site/tests/csv.test.mjs b/site/tests/csv.test.mjs
+index 54c6928..5743a78 100644
+--- a/site/tests/csv.test.mjs
++++ b/site/tests/csv.test.mjs
+@@ -126,8 +126,8 @@ test("YSF channels keep their channel mode, voice fields and transmit permission
+ 	assert.deepEqual(importTable(imported, exportTable(source, "channels"), "channels").problems, []);
+ 	const channels = decode(encode(imported)).channels;
+ 	assert.deepEqual(channels.map(({ kind, tagTx, params }) => ({ kind, tagTx, params })), [
+-		{ kind: 6, tagTx: false, params: { dt: 3, narrow: false, rxDgid: 17, txDgid: 45, dest: "CQCQCQ" } },
+-		{ kind: 6, tagTx: true, params: { dt: 2, narrow: true, rxDgid: 3, txDgid: 3, dest: "ALL" } },
++		{ kind: 6, tagTx: false, params: { dt: 3, narrow: false, rxDgid: 17, txDgid: 45, dest: "CQCQCQ", room: "" } },
++		{ kind: 6, tagTx: true, params: { dt: 2, narrow: true, rxDgid: 3, txDgid: 3, dest: "ALL", room: "" } },
+ 	]);
+ });
+ 
+diff --git a/site/tests/modes.test.mjs b/site/tests/modes.test.mjs
+index 6ac8a8d..706378c 100644
+--- a/site/tests/modes.test.mjs
++++ b/site/tests/modes.test.mjs
+@@ -578,7 +578,7 @@ test("vectors: NXDN conventional block, unit ID record", () => {
+ import * as ysf from "../static/js/codeplug/mode_ysf.js";
+ 
+ test("vectors: YSF conventional block, identity record", () => {
+-	const conv = (dt, narrow, rx, tx, dest) => ({ dt: parseInt(dt, 16), narrow: narrow === "1", rxDgid: parseInt(rx, 16), txDgid: parseInt(tx, 16), dest });
++	const conv = (dt, narrow, rx, tx, dest) => ({ dt: parseInt(dt, 16), narrow: narrow === "1", rxDgid: parseInt(rx, 16), txDgid: parseInt(tx, 16), dest, room: "" });
+ 	assert.ok(vectors("ysfconv").length >= 10);
+ 	for (const l of vectors("ysfconv")) {
+ 		const [b, ...p] = l.split(" ");
+@@ -588,6 +588,13 @@ test("vectors: YSF conventional block, identity record", () => {
+ 		const [dt, narrow, rx, tx, dest, b] = l.split(" ");
+ 		assert.equal(hexOf(ysf.encodeConv(conv(dt, narrow, rx, tx, dest))), b, l);
+ 	}
++	assert.ok(vectors("ysfroom").length >= 3);
++	for (const l of vectors("ysfroom")) {
++		const [room, b] = l.split(" ");
++		const p = { ...ysf.ysfKind.newParams(), dt: ysf.DT_VD2, room };
++		assert.deepEqual(ysf.decodeConv(bytes(b)), p);
++		assert.equal(hexOf(ysf.encodeConv(p)), b);
++	}
+ 	for (const l of vectors("ysfident")) {
+ 		const [b, src, down, up] = l.split(" ");
+ 		const call = (s) => (s === "-" ? "" : s);
+@@ -613,7 +620,7 @@ test("YSF: channel and the call signs round-trip; unknown bytes are kept", () =>
+ 	const d = decode(img);
+ 	const a = d.channels.find((c) => c.name === "YSF Ops");
+ 	assert.equal(a.kind, 6);
+-	assert.deepEqual(a.params, { dt: 2, narrow: true, rxDgid: 127, txDgid: 5, dest: "XE1ARS" });
++	assert.deepEqual(a.params, { dt: 2, narrow: true, rxDgid: 127, txDgid: 5, dest: "XE1ARS", room: "" });
+ 	assert.equal(a.tagTx, true);
+ 	assert.equal(a.mode, "dmr");
+ 	assert.equal(a.rxOnly, true, "the record is the safe stand-in");
+diff --git a/site/tests/ysf-deviation.test.mjs b/site/tests/ysf-deviation.test.mjs
+index 48b08c7..fe8cb2a 100644
+--- a/site/tests/ysf-deviation.test.mjs
++++ b/site/tests/ysf-deviation.test.mjs
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ import { test } from "node:test";
+ import assert from "node:assert/strict";
+-import { empty, encode, decode } from "../static/js/codeplug/model.js";
++import { empty, encode, decode, validate } from "../static/js/codeplug/model.js";
+ import { importTable, exportTable, parse } from "../static/js/codeplug/csv.js";
+ import { channelForm } from "../static/js/editor/views.js";
+ import { ysfKind } from "../static/js/codeplug/mode_ysf.js";
+@@ -41,3 +41,41 @@ test("Explicit low deviation survives CSV, channel edits and a binary round trip
+ 		assert.equal(saved.params.txDgid, 7);
+ 	}
+ });
++
++test("YSF room IDs survive the channel form, codeplug and CSV independently of voice settings", () => {
++	const m = empty();
++	const csv = "Name,Mode,RX Frequency,YSF DT,Deviation,TX DG-ID,Destination,YSF Room ID\n" +
++		"Fusion,YSF,435.000,DN,Narrow,7,CQ,00014\nOther,YSF,435.000,VW,Wide,8,ALL,99999\n";
++	assert.deepEqual(importTable(m, csv, "channels").problems, []);
++	const form = channelForm(m, k => k, { features: "YSF" });
++	const field = form.find(f => f.key === "k6.room");
++	const [ch] = m.channels;
++	assert.equal(field.get(ch), "00014");
++	const roundTrip = empty();
++	assert.deepEqual(importTable(roundTrip, exportTable(decode(encode(m)), "channels"), "channels").problems, []);
++	assert.deepEqual(roundTrip.channels.map(c => c.params.room), ["00014", "99999"]);
++	const original = { ...ch.params };
++	for (const room of ["00000", "76543", ""]) {
++		field.parse(ch, field.key, room);
++		assert.deepEqual(decode(encode(m)).channels[0].params, { ...original, room });
++	}
++	for (const bad of ["14", "0001x", "100000", "1.234"]) {
++		field.parse(ch, field.key, bad);
++		assert.ok(validate(m).some(p => p.code === "ysf_room"));
++		const data = "Name,Mode,RX Frequency,YSF Room ID\nBad,YSF,435.000," + bad + "\n";
++		assert.ok(importTable(empty(), data, "channels").problems.length);
++	}
++});
++
++test("A room needs its flag and three valid bytes, clearing it preserves later fields", () => {
++	const p = { ...ysfKind.newParams(), room: "00014" };
++	const raw = ysfKind.encode(p);
++	assert.deepEqual([...raw.slice(13)], [14, 0, 0]);
++	assert.equal(ysfKind.decode(raw.slice(0, 15)).room, "");
++	const tail = Uint8Array.of(...raw, 0xab);
++	const cleared = ysfKind.encode({ ...p, room: "" }, tail);
++	assert.equal(cleared[16], 0xab);
++	assert.equal(ysfKind.decode(cleared).room, "");
++	raw[15] = 2;
++	assert.equal(ysfKind.decode(raw).room, "");
++});
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 511336c..6a4af16 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13509,6 +13509,54 @@ static void test_ysf_quick(void)
+ 	ysf_conv_cfg_t cc;
+ 	CHECK(ysf_conv_load(3, &chans[3], &cc) && cc.conv.dt == YSF_DT_VD_MODE2 && cc.conv.narrow);
+ 	CHECK(strcmp(cc.id.src, "XE1ABC") == 0);
++	CHECK(!cc.conv.has_room && !(sm.view.ysf.flags & RADIO_YSF_HAS_ROOM));
++
++	// A refused request stays out of Save channel. A manual link is temporary until explicitly saved.
++	sm.set.tx_inhibit = true;
++	CHECK(ui_svc_ysf_wx(YSF_WX_LINK, 14, sm.view.ch.rx_hz));
++	CHECK(!hw.keyed && !sm.view.temporary);
++	sm.set.tx_inhibit = false;
++	sm.set.talk_permit = false;
++	CHECK(ui_svc_ysf_wx(YSF_WX_LINK, 32453, sm.view.ch.rx_hz));
++	CHECK(hw.keyed && sm.view.temporary);
++	run(1500);
++	wx_reply_on_air(0x41, '3', 42, 0);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_LINKED);
++	CHECK(ysf_conv_load(3, &chans[3], &cc) && !cc.conv.has_room);
++	CHECK(ui_svc_save_channel());
++	storage_job_poll();
++	run(100);
++	CHECK(!sm.view.temporary && ysf_conv_load(3, &chans[3], &cc));
++	CHECK(cc.conv.has_room && cc.conv.room == 32453 && cc.conv.narrow && cc.conv.rx_dgid == 42 &&
++	      !strcmp(cc.conv.dest, "XE1XYZ"));
++
++	// Two memories on the same frequency. Recalling either is silent. Only the explicit request keys TX.
++	add(4, "Other room", 446100000, RADIO_MODE_DMR, false, 2);
++	CHECK(ysf_conv_save(4, &chans[4], &conv));
++	req(RREQ_ZONE_POS, 3);
++	run(100);
++	CHECK(sm.view.channel_number == 4 && !hw.keyed && !(sm.view.ysf.flags & RADIO_YSF_HAS_ROOM));
++	req(RREQ_ZONE_POS, 2);
++	run(100);
++	CHECK(!hw.keyed && (sm.view.ysf.flags & RADIO_YSF_HAS_ROOM) && sm.view.ysf.saved_room == 32453);
++	CHECK(ui_svc_ysf_wx(YSF_WX_LINK, sm.view.ysf.saved_room, sm.view.ch.rx_hz));
++	CHECK(hw.keyed && !sm.view.temporary);
++	run(1500);
++	wx_reply_on_air(0x41, '3', 42, 0);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_LINKED);
++	CHECK(ui_svc_ysf_wx(YSF_WX_UNLINK, 0, sm.view.ch.rx_hz));
++	run(1500);
++	wx_reply_on_air(0x41, '2', 42, 0);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_UNLINKED && !sm.view.temporary && sm.view.ysf.saved_room == 32453);
++	CHECK(ui_svc_air_code(17));
++	run(50);
++	CHECK(ui_svc_save_channel());
++	storage_job_poll();
++	run(100);
++	CHECK(ysf_conv_load(3, &chans[3], &cc) && cc.conv.has_room && cc.conv.room == 32453 && cc.conv.tx_dgid == 17);
++	req(RREQ_ZONE_POS, 0);
++	run(100);
++	CHECK(sm.view.ch.mode == RADIO_MODE_FM && !(sm.view.ysf.flags & RADIO_YSF_HAS_ROOM));
+ 	kv_t3_clear();
+ 	cp_radio_name = "";
+ }
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 16e99b9..db237d1 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1271,10 +1271,13 @@ void radio_ysf_settings(radio_ysf_settings_t *s)
+ }
+ bool ysf_conv_load(uint16_t number, const channel_t *ch, ysf_conv_cfg_t *out)
+ {
+-	(void)number;
+ 	if (ch->kind != CODEPLUG_KIND_YSF)
+ 		return false;
+ 	*out = (ysf_conv_cfg_t){ .conv = { .dt = YSF_DT_VD_MODE2, .dest = "ALL" } };
++#if CONFIG_P25 || CONFIG_NXDN
++	if (sim_air(number) != NULL)
++		out->conv = sim_air(number)->ysf;
++#endif
+ 	return true;
+ }
+ #endif
+@@ -1653,6 +1656,19 @@ static void load_channel(void)
+ 	view.channel_number = z.channels[view.zone_pos];
+ 	codeplug_channel(view.channel_number, &ch_saved);
+ 	view.ch = ch_saved;
++#if CONFIG_YSF
++	ysf_conv_cfg_t cfg;
++	view.ysf.flags &= (uint8_t)~RADIO_YSF_HAS_ROOM;
++	if (ysf_conv_load(view.channel_number, &view.ch, &cfg)) {
++		view.ch.mode = RADIO_MODE_YSF;
++		view.ysf.fit = AIR_FIT_RX | AIR_FIT_TX;
++		view.ysf.flags = RADIO_YSF_ON;
++		if (cfg.conv.has_room) {
++			view.ysf.flags |= RADIO_YSF_HAS_ROOM;
++			view.ysf.saved_room = cfg.conv.room;
++		}
++	}
++#endif
+ 	view.power = board.power_default;
+ 	view.temp = 0;
+ 	view.temporary = false;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 67f2343..274b2b4 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -868,6 +868,23 @@ static const flow_t flows[] = {
+ 	{ "E the knob steps on from a typed tone", "ok 5 up up ok down down down down down down down down", "ok 8 8 5 up ok", "shows=91.5", 6, false },
+ #endif
+ #if CONFIG_YSF
++#define ROOM_EDIT "chkind:3,ysf ok 5 ok down down down down down down ok"
++#define ROOM_RECALL ROOM_EDIT " 0 0 0 1 4 ok long:ok showhome up down"
++	{ "E YSF room needs all five digits", ROOM_EDIT, "1 2 ok",
++	  "toast=Enter_a_5-digit_ID writes=0", 3, false },
++	{ "E YSF stored room prefilled", ROOM_RECALL, "quick 9",
++	  "screen=wiresx shows=00014 shows=Ready writes=1", 2, true },
++	{ "E YSF accept the preset", ROOM_RECALL, "quick 9 ok ok",
++	  "screen=wiresx shows=00014 shows=Waiting_for_node writes=1", 4, true },
++	{ "E YSF clear the stored room", ROOM_RECALL,
++	  "ok 5 ok down down down down down down ok ok long:ok showhome up down quick 9",
++	  "screen=wiresx focus=Find_node hides=00014 writes=2", 19, true },
++	{ "E YSF stored room speed dial", ROOM_RECALL, "long:9",
++	  "screen=wiresx shows=00014 shows=Waiting_for_node writes=1", 1, true },
++	{ "E YSF override the preset", ROOM_RECALL, "quick 9 ok 4 3",
++	  "screen=wiresx shows=43 hides=00014 writes=1", 5, true },
++#undef ROOM_RECALL
++#undef ROOM_EDIT
+ 	{ "E stored YSF saves without a TX contact", "chkind:3,ysf ok 5 ok", "ok long:7 ok long:ok",
+ 	  "toast=Saved_channel_3 writes=1 shows=YSF", 4, true },
+ #endif
+diff --git a/tests/host/ysfCodeplugTest.c b/tests/host/ysfCodeplugTest.c
+index f3e8bef..ecf3aa5 100644
+--- a/tests/host/ysfCodeplugTest.c
++++ b/tests/host/ysfCodeplugTest.c
+@@ -88,13 +88,25 @@ static void test_vectors(void)
+ 			ysf_conv_t c;
+ 			ysf_conv_decode(b, unhex(w[1], b, sizeof b), &c);
+ 			CHECK(c.dt == h(w[2]) && c.narrow == (h(w[3]) != 0) && c.rx_dgid == h(w[4]) && c.tx_dgid == h(w[5]) &&
+-			      strcmp(c.dest, w[6]) == 0);
++			      strcmp(c.dest, w[6]) == 0 && !c.has_room);
+ 		} else if (strcmp(w[0], "ysfenc") == 0) {
+-			ysf_conv_t c = { (uint8_t)h(w[1]), h(w[2]) != 0, (uint8_t)h(w[3]), (uint8_t)h(w[4]), "" };
++			ysf_conv_t c = { (uint8_t)h(w[1]), h(w[2]) != 0, (uint8_t)h(w[3]), (uint8_t)h(w[4]), "", false, 0 };
+ 			uint8_t e[YSF_CP_CONV_LEN];
+ 			strcpy(c.dest, w[5]);
+-			ysf_conv_encode(&c, e);
+-			CHECK(unhex(w[6], b, sizeof b) == YSF_CP_CONV_LEN && memcmp(e, b, YSF_CP_CONV_LEN) == 0);
++			CHECK(ysf_conv_encode(&c, e) == YSF_CP_BASE_LEN);
++			CHECK(unhex(w[6], b, sizeof b) == YSF_CP_BASE_LEN && memcmp(e, b, YSF_CP_BASE_LEN) == 0);
++		} else if (strcmp(w[0], "ysfroom") == 0) {
++			ysf_conv_t c = { .dt = YSF_DT_VD_MODE2, .has_room = true, .room = (uint32_t)atoi(w[1]) }, back;
++			uint8_t e[YSF_CP_CONV_LEN];
++			CHECK(ysf_conv_encode(&c, e) == sizeof e);
++			CHECK(unhex(w[2], b, sizeof b) == sizeof e && memcmp(e, b, sizeof e) == 0);
++			ysf_conv_decode(b, sizeof e, &back);
++			CHECK(back.has_room && back.room == c.room);
++			ysf_conv_decode(b, sizeof e - 1, &back);
++			CHECK(!back.has_room);
++			b[15] = 2;	// beyond five digits
++			ysf_conv_decode(b, sizeof e, &back);
++			CHECK(!back.has_room);
+ 		} else if (strcmp(w[0], "ysfident") == 0) {
+ 			ysf_identity_t id;
+ 			ysf_identity_decode(b, unhex(w[1], b, sizeof b), &id);
+@@ -137,8 +149,8 @@ static void test_conv_load(void)
+ 	fresh();
+ 	c = make("YSF Ops", 439250000, 434250000);
+ 	CHECK(codeplug_set_channel(10, &c));
+-	ysf_conv_encode(&yc, blk);
+-	CHECK(codeplug_tag_write(10, "YSF Ops", &t, blk, sizeof blk));
++	uint16_t len = ysf_conv_encode(&yc, blk);
++	CHECK(codeplug_tag_write(10, "YSF Ops", &t, blk, len));
+ 	CHECK(codeplug_channel(10, &c) && c.kind == CODEPLUG_KIND_YSF && !c.rx_only);
+ 	// Run where the board's air interface carries YSF, parked elsewhere, whatever the codec says
+ 	fits = false;
+@@ -234,6 +246,10 @@ static void test_conv_save(void)
+ 	codeplug_tag_remove(30);
+ 	CHECK(codeplug_channel(30, &r) && r.kind == CODEPLUG_KIND_NONE && r.mode == RADIO_MODE_DMR && r.rx_only);
+ 	CHECK(ysf_conv_save(30, &c, &yc) && codeplug_channel(30, &r) && r.kind == CODEPLUG_KIND_YSF);
++	CHECK(ysf_conv_load(30, &r, &back) && !back.conv.has_room);
++	yc.has_room = true;
++	yc.room = 99999;
++	CHECK(ysf_conv_save(30, &r, &yc));
+ 	// Renamed from the radio: the tag follows, its block kept
+ 	strcpy(r.name, "Saved");
+ 	r.rx_only = true;
+@@ -242,7 +258,7 @@ static void test_conv_save(void)
+ 	// A copy at another number takes the tag
+ 	CHECK(codeplug_set_channel(31, &r) && codeplug_tag_copy(30, 31, &r));
+ 	CHECK(codeplug_channel(31, &r) && r.kind == CODEPLUG_KIND_YSF && ysf_conv_load(31, &r, &back) &&
+-	      back.conv.tx_dgid == 13);
++	      back.conv.tx_dgid == 13 && back.conv.has_room && back.conv.room == 99999);
+ 	// Receive only from the radio: the tag says so
+ 	c.rx_only = true;
+ 	CHECK(ysf_conv_save(32, &c, &yc) && codeplug_channel(32, &r) && r.kind == CODEPLUG_KIND_YSF && r.rx_only);
+@@ -256,7 +272,10 @@ static void test_conv_save(void)
+ 		ysf_conv_t ed = { .dt = YSF_DT_VD_MODE2, .narrow = true, .rx_dgid = 21, .tx_dgid = 22, .dest = "XE1ARS" };
+ 		channel_t base = make("Keep", 439250000, 434250000);
+ 
+-		ysf_conv_encode(&yc, longer);
++		yc.has_room = true;
++		yc.room = 14;
++		CHECK(ysf_conv_encode(&yc, longer) == YSF_CP_CONV_LEN);
++		yc.has_room = false;
+ 		memcpy(&longer[YSF_CP_CONV_LEN], "\xA1\xA2\xA3", 3);
+ 		CHECK(codeplug_set_channel(33, &base) && codeplug_tag_write(33, "Keep", &kt, longer, sizeof longer));
+ 		CHECK(codeplug_channel(33, &r) && r.kind == CODEPLUG_KIND_YSF && r.system == 2 && r.rx_only);
+@@ -269,7 +288,7 @@ static void test_conv_save(void)
+ 		CHECK(codeplug_tag_read(33, &rt) && rt.flags == (CODEPLUG_TAG_FALLBACK | CODEPLUG_TAG_TX | 0x40u) &&
+ 		      rt.fb_chan == 30 && rt.fb_check == 0x1234 && rt.len == CODEPLUG_TAG_HEAD_MAX + sizeof longer);
+ 		CHECK(ysf_conv_load(33, &r, &back) && back.conv.dt == YSF_DT_VD_MODE2 && back.conv.narrow &&
+-		      back.conv.rx_dgid == 21 && back.conv.tx_dgid == 22 && strcmp(back.conv.dest, "XE1ARS") == 0);
++		      back.conv.rx_dgid == 21 && back.conv.tx_dgid == 22 && strcmp(back.conv.dest, "XE1ARS") == 0 && !back.conv.has_room);
+ 		CHECK(codeplug_tag_params(33, &r, raw, sizeof longer) == (int)sizeof longer &&
+ 		      memcmp(&raw[YSF_CP_CONV_LEN], "\xA1\xA2\xA3", 3) == 0);
+ 	}
+@@ -285,8 +304,8 @@ static void test_conv_save(void)
+ 		fm.mode = RADIO_MODE_FM;
+ 		fm.bw = RADIO_BW_25K;
+ 		fm.rx_only = false;
+-		ysf_conv_encode(&yc, blk);
+-		CHECK(codeplug_set_channel(34, &fm) && codeplug_tag_write(34, "Mixed", &mt, blk, sizeof blk));
++		uint16_t len = ysf_conv_encode(&yc, blk);
++		CHECK(codeplug_set_channel(34, &fm) && codeplug_tag_write(34, "Mixed", &mt, blk, len));
+ 		CHECK(codeplug_channel(34, &r) && r.kind == CODEPLUG_KIND_YSF && r.rx_only && r.mode == RADIO_MODE_FM &&
+ 		      r.bw == RADIO_BW_25K);
+ 		r.mode = RADIO_MODE_YSF;
+diff --git a/tests/vectors/channel-modes.txt b/tests/vectors/channel-modes.txt
+index e64ec28..6d61074 100644
+--- a/tests/vectors/channel-modes.txt
++++ b/tests/vectors/channel-modes.txt
+@@ -155,6 +155,11 @@ ysfenc 3 0 A A CQ 030A0043512020202020202020
+ ysfenc 3 1 A A CQ 0F0A0043512020202020202020
+ ysfenc 0 1 0 7F ALL 0C00FF414C4C20202020202020
+ ysfenc 0 0 A 0 XE1 000A8058453120202020202020
++
++# ysfroom <5-digit WIRES-X ID> <DN, normal deviation, DG-ID 00, ALL, saved room>
++ysfroom 00000 120000414C4C20202020202020000000
++ysfroom 00014 120000414C4C202020202020200E0000
++ysfroom 99999 120000414C4C202020202020209F8601
+ #
+ # ysfident <record> <source> <downlink> <uplink>: decoding the radio-wide YSF identity record ("-" is empty)
+ ysfident - - - -

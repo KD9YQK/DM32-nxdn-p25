@@ -13,6 +13,7 @@ name: Firmware
 on:
   push:
     branches: [main]
+    paths-ignore: [".github/workflows/dm32-languages.yml"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -120,7 +121,7 @@ jobs:
             dmrFecTest dmrRxChainTest dmrDataTest dmrDataServiceTest dmrDataServiceTestNoTms
             radioCoreTest t3CodeplugTest t3PduTest t3MsTest t3AccessTest t3ViewTest
             nxdnTest nxdnCodeplugTest nxdnScrambleTest nxdnEngineTest nxdnEngineTestAes nxdnEngineTestScramble radioCoreTestNxdnScrambler ambeVoiceReplayTest radioFeaturesReplayTest
-            aesTest ysfTest ysfEngineTest radioCoreTestYsf
+            aesTest ysfTest ysfCodeplugTest ysfEngineTest radioCoreTestYsf
             cpsFastTest radioCoreTestP25T radioCoreTestP25Nxdn radioCoreTestAirInterop fd6818Test m17Test m17VoiceTest radioCoreTestM17 radioCoreTestDstar dstarTxEqTest dstarLateHeaderTest
             ambeVoiceRxTrimTest p25CodeplugTest satelliteStoreTest satelliteChannelsTest satelliteOrbitTest satelliteServiceTest
             mmdvmTest codeplugEditTest codeplugEditTestDstar codeplugTagTest settingsTest uiFlowTest uiFlowTestReplay uiFlowTestDstar uiFlowTestNxdnScrambler"
@@ -197,7 +198,7 @@ jobs:
           make -C build/current/tests/host cpsSim gfxSplashTest
           (cd build/current/tests/host && ./gfxSplashTest)
           build/current/tests/host/cpsSim --populate --dump "$RFOUNDRY_SITE_FIXTURES/codeplug_sim.bin" </dev/null
-          node --test build/current/site/tests/{modes,dpmr446,editor,csv,channel-aes,bootimage,p25-lists,protected-backup}.test.mjs
+          node --test build/current/site/tests/{modes,dpmr446,editor,csv,ysf-deviation,channel-aes,bootimage,p25-lists,protected-backup}.test.mjs
 
       - name: Check the P25 and NXDN bench tools
         run: |

@@ -1,0 +1,148 @@
+--- a/core/radio/monitor_cw.h
++++ b/core/radio/monitor_cw.h
+@@ -7,7 +7,7 @@
+ #include <stddef.h>
+ /* Hardware-independent prototype. The radio task must own tuning and inhibit TX. */
+ enum mc_mode { MC_UNKNOWN, MC_FM, MC_DMR, MC_P25, MC_NXDN48, MC_NXDN96, MC_YSF, MC_M17, MC_DSTAR, MC_CW, MC_DPMR };
+-enum mc_filter { MC_ANALOG=1, MC_DIGITAL=2, MC_BOTH=3, MC_MORSE=4, MC_FREQ_COPY=8 };
++enum mc_filter { MC_ANALOG=1, MC_DIGITAL=2, MC_BOTH=3, MC_MORSE=4, MC_FREQ_COPY=8, MC_SKIP_UNKNOWN=16 };
+ enum mc_action { MC_IDLE, MC_TUNE, MC_PROBE, MC_FOUND, MC_STOP };
+ enum mc_state { MC_OFF, MC_SETTLE, MC_LISTEN, MC_VERIFY, MC_HELD, MC_PAUSED };
+ #define MC_LIST_MAX 16u
+@@ -65,7 +65,7 @@
+     return mc_stop(s);
+ }
+ static inline enum mc_action mc_start(struct mc_scan *s, const struct mc_cfg *c, uint32_t now, mc_allowed allowed, void *ctx) {
+-    if (!allowed || c->list_count>MC_LIST_MAX || !c->lo || c->hi<c->lo || c->step<10 || c->settle<25 || c->dwell<75 || !c->verify || c->threshold < -150 || c->threshold > -30 || !c->filter || (c->filter != MC_FREQ_COPY && (c->filter & ~7u))) return mc_stop(s);
++    if (!allowed || c->list_count>MC_LIST_MAX || !c->lo || c->hi<c->lo || c->step<10 || c->settle<25 || c->dwell<75 || !c->verify || c->threshold < -150 || c->threshold > -30 || (c->filter != MC_FREQ_COPY && (!(c->filter & 7u) || (c->filter & ~(7u | MC_SKIP_UNKNOWN))))) return mc_stop(s);
+     s->cfg=*c; s->hz=0; return mc_advance(s,now,allowed,ctx);
+ }
+ static inline void mc_pause(struct mc_scan *s) { if (s->state!=MC_OFF) s->state=MC_PAUSED; }
+@@ -91,7 +91,7 @@
+     }
+     if (s->state==MC_VERIFY && now-s->since>=s->cfg.verify) {
+         /* Unknown strong RF is useful only in combined FM/digital discovery. */
+-        if ((s->cfg.filter & MC_BOTH)==MC_BOTH && strong && a.evidence==MC_UNKNOWN) { s->mode=MC_UNKNOWN; s->state=MC_HELD; return MC_FOUND; }
++        if ((s->cfg.filter & MC_BOTH)==MC_BOTH && !(s->cfg.filter & MC_SKIP_UNKNOWN) && strong && a.evidence==MC_UNKNOWN) { s->mode=MC_UNKNOWN; s->state=MC_HELD; return MC_FOUND; }
+         return mc_advance(s,now,allowed,ctx);
+     }
+     if (s->state==MC_LISTEN && now-s->since>=s->cfg.dwell &&
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -842,7 +842,8 @@
+ bool radio_req_monitor_scan_start(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz, int16_t threshold_dbm, uint8_t filter)
+ {
+ 	if (requests == NULL || step_hz < 6250 || lo_hz > hi_hz || threshold_dbm < -150 ||
+-	    threshold_dbm > -30 || !filter || (filter != MC_FREQ_COPY && (filter & ~(MC_BOTH | MC_MORSE))))
++	    threshold_dbm > -30 || (filter != MC_FREQ_COPY && (!(filter & (MC_BOTH | MC_MORSE)) ||
++	    (filter & ~(MC_BOTH | MC_MORSE | MC_SKIP_UNKNOWN)))))
+ 		return false;
+ 	xSemaphoreTake(view_lock, portMAX_DELAY);
+ 	bool sent = false;
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -10532,8 +10532,7 @@
+ 	return sm->monitor_session.scan.cfg.filter != MC_FREQ_COPY || board.radio->frequency_copy(true);
+ }
+ 
+-// Analog-only filtering still checks the available digital decoders, so a
+-// verified digital burst cannot become an FM candidate.
++// Use the same analog-only selection for the probe list and verification budget.
+ static bool monitor_pick_probe(radio_sm_t *sm)
+ {
+ 	const struct mc_cfg *cfg = &sm->monitor_session.scan.cfg;
+@@ -10550,7 +10549,7 @@
+ 			continue;
+ 		if (p->mode == MC_CW && !(cfg->filter & MC_MORSE))
+ 			continue;
+-		if (p->mode != MC_CW && p->mode != MC_FM && !(cfg->filter & MC_BOTH))
++		if (p->mode != MC_CW && p->mode != MC_FM && !(cfg->filter & MC_DIGITAL))
+ 			continue;
+ 		return monitor_tune_profile(sm, sm->monitor_session.scan.hz, p);
+ 	}
+@@ -10586,7 +10585,8 @@
+ 	cfg.enabled = 0;
+ 	for (uint8_t i = 0; i < MONITOR_PROBES; i++) {
+ 		const monitor_probe_t *p = &monitor_probes[i];
+-		if (!monitor_mode_ready(p) || (p->mode == MC_CW && !(cfg.filter & MC_MORSE)) ||
++		if ((p->mode != MC_CW && p->mode != MC_FM && !(cfg.filter & MC_DIGITAL)) ||
++		    !monitor_mode_ready(p) || (p->mode == MC_CW && !(cfg.filter & MC_MORSE)) ||
+ 		    (cfg.auto_digital && (p->mode == MC_CW || p->mode == MC_FM)) ||
+ 		    (cfg.probe_mask && !(cfg.probe_mask & (1u << p->mode))))
+ 			continue;
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8240,7 +8240,7 @@
+ };
+ 
+ #if CONFIG_MONITOR_SCAN
+-enum { MS_START, MS_BAND, MS_LO, MS_HI, MS_STEP, MS_RSSI, MS_FILTER, MS_CONFIG_COUNT };
++enum { MS_START, MS_BAND, MS_LO, MS_HI, MS_STEP, MS_RSSI, MS_FILTER, MS_SKIP_UNKNOWN, MS_CONFIG_COUNT };
+ enum { MS_PAUSE, MS_SKIP, MS_SAVE, MS_STOP, MS_FREQ, MS_SIGNAL, MS_MODE, MS_CC, MS_TS, MS_TG, MS_ID,
+        MS_SOURCE, MS_VOICE, MS_NET, MS_SYS, MS_SITE, MS_UNMAPPED, MS_SRC_ID, MS_ACTIVE_COUNT };
+ static const uint32_t monitor_steps[] = { 6250, 12500, 25000, 50000, 100000 };
+@@ -8248,6 +8248,7 @@
+ #define MONITOR_ALL_BANDS UINT8_MAX
+ static uint8_t monitor_band = MONITOR_ALL_BANDS, monitor_step = 1, monitor_filter, monitor_edit, monitor_length;
+ static uint32_t monitor_band_lo, monitor_band_hi;
++static bool monitor_skip_unknown;
+ static int16_t monitor_threshold = -75;
+ static char monitor_digits[UI_ENTRY_MAX + 1u];
+ 
+@@ -8383,6 +8384,7 @@
+ 		TRN(MSCAN_START, "Start sweep"), TRN(MSCAN_BAND, "Band"),
+ 		TRN(TOOLS_ROW_SCAN_LOW, "Scan low"), TRN(TOOLS_ROW_SCAN_HIGH, "Scan high"),
+ 		TRN(MSCAN_STEP, "Frequency step"), TRN(MSCAN_THRESHOLD, "RSSI threshold"), TRN(LABEL_MODE, "Mode"),
++		TRN(MSCAN_SKIP_UNKNOWN, "Skip unknown"),
+ 	};
+ 	str_copy(it->label, sizeof it->label, tr(names[i]));
+ 	sbuf_t b;
+@@ -8418,6 +8420,7 @@
+ 		sb_i32(&b, monitor_threshold);
+ 		sb_str(&b, " dBm");
+ 		break;
++	case MS_SKIP_UNKNOWN: sb_str(&b, monitor_skip_unknown ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off")); break;
+ 	case MS_FILTER: sb_str(&b, monitor_filter_name()); break;
+ 	default: break;
+ 	}
+@@ -8646,7 +8649,7 @@
+ 		if (!idle || monitor_lo > monitor_hi || !monitor_frequency_allowed(monitor_lo) ||
+ 		    !monitor_frequency_allowed(monitor_hi) ||
+ 		    !radio_req_monitor_scan_start(monitor_lo, monitor_hi, monitor_steps[monitor_step],
+-						  monitor_threshold, filters[monitor_filter]))
++						  monitor_threshold, filters[monitor_filter] | (monitor_skip_unknown ? MC_SKIP_UNKNOWN : 0)))
+ 			ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
+ 		return;
+ 	}
+@@ -8681,6 +8684,7 @@
+ 		if (monitor_threshold + direction >= -120 && monitor_threshold + direction <= -30)
+ 			monitor_threshold = (int16_t)(monitor_threshold + direction);
+ 		break;
++	case MS_SKIP_UNKNOWN: monitor_skip_unknown = !monitor_skip_unknown; break;
+ 	case MS_FILTER:
+ 		monitor_filter = (uint8_t)((monitor_filter + monitor_filter_count() + direction) % monitor_filter_count());
+ 		break;
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -14370,12 +14370,21 @@
+ 	board_rx_ext_set(false);
+ 
+ 	// No decodable frames and a sustained quiet discriminator is the FM candidate, not a digital hit.
++	struct mc_cfg skip = cfg;
++	skip.filter |= MC_SKIP_UNKNOWN;
++	hw.st.rssi_dbm = -72;
++	hw.st.noise = 120;
++	CHECK(radio_sm_monitor_start(&sm, &skip, now));
++	run(sm.monitor_session.scan.cfg.verify + 250);
++	CHECK(sm.view.monitor_scan.state != MC_HELD && !hw.audio && hw.rx_hz != cfg.lo);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
+ 	struct mc_cfg analog = cfg;
+ 	analog.hi = analog.lo;
+ 	analog.filter = MC_ANALOG;
+ 	hw.st.rssi_dbm = -72;
+ 	hw.st.noise = 20;
+ 	CHECK(radio_sm_monitor_start(&sm, &analog, now));
++	CHECK(sm.monitor_session.scan.cfg.enabled == (1u << MC_FM));
+ 	run(4300);
+ 	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.mode == MC_FM && hw.audio);
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);

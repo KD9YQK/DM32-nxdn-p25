@@ -519,10 +519,10 @@ index e927e72b..9c428b40 100644
 @@ -37,6 +37,8 @@
  
  // Position format values stored in settings_t.pos_format.
- enum { UI_POS_DEGREES, UI_POS_DMS, UI_POS_GRID, UI_POS_UTM };
+ enum { UI_POS_DEGREES, UI_POS_DMS, UI_POS_GRID, UI_POS_UTM, UI_POS_MGRS };
 +// UI_SET_UNITS (fmt.h fmt_imperial)
 +enum { UI_UNITS_METRIC, UI_UNITS_IMPERIAL };
- #define UI_POS_FORMAT_MAX (CONFIG_GPS_UTM ? UI_POS_UTM : UI_POS_GRID)
+ #define UI_POS_FORMAT_MAX (CONFIG_GPS_UTM ? UI_POS_MGRS : UI_POS_GRID)
  
  // The UI services' one radio view copy (the UI task's only; too big for its stack). A service fetches it with
 @@ -521,7 +523,8 @@ typedef enum {

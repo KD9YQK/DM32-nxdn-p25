@@ -1,0 +1,240 @@
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -207,6 +207,10 @@
+ enum { A_TALK, A_PRIVATE, A_MESSAGE, A_CHECK, A_ALERT, A_POSITION, A_SAVE_CONTACT, A_SPEAK, A_SAVE_CHANNEL,
+        A_MAKE_DEFAULT, A_POLL };
+ 
++#if CONFIG_CONTACT_EDIT
++static void rename_contact(uint16_t slot);
++#endif
++
+ static uint8_t act_list(uint8_t *out)
+ {
+ 	uint8_t n = 0;
+@@ -214,7 +218,7 @@
+ 		out[n++] = A_TALK;
+ 		out[n++] = A_MAKE_DEFAULT;
+ 		out[n++] = A_MESSAGE;
+-		if (CONFIG_CONTACT_EDIT && !ui_target.saved && ui_target.id != 0xFFFFFFu)
++		if (CONFIG_CONTACT_EDIT && (!ui_target.saved || ui_frame()->arg) && ui_target.id != 0xFFFFFFu)
+ 			out[n++] = A_SAVE_CONTACT;
+ 	} else {
+ 		static const uint8_t person[] = { A_TALK, A_PRIVATE, A_MESSAGE, A_CHECK, A_ALERT, A_POSITION,
+@@ -304,6 +308,10 @@
+ 			it->flags |= UI_ITEM_DIM;
+ 		break;
+ 	case A_SAVE_CONTACT:
++		if (CONFIG_CONTACT_EDIT && ui_target.saved && ui_frame()->arg) {
++			sb_str(&b, TR(ZONE_ROW_RENAME, "Rename"));
++			break;
++		}
+ 		sb_str(&b, ui_target.saved ? TR(ACT_ROW_IN_CONTACTS, "In contacts") :
+ 			TR(ACT_ROW_SAVE_AS_CONTACT, "Save as contact"));
+ 		if (ui_target.saved || !CONFIG_CONTACT_EDIT)
+@@ -398,6 +406,10 @@
+ 		break;
+ 	case A_SAVE_CONTACT:
+ #if CONFIG_CONTACT_EDIT
++		if (ui_target.saved && ui_frame()->arg) {
++			rename_contact(ui_frame()->arg);
++			break;
++		}
+ 		if (!ui_target.saved) {
+ 			ui_new_contact(&ui_target);
+ 			break;
+@@ -746,8 +758,12 @@
+ static void contacts_context(uint16_t i)
+ {
+ 	ui_target_t t;
+-	if (contacts_list_target(i, &t))
++	if (contacts_list_target(i, &t)) {
++		uint16_t slot = (uint16_t)(ui_filter_raw(i) - CONTACTS_NEW + 1u);
+ 		ui_open_actions(&t);
++		if (CONFIG_CONTACT_EDIT && ui_frame()->scr == SCR_ACTIONS)
++			ui_frame()->arg = slot;
++	}
+ }
+ 
+ static const ui_scr_def_t contacts_screen = {
+@@ -5261,6 +5277,30 @@
+ // once, and RAM is short
+ _Static_assert(CT_ID_DIGITS <= CE_DIGITS, "the ID's digits fit ced_digits");
+ 
++static void rename_kept(void)
++{
++	if (!ct.name[0]) {
++		ui_toast(TR(TOAST_NAME_FIRST, "Give it a name first"));
++		return;
++	}
++	if (ui_frame()->scr != SCR_ACTIONS || !ui_svc_write_contact(ui_frame()->arg, &ct, true)) {
++		ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
++		return;
++	}
++	strcpy(ui_target.name, ct.name);
++	ui_toast(TR(ZONE_TOAST_RENAMED, "Renamed"));
++}
++
++static void rename_contact(uint16_t slot)
++{
++	if (!codeplug_contact(slot, &ct) || ct.id != ui_target.id ||
++	    (ct.type != CONTACT_PRIVATE) != ui_target.group) {
++		ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
++		return;
++	}
++	ui_menu_text_open(ct.name, CODEPLUG_NAME_LEN, rename_kept);
++}
++
+ void ui_new_contact(const ui_target_t *t)
+ {
+ 	memset(&ct, 0, sizeof ct);
+@@ -5380,7 +5420,7 @@
+ 		ui_toast(why);
+ 		return;
+ 	}
+-	if (!ui_svc_write_contact(slot, &ct)) {
++	if (!ui_svc_write_contact(slot, &ct, false)) {
+ 		ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
+ 		return;
+ 	}
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -176,7 +176,7 @@
+ #if CONFIG_CONTACT_EDIT
+ // Store a contact (the contact editor, ui.md 2.4) at index 1..CODEPLUG_CONTACTS_MAX, as a storage job. false: a write
+ // is still going on, or no codeplug storage in this build
+-bool ui_svc_write_contact(uint16_t index, const contact_t *c);
++bool ui_svc_write_contact(uint16_t index, const contact_t *c, bool rename);
+ #endif
+ // The zone editor (ui.md 2.2): op is queued and runs as a storage job (zone_edit_apply), in order; the radio follows
+ // zone indexes it moves. A refusal in the job raises UI_EV_SAVE_FAILED and drops what was queued after it. false:
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -98,7 +98,7 @@
+ }
+ #endif
+ #if CONFIG_CONTACT_EDIT
+-WEAK bool ui_svc_write_contact(uint16_t index, const contact_t *c) { (void)index; (void)c; return false; }
++WEAK bool ui_svc_write_contact(uint16_t index, const contact_t *c, bool rename) { (void)rename; (void)index; (void)c; return false; }
+ #endif
+ WEAK bool ui_svc_zone_edit(const zone_op_t *op) { (void)op; return false; }
+ WEAK void ui_svc_zone_poll(void) { }
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1938,18 +1938,19 @@
+ static void write_contact_job(void *ctx)
+ {
+ 	(void)ctx;
+-	if (!codeplug_set_contact(job.channel, &job.contact)) {
++	if (!(job.temp ? codeplug_rename_contact(job.channel, &job.contact) : codeplug_set_contact(job.channel, &job.contact))) {
+ 		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
+ 	}
+ }
+ 
+-bool ui_svc_write_contact(uint16_t index, const contact_t *c)
++bool ui_svc_write_contact(uint16_t index, const contact_t *c, bool rename)
+ {
+ 	if (index == 0 || index > CODEPLUG_CONTACTS_MAX || job_busy()) {
+ 		return false;
+ 	}
+ 	job.channel = index;
+ 	job.contact = *c;
++	job.temp = rename;
+ 	return cp_post(write_contact_job);
+ }
+ #endif
+--- a/core/codeplug/codeplug.h
++++ b/core/codeplug/codeplug.h
+@@ -301,6 +301,7 @@
+ 
+ bool codeplug_set_dmr_id(uint32_t id);		// 1..CODEPLUG_DMR_ID_MAX, 0 = none
+ bool codeplug_set_contact(uint16_t index, const contact_t *c);
++bool codeplug_rename_contact(uint16_t index, const contact_t *c);
+ bool codeplug_delete_contact(uint16_t index);
+ bool codeplug_set_listen_list(uint16_t index, const listen_list_t *l);
+ bool codeplug_delete_listen_list(uint16_t index);
+--- a/core/codeplug/codeplug.c
++++ b/core/codeplug/codeplug.c
+@@ -1918,6 +1918,27 @@
+ 	return ok;
+ }
+ 
++// Rename in place. Never rewrite the ID, call type, timeslot or vendor bytes.
++bool codeplug_rename_contact(uint16_t index, const contact_t *c)
++{
++	if (!index || index > CODEPLUG_CONTACTS_MAX || !c->name[0])
++		return false;
++	uint32_t addr = CONTACT_BASE + (index - 1u) * CONTACT_SIZE;
++	uint8_t r[CONTACT_SIZE];
++	contact_t current;
++	storage_lock();
++	bool ok = source == CODEPLUG_OPENFW && flash_read(addr, r, sizeof r) && contact_decode(r, &current) &&
++		  current.id == c->id && current.type == c->type && current.timeslot == c->timeslot;
++	if (ok) {
++		put_name(r, c->name, CODEPLUG_NAME_LEN);
++		ok = flash_write(addr, r, CODEPLUG_NAME_LEN);
++		if (ok)
++			serial++;
++	}
++	storage_unlock();
++	return ok;
++}
++
+ bool codeplug_delete_contact(uint16_t index)
+ {
+ 	uint8_t r[CONTACT_SIZE];
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1343,8 +1343,15 @@
+ static uint8_t n_ct_edits;
+ 
+ #if CONFIG_CONTACT_EDIT
+-bool ui_svc_write_contact(uint16_t index, const contact_t *c)
+-{
++bool ui_svc_write_contact(uint16_t index, const contact_t *c, bool rename)
++{
++	if (rename)
++		for (uint8_t i = 0; i < n_ct_edits; ++i)
++			if (sim_ct_edits[i].index == index) {
++				sim_ct_edits[i].c = *c;
++				sim_rec.codeplug_writes++;
++				return true;
++			}
+ 	if (n_ct_edits == SIM_CONTACT_EDITS)
+ 		return false;
+ 	sim_ct_edits[n_ct_edits].index = index;
+--- a/tests/host/codeplugEditTest.c
++++ b/tests/host/codeplugEditTest.c
+@@ -439,6 +439,12 @@
+ 	CHECK(codeplug_contact(1, &back) && back.id == 91 && back.type == CONTACT_GROUP && back.timeslot == 0);
+ 	CHECK(codeplug_contact(1024, &back) && back.id == 9991234 && back.timeslot == 2 && strcmp(back.name, "Joe") == 0);
+ 	CHECK(codeplug_contact(3, &back) && back.id == 0xFFFFFF && back.timeslot == 1);
++	CHECK(codeplug_contact(1024, &back));
++	strcpy(back.name, "Joseph");
++	CHECK(!codeplug_rename_contact(1, &back));
++	CHECK(codeplug_rename_contact(1024, &back));
++	CHECK(codeplug_contact(1024, &back) && back.id == 9991234 && back.timeslot == 2 &&
++	      back.type == CONTACT_PRIVATE && !strcmp(back.name, "Joseph"));
+ 	CHECK(codeplug_delete_contact(3) && !codeplug_contact(3, &back));
+ 	c.id = 0;
+ 	c.type = CONTACT_GROUP;
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1634,6 +1634,8 @@
+ 	  "screen=contacts writes=1 toast=Saved_contact_A", 13, true },
+ 	{ "C Contacts lists the new contact", "ok 1 ok ok 2 ok down ok 9 9 9 ok long:ok", "9 9 9",
+ 	  "screen=contacts shows=TG_999", 3, true },
++	{ "Rename a saved talkgroup in place", "ok 1 down ctx", "4 2 ok",
++	  "screen=actions writes=1 toast=Renamed", 3, true },
+ 	// A caller who isn't a contact: Save as contact is item 7 of the actions, and they show In contacts after
+ 	{ "C save a caller as a contact", "call:9991999,91,g wait:11000 ctx", "7", "screen=contactedit shows=9991999", 1,
+ 	  false },
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -4820,6 +4820,7 @@
+ codeplug_source_t codeplug_reload(void) { cp_reloads++; cp_serial++; return source; }
+ // The contact editor's write (ui_svc_storage.c); the radio core's tests don't add contacts
+ bool codeplug_set_contact(uint16_t index, const contact_t *c) { (void)index; (void)c; return false; }
++bool codeplug_rename_contact(uint16_t index, const contact_t *c) { (void)index; (void)c; return false; }
+ bool codeplug_set_channel(uint16_t n, const channel_t *ch)
+ {
+ 	if (cp_write_fails || n < 1 || n > NCH) {

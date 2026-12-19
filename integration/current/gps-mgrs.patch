@@ -1,0 +1,191 @@
+diff --git a/core/ui/ui_gps.c b/core/ui/ui_gps.c
+index 118efe4..55b1068 100644
+--- a/core/ui/ui_gps.c
++++ b/core/ui/ui_gps.c
+@@ -179,6 +179,7 @@ static bool row(int *y, const char *label, const char *value, color_t vc)
+ typedef struct {
+ 	uint8_t zone;
+ 	uint32_t east, north;
++	uint32_t mgrs_east, mgrs_north;	// truncated: an MGRS reference names the square that holds the point
+ } gps_utm_t;
+ 
+ // WGS 84. Snyder, USGS PP 1395, equations (8-9), (8-10), (3-21).
+@@ -216,10 +217,13 @@ static bool project_utm(int32_t lat_e7, int32_t lon_e7, gps_utm_t *utm)
+ 	utm->zone = (uint8_t)zone;
+ 	utm->east = (uint32_t)(east + 0.5);
+ 	utm->north = (uint32_t)(north + 0.5);
++	utm->mgrs_east = (uint32_t)east;
++	utm->mgrs_north = (uint32_t)north;
+ 	return true;
+ }
+ 
+-static bool draw_utm(const ui_position_t *p, int *y)
++// The position's projection, NULL outside UTM (south of 80 S, north of 84 N). The last one is kept: every draw asks
++static const gps_utm_t *utm_of(const ui_position_t *p)
+ {
+ 	static int32_t lat, lon;
+ 	static bool valid, cached;
+@@ -230,24 +234,62 @@ static bool draw_utm(const ui_position_t *p, int *y)
+ 		valid = project_utm(lat, lon, &u);
+ 		cached = true;
+ 	}
+-	if (!valid)
++	return valid ? &u : NULL;
++}
++
++static bool draw_utm(const ui_position_t *p, int *y)
++{
++	const gps_utm_t *u = utm_of(p);
++	if (!u)
+ 		return row(y, "UTM", "-", ui_col.dim);
+ 
+ 	char buf[24];
+ 	sbuf_t b;
+ 	sb_init(&b, buf, sizeof buf);
+-	sb_u32(&b, u.zone, 1);
+-	sb_chr(&b, lat < 0 ? 'S' : 'N');
++	sb_u32(&b, u->zone, 1);
++	sb_chr(&b, p->lat_e7 < 0 ? 'S' : 'N');
+ 	sb_chr(&b, ' ');
+-	sb_u32(&b, u.east, 1);
++	sb_u32(&b, u->east, 1);
+ 	sb_chr(&b, 'E');
+ 	if (!row(y, "UTM", buf, ui_col.fg))
+ 		return false;
+ 	sb_init(&b, buf, sizeof buf);
+-	sb_u32(&b, u.north, 1);
++	sb_u32(&b, u->north, 1);
+ 	sb_chr(&b, 'N');
+ 	return row(y, "", buf, ui_col.fg);
+ }
++
++// MGRS on WGS 84 (NGA.STND.0037): the UTM zone and its 8 degree latitude band, the 100 km square's column and row
++// letters, then easting and northing to the meter within that square: "19T CG" over "30448 91812". The letters skip
++// I and O. Columns run in three sets of eight, the set by zone % 3; rows cycle through 20 letters, even zones starting
++// five letters on. Band X spans 72 to 84 N
++static bool draw_mgrs(const ui_position_t *p, int *y)
++{
++	static const char bands[] = "CDEFGHJKLMNPQRSTUVWX";
++	static const char cols[] = "STUVWXYZ" "ABCDEFGH" "JKLMNPQR";
++	static const char rows[] = "ABCDEFGHJKLMNPQRSTUV";
++	const gps_utm_t *u = utm_of(p);
++	uint32_t col = u ? u->mgrs_east / 100000u : 0;
++	if (!u || col < 1 || col > 8)
++		return row(y, "MGRS", "-", ui_col.dim);
++	uint32_t band = (uint32_t)(p->lat_e7 + 800000000) / 80000000u;
++
++	char buf[24];
++	sbuf_t b;
++	sb_init(&b, buf, sizeof buf);
++	sb_u32(&b, u->zone, 1);
++	sb_chr(&b, bands[band < 19u ? band : 19u]);
++	sb_chr(&b, ' ');
++	sb_chr(&b, cols[(u->zone % 3u) * 8u + col - 1u]);
++	sb_chr(&b, rows[(u->mgrs_north / 100000u + (u->zone % 2u ? 0u : 5u)) % 20u]);
++	if (!row(y, "MGRS", buf, ui_col.fg))
++		return false;
++	sb_init(&b, buf, sizeof buf);
++	sb_u32(&b, u->mgrs_east % 100000u, 5);
++	sb_chr(&b, ' ');
++	sb_u32(&b, u->mgrs_north % 100000u, 5);
++	return row(y, "", buf, ui_col.fg);
++}
+ #endif
+ 
+ static bool draw_coordinates(const ui_position_t *p, int *y, int32_t format, bool grid_in_heading)
+@@ -255,6 +297,8 @@ static bool draw_coordinates(const ui_position_t *p, int *y, int32_t format, boo
+ #if CONFIG_GPS_UTM
+ 	if (format == UI_POS_UTM)
+ 		return draw_utm(p, y);
++	if (format == UI_POS_MGRS)
++		return draw_mgrs(p, y);
+ #endif
+ 	if (format == UI_POS_GRID) {
+ 		if (grid_in_heading)
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 052fe52..8caaf29 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9282,13 +9282,13 @@ static const tr_id_t n_lock[] = { TRN(VALUE_OFF, "Off"), TRX(VALUE_30_S, "30 s")
+ 	TRN(VALUE_5_MIN, "5 min") };
+ static const int16_t v_posfmt[] = { UI_POS_DEGREES, UI_POS_DMS, UI_POS_GRID,
+ #if CONFIG_GPS_UTM
+-	UI_POS_UTM,
++	UI_POS_UTM, UI_POS_MGRS,
+ #endif
+ };
+ static const tr_id_t n_posfmt[] = { TRN(SET_VALUE_POSFMT_DEGREES, "Degrees"),
+ 	TRN(SET_VALUE_POSFMT_DEG_MIN_SEC, "Deg min sec"), TRN(WORD_GRID, "Grid"),
+ #if CONFIG_GPS_UTM
+-	TRX(SET_VALUE_POSFMT_UTM, "UTM"),
++	TRX(SET_VALUE_POSFMT_UTM, "UTM"), TRX(SET_VALUE_POSFMT_MGRS, "MGRS"),
+ #endif
+ };
+ static const int16_t v_possend[] = { 0, 60, 300, 900 };
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 147f27c..8a845e9 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -36,8 +36,8 @@
+ #endif
+ 
+ // Position format values stored in settings_t.pos_format.
+-enum { UI_POS_DEGREES, UI_POS_DMS, UI_POS_GRID, UI_POS_UTM };
+-#define UI_POS_FORMAT_MAX (CONFIG_GPS_UTM ? UI_POS_UTM : UI_POS_GRID)
++enum { UI_POS_DEGREES, UI_POS_DMS, UI_POS_GRID, UI_POS_UTM, UI_POS_MGRS };
++#define UI_POS_FORMAT_MAX (CONFIG_GPS_UTM ? UI_POS_MGRS : UI_POS_GRID)
+ 
+ // The UI services' one radio view copy (the UI task's only; too big for its stack). A service fetches it with
+ // radio_get_view and reads it before returning: nothing may hold it across a call into another service
+diff --git a/docs/build-config.md b/docs/build-config.md
+index 181b0d9..e16d845 100644
+--- a/docs/build-config.md
++++ b/docs/build-config.md
+@@ -104,7 +104,7 @@ below are for an STM32F4 radio.
+ | `CONFIG_APRS_DMR` | = APRS and DMR | APRS over DMR: positions as LRRP or UDT reports to a gateway ID. It builds the DMR data core. Off, APRS is FM only |
+ | `CONFIG_APRS_RX` | = APRS_AFSK (n where no receive audio is written) | APRS receive: the AFSK demodulator on the board's received audio, station list, messages to us with acks, the digipeater. Useful only where the board can sample received audio: its own AFSK receive path, or FM receive audio on the PCM stream (`docs/spec/aprs.md` 5.3). About 6 KB RAM more |
+ | `CONFIG_GPS_SKY` | = GPS | the GPS screen under Tools > Position: satellites on a sky plot and signal bars, fix quality, grid locator (`core/position/nmea_sky.c`, `core/ui/ui_gps.c`; `docs/spec/ui.md` 2.3). Off, that page is text |
+-| `CONFIG_GPS_UTM` | = GPS_SKY | WGS 84 UTM projection on the GPS Status page, as a Position format choice |
++| `CONFIG_GPS_UTM` | = GPS_SKY | WGS 84 UTM projection on the GPS Status page, and MGRS from the same projection, as Position format choices |
+ | `CONFIG_MDC1200` | n | MDC-1200 PTT ID on FM channels (`core/mdc`, `docs/spec/radio-features.md` 3.8): a channel sends its ID when a transmission starts, ends or both, and can decode the IDs it receives. Needs APRS_AFSK: the burst goes out through the AFSK sender and borrows its idle transmit buffer, and the decoder borrows the idle APRS demodulator's memory (APRS_RX for decoding). Off unless built with `CONFIG_MDC1200=y` |
+ | `CONFIG_APRS_IGATE` | = APRS_RX and HOSTLINK (n where flash is short) | the iGate rules, RF to APRS-IS and messages back, with the host helper `tools/aprs_gate.py` holding the APRS-IS connection |
+ | `CONFIG_DMR` | y | DMR voice: modem driver, call stack, AMBE FEC, vocoder hosting, PCM audio |
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index c979f73..316ef1c 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -353,7 +353,7 @@ With `CONFIG_GPS_SKY`, Tools > Position (`gps`, `ui_gps.c`) has five pages, four
+ 
+ | Page | Shows |
+ |---|---|
+-| Status | fix type, speed in km/h with course when known, and the coordinates in the format selected under Settings > Location > Position format (decimal degrees, DMS, Maidenhead, or WGS 84 UTM). Additional rows show satellites, altitude, HDOP and UTC when they fit. Tall panels also show the locator beside the fix type. UTM shows the zone, hemisphere, easting and northing in meters for 80°S through 84°N |
++| Status | fix type, speed in km/h with course when known, and the coordinates in the format selected under Settings > Location > Position format (decimal degrees, DMS, Maidenhead, WGS 84 UTM, or MGRS). Additional rows show satellites, altitude, HDOP and UTC when they fit. Tall panels also show the locator beside the fix type. UTM shows the zone, hemisphere, easting and northing in meters for 80°S through 84°N. MGRS (NGA.STND.0037) shows the zone and latitude band with the 100 km square's letters (`19T CG`), then easting and northing to the meter within it (`30448 91812`), truncated as grid references are, over the same latitudes; outside them both show "-" |
+ | Sky | a polar plot, north up: the horizon and 45 degree rings, each satellite with a known position as a dot, filled when the fix uses it, hollow when not, gray when it has no signal. Labeled (G12, C23) where the plot is 80 px or wider: right of the dot, else left, and left out where it would touch another dot or label. A legend names each system heard with used / seen: full names where they fit, else GPS, GLO, GAL, BDS, QZS. Beside the plot, or under it in two columns on a tall panel |
+ | Signal | satellites in the fix of those seen, then one bar per satellite with a signal (SNR above 0), its height the SNR (50 dB-Hz full), filled when used. The satellite numbers under the bars: one row where two digits fit a bar, else two rows taking turns |
+ | Clock | UTC time and the UTC calendar date of the current GPS fix. |
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index adab394..e22956d 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -109,7 +109,7 @@ Some settings are on the menu before the feature behind them exists, or don't ap
+ | Setting | Values | Default | What it does | Status |
+ |---|---|---|---|---|
+ | GPS | On, Off | On | The GPS receiver, on radios that have one ([Radio reference](23-radios.md)). Off powers the module down and the radio has no fix (APRS and DMR use the computer's or the fixed position); the change takes effect at once. Without GPS the row is dimmed and says "No GPS on this radio" | Dimmed without GPS |
+-| Position format | Degrees, Deg min sec, Grid, UTM | Degrees | Coordinate format on Tools > Position > Status. UTM shows WGS 84 zone, hemisphere, easting and northing in meters when included in the build | Dimmed without GPS |
++| Position format | Degrees, Deg min sec, Grid, UTM, MGRS | Degrees | Coordinate format on Tools > Position > Status. UTM shows WGS 84 zone, hemisphere, easting and northing in meters; MGRS shows the military grid reference, such as `16S EE` over `11826 75648`, to 1 m. Both when included in the build | Dimmed without GPS |
+ | Send position | Off, 1 min, 5 min, 15 min | Off | Send your position at this interval | Dimmed without GPS |
+ | Answer GPS requests | On, Off | On | Answer LRRP location requests (Find also finds it as "position"). With no position the answer is "no fix" | Works |
+ | Position source | Auto, GPS, Computer, Fixed | Auto | Where your position comes from, for DMR calls, location requests and APRS. See Position below | Works |
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 601191e..67f2343 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2427,6 +2427,8 @@ static void gps_format_checks(void)
+ #if CONFIG_GPS_UTM
+ 		// Boston (42.3601 N, 71.0589 W), independently projected with PROJ EPSG:32619.
+ 		{ UI_POS_UTM, "expect:shows=19N_330448E expect:shows=4691812N expect:hides=42.360100_N" },
++		// The same point as MGRS, independently converted with NGA GEOTRANS (19TCG3044891812).
++		{ UI_POS_MGRS, "expect:shows=19T_CG expect:shows=30448_91812 expect:hides=330448E" },
+ #endif
+ 	};
+ 	char err[300];

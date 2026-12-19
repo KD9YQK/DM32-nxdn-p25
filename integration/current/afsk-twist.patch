@@ -1,0 +1,202 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 96160366..da202dfc 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -391,11 +391,13 @@ static bool afsk_tx_route(bool on);
+ static void aprs_listen_route(bool on);
+ 
+ // PCM amplitude with the microphone off the analog FM path (RadioFoundry #875). A level of 50 gives
+-// PCM amplitude 450, about 3.2 kHz peak with Bell 202 tones at 25 kHz channel width.
++// PCM amplitude 450, about 3.2 kHz peak with Bell 202 tones at 25 kHz channel width. The transmit audio rises with
++// frequency: at equal PCM the 2200 Hz tone deviates 3.5 dB more than the 1200 Hz one (2.16 against 3.23 kHz at level
++// 50, measured off air), so the 1200 Hz tone is played 1.5 times louder and both reach the 2200 Hz tone's deviation
+ static const hrc_afsk_board_t afsk_board = {
+ 	.listen = aprs_listen_route,
+ #if CONFIG_APRS_AFSK
+-	.tx_route = afsk_tx_route, .amp_per_level = 9,
++	.tx_route = afsk_tx_route, .amp_per_level = 9, .mark_q12 = 6129,
+ #endif
+ };
+ #endif
+diff --git a/core/aprs/afsk.c b/core/aprs/afsk.c
+index 783d8d05..db0c5bc3 100644
+--- a/core/aprs/afsk.c
++++ b/core/aprs/afsk.c
+@@ -35,6 +35,11 @@ void afsk_mod_init(afsk_mod_t *m, uint32_t rate)
+ 	m->rate = rate;
+ }
+ 
++void afsk_mod_mark_gain(afsk_mod_t *m, uint16_t q12)
++{
++	m->mark_q12 = q12;
++}
++
+ size_t afsk_mod(afsk_mod_t *m, const uint8_t *tones, uint32_t nbits, int16_t amp, int16_t *out, size_t max)
+ {
+ 	return afsk_mod_fsk(m, tones, nbits, amp, AFSK_MARK_HZ, AFSK_SPACE_HZ, out, max);
+@@ -44,6 +49,11 @@ size_t afsk_mod_fsk(afsk_mod_t *m, const uint8_t *tones, uint32_t nbits, int16_t
+ 		    uint16_t space_hz, int16_t *out, size_t max)
+ {
+ 	uint32_t inc_mark = phase_inc(mark_hz, m->rate), inc_space = phase_inc(space_hz, m->rate);
++	int32_t amp_mark = m->mark_q12 ? ((int32_t)amp * m->mark_q12) >> 12 : amp;
++	if (amp_mark > 32767)
++		amp_mark = 32767;	// full scale: the gain never wraps a sample
++	else if (amp_mark < -32767)
++		amp_mark = -32767;
+ 	size_t n = 0;
+ 	while (n < max) {
+ 		uint32_t bit = (uint32_t)(((uint64_t)m->sample * AFSK_BAUD) / m->rate);
+@@ -51,8 +61,9 @@ size_t afsk_mod_fsk(afsk_mod_t *m, const uint8_t *tones, uint32_t nbits, int16_t
+ 			break;
+ 		}
+ 		m->bit = bit;
+-		out[n++] = (int16_t)(((int32_t)amp * sine[m->phase >> 24]) / 32767);
+-		m->phase += hdlc_tone_bit(tones, bit) ? inc_mark : inc_space;
++		bool mark = hdlc_tone_bit(tones, bit);
++		out[n++] = (int16_t)(((mark ? amp_mark : (int32_t)amp) * sine[m->phase >> 24]) / 32767);
++		m->phase += mark ? inc_mark : inc_space;
+ 		m->sample++;
+ 	}
+ 	return n;
+diff --git a/core/aprs/afsk.h b/core/aprs/afsk.h
+index f120e53a..1de92ec4 100644
+--- a/core/aprs/afsk.h
++++ b/core/aprs/afsk.h
+@@ -28,9 +28,13 @@ typedef struct {
+ 	uint32_t phase;		// oscillator phase, 2^32 = one turn
+ 	uint32_t sample;	// samples produced
+ 	uint32_t bit;		// tone bits done
++	uint16_t mark_q12;	// the mark tone's amplitude over the space tone's, Q12 (0: the same)
+ } afsk_mod_t;
+ 
+ void afsk_mod_init(afsk_mod_t *m, uint32_t rate);
++// After afsk_mod_init: play the mark tone at q12 / 4096 of the amplitude the space tone gets. A transmitter whose audio
++// path rises with frequency (pre-emphasis) sends the space tone louder; a board evens them out with this
++void afsk_mod_mark_gain(afsk_mod_t *m, uint16_t q12);
+ // Audio for bits [m->bit, nbits) of tones, up to max samples at amplitude amp. Returns the samples written; call
+ // again until it returns 0
+ size_t afsk_mod(afsk_mod_t *m, const uint8_t *tones, uint32_t nbits, int16_t amp, int16_t *out, size_t max);
+diff --git a/docs/spec/aprs.md b/docs/spec/aprs.md
+index b7350a9b..eb06edf7 100644
+--- a/docs/spec/aprs.md
++++ b/docs/spec/aprs.md
+@@ -178,7 +178,10 @@ on RF for the iGate rules (section 9.1).
+ The radio core keys the transmitter in FM, then the board switches the tone at each symbol boundary (a timer at the
+ baud rate), with phase continuity where the hardware allows, and keeps the RTOS out of its symbol interrupt. While
+ AFSK runs, the radio core leaves the transmitter alone (`status()` returns its cached reading). The level (0-100, 50
+-default) sets the deviation around the board's nominal (about 3 kHz peak at 25 kHz bandwidth). `tests/hil/test_aprs.py` measures on air the phase continuity across a tone change, the deviation the level
++default) sets the deviation around the board's nominal (about 3 kHz peak at 25 kHz bandwidth). A board whose transmit audio
++rises with frequency sends the 2200 Hz tone louder than the 1200 Hz one; it gives the mark tone's gain over the space
++tone's (`afsk_mod_mark_gain`, Q12, HR_C7000 boards `hrc_afsk_board_t.mark_q12`), so both tones deviate the same on the
++air. The level then sets the space tone's deviation. MDC-1200's 1800 Hz space is left alone. `tests/hil/test_aprs.py` measures on air the phase continuity across a tone change, the deviation the level
+ gives, the mark / space flatness and the TX delay (section 13). Each board's tone path is on its hardware page (the table in
+ section 1).
+ 
+diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
+index 03fc97cc..abaeb9d5 100644
+--- a/docs/spec/hardware-dm32.md
++++ b/docs/spec/hardware-dm32.md
+@@ -1238,7 +1238,10 @@ Values written at init; field meanings from the datasheet:
+ APRS AFSK transmit routes the microphone through the muted codec (GPIO 0x2E = 0) while the prompt FIFO plays the
+ tones. RadioFoundry [#875](https://github.com/RadioFoundry/RadioFoundry/pull/875) measured a valid FCS both with
+ a quiet microphone and while speaking, with about 3.2 kHz peak deviation at level 50 (PCM amplitude 450) and
+-25 kHz channel width. The previous analog microphone route could corrupt the transmitted frame. While AFSK receive runs, the
++25 kHz channel width. The transmit audio rises with frequency: at equal PCM amplitude the 2200 Hz tone deviated
++3.5 dB more than the 1200 Hz one (3.23 against 2.16 kHz at level 50, 2.71 against 1.81 kHz at level 42, measured off
++air with an RTL-SDR on 144.39 MHz). The board plays the 1200 Hz tone 1.5 times louder (`mark_q12` 6129) so both
++deviate the same (on air at level 46: 2.95 and 3.00 kHz, twist +0.1 to +0.2 dB); MDC-1200 is unchanged. The previous analog microphone route could corrupt the transmitted frame. While AFSK receive runs, the
+ speaker plays FM through the HR_C7000 instead of straight from the FD6818. A flat transmitter at a strong level shows
+ 320-400 Hz 1-10 dB under the tones: 50-80 % decode with one demodulator path, 12 of 12 with both. Both paths take about
+ 6 % of the CPU at 8 kHz.
+diff --git a/platform/hrc7000/hrc_afsk.c b/platform/hrc7000/hrc_afsk.c
+index dc9a1a04..7a5e32af 100644
+--- a/platform/hrc7000/hrc_afsk.c
++++ b/platform/hrc7000/hrc_afsk.c
+@@ -122,6 +122,8 @@ static bool tx_start(const uint8_t *t, uint16_t n, uint16_t baud, uint16_t mark,
+ 	int32_t a = (int32_t)level * hooks->amp_per_level;
+ 	amp = (int16_t)(a > 32000 ? 32000 : a);
+ 	afsk_mod_init(&mod, 8000u);
++	if (space == AFSK_SPACE_HZ)
++		afsk_mod_mark_gain(&mod, hooks->mark_q12);	// (MDC-1200's 1800 Hz space: not measured, left alone)
+ 	done = false;
+ 	pending = false;
+ 	drain = 0;
+diff --git a/platform/hrc7000/hrc_afsk.h b/platform/hrc7000/hrc_afsk.h
+index e93d001d..31cf62ad 100644
+--- a/platform/hrc7000/hrc_afsk.h
++++ b/platform/hrc7000/hrc_afsk.h
+@@ -20,6 +20,9 @@ typedef struct {
+ 	void (*listen)(bool on);
+ 	// PCM amplitude per level step (level 50 is the nominal 3 kHz peak; the modulator gain differs per board)
+ 	int16_t amp_per_level;
++	// Bell 202 only: the 1200 Hz tone's amplitude over the 2200 Hz tone's, Q12 (0: the same). A board whose transmit
++	// audio rises with frequency sends 2200 Hz louder; this evens the two out on the air (docs/spec/aprs.md 5.2)
++	uint16_t mark_q12;
+ } hrc_afsk_board_t;
+ 
+ #if CONFIG_APRS_AFSK || CONFIG_CW
+diff --git a/tests/host/aprsTest.c b/tests/host/aprsTest.c
+index 90fb67e5..83334a85 100644
+--- a/tests/host/aprsTest.c
++++ b/tests/host/aprsTest.c
+@@ -290,6 +290,52 @@ static void test_afsk(void)
+ 	CHECK(!afsk_demod_init(&d, 6000, NULL, NULL), "rate too low");
+ }
+ 
++// The mark tone's gain (a board evening out a transmitter that sends 2200 Hz louder): each tone's peak, the phase
++// carried across the change of amplitude, and no gain set giving the plain output
++static void test_afsk_mark_gain(void)
++{
++	uint8_t tones[4] = { 0x00, 0xFF, 0x00, 0x00 };	// bits 0-7 space, 8-15 mark, 16-23 space
++	int16_t plain[200], even[200];
++	afsk_mod_t m;
++
++	afsk_mod_init(&m, 8000);
++	size_t n = afsk_mod(&m, tones, 24, 1000, plain, 200);
++	afsk_mod_init(&m, 8000);
++	afsk_mod_mark_gain(&m, 0);
++	CHECK(afsk_mod(&m, tones, 24, 1000, even, 200) == n && !memcmp(plain, even, n * sizeof even[0]),
++	      "gain 0: the plain output");
++	afsk_mod_init(&m, 8000);
++	afsk_mod_mark_gain(&m, 6129);	// 1.5
++	CHECK(afsk_mod(&m, tones, 24, 1000, even, 200) == n, "same length with a gain");
++	int peak_space = 0, peak_mark = 0;
++	bool phase_same = true;
++	for (size_t i = 0; i < n; i++) {
++		int bit = (int)(i * 1200u / 8000u);
++		int v = even[i] < 0 ? -even[i] : even[i];
++		if (bit >= 8 && bit < 16)
++			peak_mark = v > peak_mark ? v : peak_mark;
++		else
++			peak_space = v > peak_space ? v : peak_space;
++		// the oscillator is the same: only the amplitude differs, so every sample keeps its sign
++		phase_same = phase_same && ((even[i] > 0) == (plain[i] > 0) || plain[i] == 0 || even[i] == 0);
++	}
++	CHECK(peak_space >= 990 && peak_space <= 1000, "space peak %d", peak_space);
++	CHECK(peak_mark >= 1480 && peak_mark <= 1500, "mark peak %d (1.5 times)", peak_mark);
++	CHECK(phase_same, "phase continuous across the change of amplitude");
++	afsk_mod_init(&m, 8000);
++	afsk_mod_mark_gain(&m, 0xFFFF);	// 16 times: held at full scale, not wrapped
++	CHECK(afsk_mod(&m, tones, 24, 30000, even, 200) == n, "large gain");
++	int top = 0;
++	bool clipped = true;
++	for (size_t i = 0; i < n; i++) {
++		int v = even[i] < 0 ? -even[i] : even[i];
++		top = v > top ? v : top;
++		clipped = clipped && ((even[i] > 0) == (plain[i] > 0) || plain[i] == 0 || even[i] == 0);
++	}
++	CHECK(top >= 32700 && top <= 32767, "mark held at full scale: %d", top);
++	CHECK(clipped, "no sample wrapped (its sign follows the plain output)");
++}
++
+ // --- APRS formats ---
+ 
+ static void test_position_build(void)
+@@ -1476,6 +1522,7 @@ int main(int argc, char **argv)
+ 	test_addresses();
+ 	test_hdlc();
+ 	test_afsk();
++	test_afsk_mark_gain();
+ 	test_position_build();
+ 	test_position_parse();
+ 	test_mice();

@@ -1,0 +1,730 @@
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -15,3 +15,53 @@
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_ISSUE"
++msgid "Reply issue"
++msgstr "Motivo"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_BYTES"
++msgid "Reply bytes"
++msgstr "Bytes de resp."
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_FIELDS"
++msgid "Seq/St/ETX"
++msgstr "Sec/Est/ETX"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_LAYOUT"
++msgid "Layout"
++msgstr "Formato"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_STATE"
++msgid "Bad state"
++msgstr "Estado inválido"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_NODE_ID"
++msgid "Bad node ID"
++msgstr "ID nodo inválido"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_CALL"
++msgid "Bad call"
++msgstr "Indicativo inválido"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_ROOM"
++msgid "Bad room ID"
++msgstr "ID sala inválido"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_OTHER_ROOM"
++msgid "Wrong room"
++msgstr "Sala incorrecta"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_STILL_LINKED"
++msgid "Still linked"
++msgstr "Sigue conectado"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "YSF_WX_UNSUPPORTED"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -15,3 +15,53 @@
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_ISSUE"
++msgid "Reply issue"
++msgstr "Motif"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_BYTES"
++msgid "Reply bytes"
++msgstr "Octets reçus"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_FIELDS"
++msgid "Seq/St/ETX"
++msgstr "Séq/État/ETX"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_LAYOUT"
++msgid "Layout"
++msgstr "Format"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_STATE"
++msgid "Bad state"
++msgstr "État invalide"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_NODE_ID"
++msgid "Bad node ID"
++msgstr "ID noeud invalide"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_CALL"
++msgid "Bad call"
++msgstr "Indicatif erroné"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_ROOM"
++msgid "Bad room ID"
++msgstr "ID salle invalide"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_OTHER_ROOM"
++msgid "Wrong room"
++msgstr "Autre salle"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_STILL_LINKED"
++msgid "Still linked"
++msgstr "Toujours lié"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "YSF_WX_UNSUPPORTED"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -15,3 +15,53 @@
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_ISSUE"
++msgid "Reply issue"
++msgstr "Motivo"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_BYTES"
++msgid "Reply bytes"
++msgstr "Byte risposta"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_FIELDS"
++msgid "Seq/St/ETX"
++msgstr "Seq/St/ETX"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_LAYOUT"
++msgid "Layout"
++msgstr "Formato"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_STATE"
++msgid "Bad state"
++msgstr "Stato errato"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_NODE_ID"
++msgid "Bad node ID"
++msgstr "ID nodo errato"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_CALL"
++msgid "Bad call"
++msgstr "Nominativo errato"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_ROOM"
++msgid "Bad room ID"
++msgstr "ID sala errato"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_OTHER_ROOM"
++msgid "Wrong room"
++msgstr "Altra sala"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_STILL_LINKED"
++msgid "Still linked"
++msgstr "Ancora connesso"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "YSF_WX_UNSUPPORTED"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -15,3 +15,53 @@
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_ISSUE"
++msgid "Reply issue"
++msgstr "应答错误"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_BYTES"
++msgid "Reply bytes"
++msgstr "应答数据"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REPLY_FIELDS"
++msgid "Seq/St/ETX"
++msgstr "编号/状态/ETX"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_LAYOUT"
++msgid "Layout"
++msgstr "格式"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_STATE"
++msgid "Bad state"
++msgstr "状态错误"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_NODE_ID"
++msgid "Bad node ID"
++msgstr "电台ID错误"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_CALL"
++msgid "Bad call"
++msgstr "呼号错误"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_ROOM"
++msgid "Bad room ID"
++msgstr "通话室ID错误"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_OTHER_ROOM"
++msgid "Wrong room"
++msgstr "其他通话室"
++
++#: core/ui/ui_menus.c
++msgctxt "YSF_WX_REJECT_STILL_LINKED"
++msgid "Still linked"
++msgstr "未断开连接"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "YSF_WX_UNSUPPORTED"
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -56,11 +56,12 @@
+ 	uint8_t unit[YSF_WX_REQ_MAX], sequence, command, expected;
+ 	// The RX provider fills reply while ready is false. The radio task
+ 	// copies it to view before releasing that mailbox.
+-	bool ready, staged, transmitting, unsupported;
++	bool ready, staged, transmitting;
+ } wx;
+ 
+ // Keep a full four-block reply in main RAM, outside the modem's small mailbox.
+ static ysf_wx_rx_t wx_rx;
++static uint32_t wx_reply_prefix, wx_reply_detail;
+ static char wx_query[YSF_WX_QUERY + 1];
+ 
+ #define YSF_PATH_NONE	0u
+@@ -381,6 +382,19 @@
+ }
+ #endif
+ 
++// Latch metadata only after a complete checksum-valid reply failed a semantic check.
++static void wx_rejected(uint8_t reason)
++{
++	const uint8_t *d = wx_rx.data;
++	uint32_t prefix = ((uint32_t)d[1] << 24) | ((uint32_t)d[2] << 16) |
++			  ((uint32_t)d[3] << 8) | d[4];
++	uint8_t state = wx.reply.end > 35 ? d[35] : 0;
++	uint32_t detail = ((uint32_t)reason << 28) | ((uint32_t)d[0] << 20) |
++			  ((uint32_t)state << 12) | wx.reply.end;
++	__atomic_store_n(&wx_reply_prefix, prefix, __ATOMIC_RELAXED);
++	__atomic_store_n(&wx_reply_detail, detail, __ATOMIC_RELEASE);
++}
++
+ static void wx_frame(const ysf_rx_frame_t *f, void *ctx)
+ {
+ 	(void)ctx;
+@@ -406,10 +420,12 @@
+ 	// Publish only confirmations consistent with the outstanding operation.
+ 	if (!valid)
+ 		return;
+-	if (wx.reply.unsupported) {
+-		if (expected == YSF_WX_DX)
+-			__atomic_store_n(&wx.unsupported, true, __ATOMIC_RELAXED);
+-		return;	// another valid reply can still arrive
++	if (wx.reply.reject) {
++		if ((expected == YSF_WX_DX && wx.reply.command == YSF_WX_DX) ||
++		    ((expected == YSF_WX_LINK || expected == YSF_WX_UNLINK) &&
++		     (wx.reply.command == YSF_WX_LINK || wx.reply.command == YSF_WX_DX)))
++			wx_rejected(wx.reply.reject);
++		return; // A supported reply can still arrive.
+ 	}
+ 	if (expected == YSF_WX_LIST || expected == YSF_WX_SEARCH) {
+ 		if (wx.reply.command == expected)
+@@ -419,8 +435,15 @@
+ 	bool match = expected == YSF_WX_LINK ? wx.reply.status == YSF_WX_LINKED && wx.reply.room == wx.room :
+ 		     expected == YSF_WX_UNLINK && wx.reply.status == YSF_WX_UNLINKED;
+ 	if (expected == YSF_WX_DX ? wx.reply.command == YSF_WX_DX :
+-	    match || (wx.reply.command == YSF_WX_LINK && wx.reply.status <= YSF_WX_BUSY))
++	    match || (wx.reply.command == YSF_WX_LINK && wx.reply.status <= YSF_WX_BUSY)) {
+ 		__atomic_store_n(&wx.ready, true, __ATOMIC_RELEASE);
++	} else if (wx.reply.status == YSF_WX_LINKED &&
++		   (wx.reply.command == YSF_WX_DX || wx.reply.command == YSF_WX_LINK)) {
++		if (expected == YSF_WX_LINK)
++			wx_rejected(YSF_WX_REJECT_OTHER_ROOM);
++		else if (expected == YSF_WX_UNLINK)
++			wx_rejected(YSF_WX_REJECT_STILL_LINKED);
++	}
+ }
+ 
+ static void wx_reset(void)
+@@ -463,7 +486,7 @@
+ 	wx.started_ms = now_ms;
+ 	memset(&wx.view, 0, sizeof(wx.view));
+ 	__atomic_store_n(&wx.progress, 0, __ATOMIC_RELAXED);
+-	__atomic_store_n(&wx.unsupported, false, __ATOMIC_RELAXED);
++	__atomic_store_n(&wx_reply_detail, 0, __ATOMIC_RELAXED);
+ 	wx.view.sequence = wx.sequence;
+ 	wx.view.state = RADIO_WX_WAITING;
+ 	wx.staged = true;
+@@ -519,10 +542,12 @@
+ 			wx.view.received = progress & 15;
+ 			wx.view.total = progress >> 4;
+ 		}
+-		if (wx.command == YSF_WX_LINK || wx.command == YSF_WX_UNLINK)
++		wx.view.reply_detail = __atomic_load_n(&wx_reply_detail, __ATOMIC_ACQUIRE);
++		if (wx.view.reply_detail) {
++			wx.view.reply_prefix = __atomic_load_n(&wx_reply_prefix, __ATOMIC_RELAXED);
++			wx.view.state = RADIO_WX_UNSUPPORTED;
++		} else if (wx.command == YSF_WX_LINK || wx.command == YSF_WX_UNLINK)
+ 			wx.view.state = RADIO_WX_UNCONFIRMED;
+-		else if (__atomic_load_n(&wx.unsupported, __ATOMIC_RELAXED))
+-			wx.view.state = RADIO_WX_UNSUPPORTED;
+ 		else
+ 			wx.view.state = RADIO_WX_TIMEOUT;
+ 		return tx_hz && wx.verify_hz == tx_hz;
+@@ -535,10 +560,13 @@
+ 	// Send only Find node. Retain the original match criteria and never
+ 	// re-arm verification, even if this status request also goes unanswered.
+ 	uint8_t original = wx.command;
+-	if (wx.view.state != RADIO_WX_UNCONFIRMED || !wx.verify_hz ||
++	uint32_t detail = wx.view.reply_detail;
++	if ((wx.view.state != RADIO_WX_UNCONFIRMED && wx.view.state != RADIO_WX_UNSUPPORTED) || !wx.verify_hz ||
+ 	    !radio_ysf_wx_stage(YSF_WX_DX, wx.room, now_ms, 0))
+ 		return false;
+ 	wx.command = original;
++	// The status check belongs to the same request. Keep its rejection until a better reply arrives.
++	__atomic_store_n(&wx_reply_detail, detail, __ATOMIC_RELEASE);
+ 	return true;
+ }
+ 
+diff --git a/core/radio/radio_ysf.h b/core/radio/radio_ysf.h
+--- a/core/radio/radio_ysf.h
++++ b/core/radio/radio_ysf.h
+@@ -54,6 +54,8 @@
+ 	uint8_t state;
+ 	// On timeout: the observed YSF type + 1, or a DG-ID rejection.
+ 	uint8_t rx_kind, received, total;
++	uint32_t reply_prefix;
++	uint32_t reply_detail; // reject, sequence, raw state and ETX offset
+ 	uint16_t room_total;
+ 	uint8_t rooms, sequence;
+ } radio_ysf_wx_view_t;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -11408,10 +11408,70 @@
+ 	.item = wx_page_item, .select = wx_page_select, .body = wx_page_body,
+ };
+ 
+-static uint16_t wx_count(void) { return CONFIG_CHANNEL_LIST && CONFIG_CHANNEL_EDIT ? WX_ROWS : WX_SEARCH; }
++static uint16_t wx_actions(void)
++{
++	return CONFIG_CHANNEL_LIST && CONFIG_CHANNEL_EDIT ? WX_ROWS : WX_SEARCH;
++}
++
++static uint16_t wx_count(void)
++{
++	return wx_actions() + (ui_view()->ysf.wx_state == RADIO_WX_UNSUPPORTED ? 3 : 0);
++}
++
++static void wx_diagnostic(uint16_t i, ui_item_t *it)
++{
++	static const tr_id_t labels[] = {
++		TRN(YSF_WX_REPLY_ISSUE, "Reply issue"), TRN(YSF_WX_REPLY_BYTES, "Reply bytes"),
++		TRN(YSF_WX_REPLY_FIELDS, "Seq/St/ETX"),
++	};
++	static const tr_id_t reasons[] = {
++		[YSF_WX_REJECT_LAYOUT] = TRN(YSF_WX_REJECT_LAYOUT, "Layout"),
++		[YSF_WX_REJECT_STATE] = TRN(YSF_WX_REJECT_STATE, "Bad state"),
++		[YSF_WX_REJECT_NODE_ID] = TRN(YSF_WX_REJECT_NODE_ID, "Bad node ID"),
++		[YSF_WX_REJECT_CALL] = TRN(YSF_WX_REJECT_CALL, "Bad call"),
++		[YSF_WX_REJECT_ROOM] = TRN(YSF_WX_REJECT_ROOM, "Bad room ID"),
++		[YSF_WX_REJECT_OTHER_ROOM] = TRN(YSF_WX_REJECT_OTHER_ROOM, "Wrong room"),
++		[YSF_WX_REJECT_STILL_LINKED] = TRN(YSF_WX_REJECT_STILL_LINKED, "Still linked"),
++	};
++	if (i >= sizeof labels / sizeof labels[0])
++		return;
++	radio_ysf_wx_view_t info;
++	ui_svc_ysf_wx_info(&info);
++	str_copy(it->label, sizeof it->label, tr(labels[i]));
++	it->flags |= UI_ITEM_DIM;
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	unsigned reason = info.reply_detail >> 28;
++	if (!reason)
++		return;
++	if (i == 0) {
++		if (reason < sizeof reasons / sizeof reasons[0])
++			sb_str(&b, tr(reasons[reason]));
++	} else if (i == 1) {
++		for (unsigned byte = 0; byte < 4; byte++) {
++			if (byte)
++				sb_chr(&b, ' ');
++			sb_hex(&b, info.reply_prefix >> (24u - 8u * byte), 2);
++		}
++	} else {
++		unsigned end = info.reply_detail & 0xfffu;
++		sb_hex(&b, info.reply_detail >> 20, 2);
++		sb_chr(&b, '/');
++		if (end > 35)
++			sb_hex(&b, info.reply_detail >> 12, 2);
++		else
++			sb_str(&b, "--");
++		sb_chr(&b, '/');
++		sb_u32(&b, end, 1);
++	}
++}
+ 
+ static void wx_item(uint16_t i, ui_item_t *it)
+ {
++	if (i >= wx_actions()) {
++		wx_diagnostic(i - wx_actions(), it);
++		return;
++	}
+ 	static const tr_id_t labels[] = {
+ 		TRN(YSF_WX_FIND, "Find node"), TRN(YSF_WX_CONNECT, "Connect by ID"),
+ 		TRN(YSF_WX_DISCONNECT, "Disconnect"), TRN(YSF_WX_STATUS, "Status"),
+@@ -11441,8 +11501,17 @@
+ 		if (wx_edit)
+ 			sb_chr(&b, '_');
+ 	}
+-	if (i == WX_STATUS)
++	if (i == WX_STATUS) {
++		// A valid reply about a different room is a mismatch, not an unknown wire format.
++		if (state == RADIO_WX_UNSUPPORTED) {
++			radio_ysf_wx_view_t info;
++			ui_svc_ysf_wx_info(&info);
++			unsigned reason = info.reply_detail >> 28;
++			if (reason == YSF_WX_REJECT_OTHER_ROOM || reason == YSF_WX_REJECT_STILL_LINKED)
++				state = RADIO_WX_UNCONFIRMED;
++		}
+ 		sb_str(&b, tr(statuses[state]));
++	}
+ 	if (i == WX_NODE || (i == WX_ROOM && state == RADIO_WX_LINKED)) {
+ 		radio_ysf_wx_view_t info;
+ 		ui_svc_ysf_wx_info(&info);
+@@ -11474,7 +11543,7 @@
+ 
+ static void wx_select(uint16_t i, bool hold)
+ {
+-	if (hold || ui_view()->ysf.wx_state == RADIO_WX_WAITING)
++	if (hold || i >= wx_actions() || ui_view()->ysf.wx_state == RADIO_WX_WAITING)
+ 		return;
+ 	if (i == WX_LIST || i == WX_SEARCH) {
+ 		wx_text[0] = 0;
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -164,7 +164,7 @@
+ 		return false;
+ 	bool dx = data[2] == 0x51;
+ 	bool list = data[2] == 0x46;
+-	if (!dx && !list && !(data[2] == 0x41 && data[4] == 0x26))
++	if (!dx && !list && data[2] != 0x41)
+ 		return false;
+ 
+ 	// ETX can itself be the checksum. Only zero or space padding may follow.
+@@ -183,22 +183,27 @@
+ 	reply->command = dx ? YSF_WX_DX : YSF_WX_LINK;
+ 	// State 5 means linked only in the captured 127-byte subcode '1' layout.
+ 	bool gateway = dx && end == 127 && data[4] == '1' && data[35] == '5';
+-	if (end < 36 || (dx && data[4] != 0x26 && end != 127) ||
+-	    (!gateway && (data[35] < '0' || data[35] > '3')) ||
+-	    !read_id(data + 5, &reply->node_id) || (dx && !valid_node_call(data + 10)))
+-		goto unsupported;
++	reply->end = (uint16_t)end;
++	if (end < 36 || (dx && data[4] != 0x26 && end != 127))
++		reply->reject = YSF_WX_REJECT_LAYOUT;
++	else if (!gateway && (data[35] < '0' || data[35] > '3'))
++		reply->reject = YSF_WX_REJECT_STATE;
++	else if (!read_id(data + 5, &reply->node_id))
++		reply->reject = YSF_WX_REJECT_NODE_ID;
++	else if (dx && !valid_node_call(data + 10))
++		reply->reject = YSF_WX_REJECT_CALL;
++	if (reply->reject)
++		return true;
+ 	reply->status = gateway ? YSF_WX_LINKED : (uint8_t)(data[35] - '0');
+ 	if (reply->status == YSF_WX_LINKED) {
+-		if (end < 57 || !read_id(data + 36, &reply->room))
+-			goto unsupported;
++		if (end < 57 || !read_id(data + 36, &reply->room)) {
++			reply->reject = end < 57 ? YSF_WX_REJECT_LAYOUT : YSF_WX_REJECT_ROOM;
++			return true;
++		}
+ 		read_text(reply->name, data + 41, sizeof(reply->name) - 1);
+ 	}
+ 	read_text(reply->node, data + 10, sizeof(reply->node) - 1);
+ 	return true;
+-
+-unsupported:
+-	reply->unsupported = dx;
+-	return dx;
+ }
+ 
+ bool ysf_wx_rx_frame(ysf_wx_rx_t *rx, const ysf_rx_frame_t *f, ysf_wx_reply_t *reply)
+diff --git a/core/ysf/ysf_wiresx.h b/core/ysf/ysf_wiresx.h
+--- a/core/ysf/ysf_wiresx.h
++++ b/core/ysf/ysf_wiresx.h
+@@ -15,13 +15,20 @@
+ 	YSF_WX_OFFLINE, YSF_WX_BUSY, YSF_WX_UNLINKED, YSF_WX_LINKED,
+ } ysf_wx_status_t;
+ 
++typedef enum {
++	YSF_WX_REJECT_NONE, YSF_WX_REJECT_LAYOUT, YSF_WX_REJECT_STATE,
++	YSF_WX_REJECT_NODE_ID, YSF_WX_REJECT_CALL, YSF_WX_REJECT_ROOM,
++	YSF_WX_REJECT_OTHER_ROOM, YSF_WX_REJECT_STILL_LINKED
++} ysf_wx_reject_t;
++
+ typedef struct {
+ 	uint32_t node_id, room;
+ 	char node[YSF_CALLSIGN_LEN + 1];
+ 	char name[17];
+ 	uint8_t command, status, rooms;
+ 	uint16_t room_total;
+-	bool unsupported;	// checksum-valid DX with an unknown layout, never a confirmation
++	uint16_t end; // ETX offset, populated after checksum validation
++	uint8_t reject; // ysf_wx_reject_t
+ } ysf_wx_reply_t;
+ 
+ typedef struct {
+diff --git a/docs/spec/ysf.md b/docs/spec/ysf.md
+--- a/docs/spec/ysf.md
++++ b/docs/spec/ysf.md
+@@ -234,7 +234,16 @@
+ linked. The node ID and call sign must be valid, as must the room ID when
+ linked. Unknown checksum-valid DX formats leave the request open until a
+ supported reply arrives or the timeout displays "Unsupported reply format".
+-Link acknowledgments still require `5D 41 5F 26` and a matching result.
++Connect and Disconnect recognize `5D 41 5F` with any fourth command byte.
++The checksum, request type and expected room or link state must still match.
++
++For a checksum-valid but unusable DX or acknowledgment, the receiver records
++the reason, four command bytes, sequence, raw state and ETX offset. A matching
++reply before timeout supersedes the diagnostic. An automatic Find node check
++keeps the original diagnostic and never repeats the room change. The next
++user request clears it. Corrupt or incomplete replies do not set a reason.
++Thanks to **9V1BF** for compatibility work and on-air validation of the
++original diagnostics.
+ 
+ Rooms and Search rooms recognize `5D 46 5F` regardless of the following
+ model byte. A page has a 29-byte header and up to 20 records of 50 bytes.
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -488,6 +488,15 @@
+ A receive DG-ID of 00 accepts any DG-ID. **Disconnected** with a node
+ name means the node replied and has no active room.
+ 
++When a complete reply passes its checksum but cannot confirm the request,
++scroll to **Reply issue**, **Reply bytes** and **Seq/St/ETX** in **9 WX**.
++The sequence and raw state are hexadecimal. The ETX offset is decimal.
++A missing state appears as `--`. If the status is **Unconfirmed**,
++**Wrong room** means the node reported
++another room. **Still linked** means it reported a connection after a
++disconnect request. The radio may send one **Find node** check before
++showing the result. The diagnostic rows are read-only.
++
+ If **No reply** has an **RX** row, check what the radio heard. **Data FR 1/4**
+ means it received the first of four expected message frames in sequence.
+ Even with all four frames, the message must pass its checksum and match the
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13515,11 +13515,62 @@
+ 	run(6100);
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(wx.state == RADIO_WX_UNSUPPORTED && !wx.node[0] && !wx.room);
++	CHECK(wx.reply_prefix == 0x5d515f31u && wx.reply_detail >> 28 == YSF_WX_REJECT_CALL &&
++	      (uint8_t)(wx.reply_detail >> 20) == 5 && (uint8_t)(wx.reply_detail >> 12) == '5' &&
++	      (wx.reply_detail & 0xfffu) == 127);
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+ 	run(1500);
+ 	wx_deliver_message(msg, len, '1', true);
+ 	run(6100);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_TIMEOUT);
++
++	radio_get_ysf_wx(&wx);
++	CHECK(!wx.reply_detail && !wx.reply_prefix);
++
++	// A complete ACK can use any model byte. Corrupt or unrelated messages never confirm a request.
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 14, hz));
++	run(1500);
++	len = wx_node_status(msg, false, '3', "00014", "GB-HUBNET", 1);
++	wx_deliver_message(msg, len, 0x7e, true);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	wx_deliver_message(msg, len, 0x7e, false);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_LINKED && wx.room == 14 && !wx.reply_detail);
++	CHECK(radio_req_ysf_wx(YSF_WX_UNLINK, 0, hz));
++	run(1500);
++	len = wx_node_status(msg, false, '2', "", "", 0);
++	wx_deliver_message(msg, len, 0, false);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_UNLINKED);
++
++	int changes = hw.tx_calls;
++	CHECK(radio_req_ysf_wx(YSF_WX_UNLINK, 0, hz));
++	run(1500);
++	len = wx_node_status(msg, false, '3', "00014", "GB-HUBNET", 1);
++	wx_deliver_message(msg, len, 0xa5, false);
++	run(20000);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_UNSUPPORTED && !wx.room && wx.reply_prefix == 0x5d415fa5u &&
++	      wx.reply_detail >> 28 == YSF_WX_REJECT_STILL_LINKED && (wx.reply_detail & 0xfffu) == 89);
++	CHECK(hw.tx_calls == changes + 2 && !hw.keyed);
++
++	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
++	run(1500);
++	len = wx_node_status(msg, false, '7', "", "", 0);
++	wx_deliver_message(msg, len, '1', false);
++	run(6100);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_TIMEOUT && !wx.reply_detail && !wx.reply_prefix);
++
++	// A malformed ACK is diagnostic only. The single status check can still confirm the original link.
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 14, hz));
++	run(1500);
++	wx_deliver_message(msg, len, '1', false);
++	run(7500);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	len = wx_node_status(msg, true, '3', "00014", "GB-HUBNET", 1);
++	wx_deliver_message(msg, len, '1', false);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_LINKED && wx.room == 14 && !wx.reply_detail && !wx.reply_prefix);
+ 
+ 	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 14, hz));
+ 	run(1500);
+@@ -13591,7 +13642,8 @@
+ 	wx_reply_on_air(0x51, '3', 0, 0);
+ 	run(20000);
+ 	radio_get_ysf_wx(&wx);
+-	CHECK(wx.state == RADIO_WX_UNCONFIRMED && !wx.room && hw.tx_calls == sent + 7 && !hw.keyed);
++	CHECK(wx.state == RADIO_WX_UNSUPPORTED && !wx.room && hw.tx_calls == sent + 7 && !hw.keyed);
++	CHECK(wx.reply_detail >> 28 == YSF_WX_REJECT_OTHER_ROOM && wx.reply_prefix == 0x5d515f26u);
+ 	CHECK(radio_req_ysf_wx(YSF_WX_UNLINK, 0, hz));
+ 	run(1500);
+ 	sm.set.tx_inhibit = true;
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -4145,6 +4145,17 @@
+ 		return true;
+ 	}
+ #if CONFIG_YSF
++	if ((!strcmp(t, "wxreject") || !strcmp(t, "wxshort")) && view.ysf.wx_state == RADIO_WX_WAITING) {
++		wx_info.reply_prefix = 0x5d415fabu;
++		wx_info.reply_detail = !strcmp(t, "wxshort") ?
++			((uint32_t)YSF_WX_REJECT_LAYOUT << 28) | (5u << 20) | 12u :
++			((uint32_t)YSF_WX_REJECT_OTHER_ROOM << 28) | (0xc2u << 20) | (0x33u << 12) | 89u;
++		wx_timeout_due = 0;
++		view.ysf.wx_state = RADIO_WX_UNSUPPORTED;
++		changed();
++		advance(100);
++		return true;
++	}
+ 	if (strcmp(t, "wxrooms") == 0 && view.ysf.wx_state == RADIO_WX_WAITING && wx_info.sequence) {
+ 		wx_info.rooms = wx_info.room_total = 1;
+ 		wx_timeout_due = 0;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -133,6 +133,14 @@
+ #endif
+ 	{ "YSF WIRES-X: link a listed room", "vfokey quick 4 4 back wait:4000 quick 9 up up ok wait:2000 wxrooms",
+ 	  "ok", "screen=wiresx shows=00014 shows=Waiting_for_node", 1, false },
++	{ "YSF WIRES-X: wrong room has a recognized format", "vfokey quick 4 4 back wait:4000",
++	  "quick 9 down ok 0 0 0 1 4 ok wait:2000 wxreject",
++	  "screen=wiresx shows=Unconfirmed hides=Unsupported_reply_format", 10, false },
++	{ "YSF WIRES-X: read-only diagnostic rows", "vfokey quick 4 4 back wait:4000",
++	  "quick 9 down ok 0 0 0 1 4 ok wait:2000 wxreject up up ok",
++	  "screen=wiresx shows=Wrong_room shows=5D_41_5F_AB shows=C2/33/89 hides=Waiting_for_node", 13, false },
++	{ "YSF WIRES-X: missing raw state", "vfokey quick 4 4 back wait:4000",
++	  "quick 9 ok wait:2000 wxshort up", "screen=wiresx shows=Layout shows=05/--/12", 4, false },
+ 	{ "YSF WIRES-X: incomplete reply", "vfokey quick 4 4 back wait:4000", "quick 9 ok wait:2000 wxpartial wait:5800",
+ 	  "screen=wiresx shows=No_reply shows=Data_FR_1/4", 3, false },
+ 	{ "YSF Quick: destination", "dlmode:ysf", "quick 8 back back back back back back ok",
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -789,6 +789,42 @@
+ 	f.fich.sc = 42;
+ 	CHECK(!ysf_wx_rx_frame(&rx, &f, &reply) && !rx.next, "different DG-IDs cannot share a reply");
+ 	f.fich.sc = 0;
++	// Vary only the fourth byte and checksum. Every complete, otherwise valid ACK still links.
++	for (unsigned model = 0; model <= 255; model++) {
++		payload[4] = (uint8_t)model;
++		payload[90] = wx_node_sum(payload, 90);
++		for (unsigned i = 1; i <= 3; i++) {
++			f.fich.fn = (uint8_t)i;
++			memcpy(f.dch2, payload + (i - 1) * 40, 20);
++			if (i > 1)
++				memcpy(f.dch, payload + (i - 1) * 40 - 20, 20);
++			CHECK(ysf_wx_rx_frame(&rx, &f, &reply) == (i == 3), "ACK model %u frame %u", model, i);
++		}
++		CHECK(!reply.reject && reply.command == YSF_WX_LINK && reply.end == 89 &&
++		      reply.status == YSF_WX_LINKED && reply.room == 14, "ACK model %u", model);
++	}
++	static const struct { uint8_t end, pos, value, reason; } cases[] = {
++		{ 12, 5, '0', YSF_WX_REJECT_LAYOUT }, { 40, 5, '0', YSF_WX_REJECT_LAYOUT },
++		{ 89, 35, '5', YSF_WX_REJECT_STATE }, { 89, 5, 'X', YSF_WX_REJECT_NODE_ID },
++		{ 89, 36, 'X', YSF_WX_REJECT_ROOM },
++	};
++	for (unsigned c = 0; c < sizeof cases / sizeof cases[0]; c++) {
++		uint8_t msg[WX_NODE_MAX], air[YSF_FRAME_BYTES];
++		unsigned end = cases[c].end;
++		wx_node_status(msg, false, '3', "00014", "GB-HUBNET", 1);
++		msg[cases[c].pos] = cases[c].value;
++		msg[end] = 3;
++		msg[end + 1] = wx_node_sum(msg, end + 1);
++		unsigned delivered = 0;
++		for (unsigned n = 0; wx_node_frame(msg, end + 2, n, air); n++) {
++			ysf_rx_frame_t fr = { .dch_len = 20, .dch2_valid = true };
++			CHECK(ysf_frame_decode(air, &fr.fich, fr.dch, fr.dch2, NULL), "ACK frame decodes");
++			if (ysf_wx_rx_frame(&rx, &fr, &reply))
++				delivered++;
++		}
++		CHECK(delivered == 1 && reply.reject == cases[c].reason && reply.end == end,
++		      "diagnose only a complete ACK, case %u", c);
++	}
+ 	payload[90] ^= 1;
+ 	for (unsigned i = 1; i <= 3; i++) {
+ 		f.fich.fn = (uint8_t)i;

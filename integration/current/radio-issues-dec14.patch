@@ -1,0 +1,1061 @@
+diff --git a/core/codeplug/codeplug_kv.c b/core/codeplug/codeplug_kv.c
+index 5eaf5e1..a3ea468 100644
+--- a/core/codeplug/codeplug_kv.c
++++ b/core/codeplug/codeplug_kv.c
+@@ -86,7 +86,8 @@ static codeplug_kv_state_t check_page(uint16_t tail, uint16_t *next, uint32_t *d
+ 		return s;
+ 	}
+ 	uint32_t link = get32(b + 12);
+-	if (tail && (link || hdr != CODEPLUG_KV_HDR || !*len))
++	if (tail && (link || hdr != CODEPLUG_KV_HDR || !*len ||
++		     (tail % STORAGE_SECTOR) + hdr + *len > STORAGE_SECTOR))
+ 		return CODEPLUG_KV_BAD;
+ 	if (next)
+ 		*next = codeplug_kv_tail(link) ? (uint16_t)link : 0;
+@@ -362,7 +363,7 @@ static bool chain_ok(uint32_t root, uint32_t addr, const uint8_t *sector)
+ 		return false;
+ 	bool linked = get32(h) == CODEPLUG_KV_MAGIC && codeplug_kv_tail(get32(h + 12));
+ 	if (addr != root)
+-		return !linked || get32(h + 12) != off;
++		return !linked || get32(h + 12) / STORAGE_SECTOR != off / STORAGE_SECTOR;
+ 	uint32_t link = get32(sector + 12);
+ 	if (linked && !memcmp(sector + 12, "PUB1", 4))
+ 		return false;
+diff --git a/core/codeplug/codeplug_kv.h b/core/codeplug/codeplug_kv.h
+index 3a767d4..4605a41 100644
+--- a/core/codeplug/codeplug_kv.h
++++ b/core/codeplug/codeplug_kv.h
+@@ -174,10 +174,12 @@ codeplug_kv_state_t codeplug_kv_check(const uint8_t *sector);
+ // A raw write of sector (STORAGE_SECTOR bytes) at flash address addr, for every path that commits the EEPROM image's
+ // sectors (CPS shim, fast CPS, TFTP): the sector is written through the journal unless codeplug_kv_keep says the
+ // radio's stays, which counts as written. False only when the write failed
+-// Only these two EEPROM offsets are available as alternate channel tag pages.
++// The color splash occupies the first 44 bytes of the alternate sector.
++// Keep reading original sector-aligned continuations as well.
++#define CODEPLUG_KV_SPLASH_TAIL 0xD02Cu
+ static inline bool codeplug_kv_tail(uint32_t off)
+ {
+-	return off == 0xF000u || off == 0xD000u;
++	return off == 0xF000u || off == 0xD000u || off == CODEPLUG_KV_SPLASH_TAIL;
+ }
+ bool codeplug_kv_commit(uint32_t addr, uint8_t *sector);
+ // Whether a raw write of sector (STORAGE_SECTOR bytes) at flash address addr must leave the radio's sector as it is
+diff --git a/core/cps/cps_fast.c b/core/cps/cps_fast.c
+index 87fc54c..ed61e42 100644
+--- a/core/cps/cps_fast.c
++++ b/core/cps/cps_fast.c
+@@ -665,7 +665,7 @@ size_t cps_fast_cmd(const uint8_t *req, uint16_t len, uint8_t *out, size_t cap,
+ 	case CPSF_OP_INFO: {
+ 		size_t size = op_info(out);
+ 		if (!public_only && map()->openfw_eeprom == 0x700000u)
+-			out[2] |= 4u;	// DM32 dual-page RFKV channel tags
++			out[2] |= 4u | 8u;	// RFKV tag pages and splash-safe alternate offset
+ 		return size;
+ 	}
+ 	case CPSF_OP_SUMS:
+diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
+index c2e56b6..ca9811f 100644
+--- a/core/dmr/trunk/t3_ms.c
++++ b/core/dmr/trunk/t3_ms.c
+@@ -1913,6 +1913,15 @@ static void on_tscc(t3_ms_t *ms, uint32_t now, uint8_t slot, uint8_t cc, const t
+ 			if (c.chan == T3_LPCN_NULL) {
+ 				c.chan = (uint16_t)(p->u.bcast.parms2 & 0xFFFu);
+ 			}
++			// Some controllers announce the pair from the base station's perspective.
++			// Only reverse a proven mirror of this LCN. Do not infer direction
++			// from the sign of a split or compare with a previously learned pair.
++			t3_chan_t known;
++			if (t3_plan_lookup(&ms->cfg->plan, NULL, c.chan, &known) && known.tx_hz &&
++			    c.tx_hz == known.rx_hz && c.rx_hz == known.tx_hz) {
++				c.rx_hz = known.rx_hz;
++				c.tx_hz = known.tx_hz;
++			}
+ 			if (t3_learn_add(&ms->learned, &c)) {
+ 				ms->st.learned++;
+ 			}
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 4f1e601..68fdf31 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -2085,15 +2085,10 @@ static uint8_t board_refusal(void)
+ 	return board_hwopt_pending() != NULL ? TXDENY_HWOPT : TXDENY_REFUSED;
+ }
+ 
+-// A busy refusal over a call the user hears is quiet: the screen says "Channel busy", and no tone covers the call. On
+-// FM that call plays on while PTT is held (deny_rx, set by ptt_down). With nothing playing (a wrong-tone carrier
+-// behind a closed squelch, a DMR call not ours) the tone is the only sign, so it plays
++// On FM keep a live analog call audible. DMR can mix the configured denial tone
++// with incoming voice so a busy refusal is also apparent on a speaker mic.
+ static void deny(radio_sm_t *sm, uint8_t reason)
+ {
+-	bool audible = sm->deny_rx;
+-#if CONFIG_DMR
+-	audible = audible || (sm->view.ch.mode == RADIO_MODE_DMR && sm->view.dmr.state == RDMR_RX);
+-#endif
+ 	if (reason != TXDENY_BUSY) {
+ 		sm->deny_rx = false;
+ 	}
+@@ -2103,7 +2098,7 @@ static void deny(radio_sm_t *sm, uint8_t reason)
+ 	deny_led_start(sm);
+ 	outputs(sm);
+ 	changed(sm);
+-	if (reason != TXDENY_BUSY || !audible) {
++	if (reason != TXDENY_BUSY || !sm->deny_rx || sm->view.ch.mode == RADIO_MODE_DMR) {
+ 		beep(sm, BEEP_TX_DENY);
+ 	}
+ }
+@@ -2826,6 +2821,10 @@ static void copy_call(radio_sm_t *sm, const dmr_caller_t *c, radio_dmr_call_t *o
+ {
+ 	out->src = c->src;
+ 	out->dst = c->dst;
++#if CONFIG_DMR_TRUNK
++	if (sm->t3_on && c->group)
++		out->dst = radio_t3_group_display(&t3s, c->dst);
++#endif
+ 	out->group = c->group;
+ 	out->to_us = c->to_us;
+ 	out->encrypted = c->encrypted;
+@@ -2835,7 +2834,7 @@ static void copy_call(radio_sm_t *sm, const dmr_caller_t *c, radio_dmr_call_t *o
+ 	copy_name_sized(out->src_name, sizeof out->src_name, src);
+ 	if (out == &sm->view.dmr.call)
+ 		copy_name_sized(sm->dmr_rx_text, sizeof sm->dmr_rx_text, src);
+-	find_name(sm, c->dst, c->group, out->dst_name);
++	find_name(sm, out->dst, c->group, out->dst_name);
+ 	out->gps_valid = false;
+ 	out->gps_range = false;
+ #if !CONFIG_DMR_GPS
+@@ -4139,11 +4138,11 @@ static uint32_t t3_talk_id(const radio_sm_t *sm, bool *group)
+ #endif
+ 	if (sm->focus_id != 0) {
+ 		*group = !sm->focus_private;
+-		return sm->focus_id;
++		return *group ? radio_t3_group_air(&t3s, sm->focus_id) : sm->focus_id;
+ 	}
+ 	if (sm->manual) {
+ 		*group = !sm->manual_private;
+-		return sm->manual_id;
++		return *group ? radio_t3_group_air(&t3s, sm->manual_id) : sm->manual_id;
+ 	}
+ 	return t3_base_talk_id(group);
+ }
+@@ -4168,7 +4167,7 @@ static void t3_publish(radio_sm_t *sm)
+ 	v->aloha_nrand = m->aloha.nrand_wait;
+ 	v->aloha_backoff = m->aloha.backoff;
+ 	v->aloha_reg = m->aloha.reg;
+-	v->call_dst = m->call.dst;
++	v->call_dst = m->call.group ? radio_t3_group_display(&t3s, m->call.dst) : m->call.dst;
+ 	v->call_src = m->call.src;
+ 	v->call_group = m->call.group;
+ 	v->call_ours = m->call.ours;
+@@ -5565,7 +5564,7 @@ static void scan_stop(radio_sm_t *sm, bool cancel, uint32_t now_ms)
+ 	scan_publish(sm);
+ }
+ 
+-// Move to the next stop. False (and the scan ends) when there is none
++// False while a sparse zone search yields to the next poll, or when no stop remains.
+ static bool scan_step(radio_sm_t *sm, uint32_t now_ms)
+ {
+ #if CONFIG_MDC1200
+@@ -5611,7 +5610,23 @@ static bool scan_step(radio_sm_t *sm, uint32_t now_ms)
+ 	} else {
+ 		bool resume_peek = sc->peeking && !scan_pos_skipped(sc, sc->sweep_pos) && scan_usable(sc->sweep_pos, sm);
+ 		same_hold = resume_peek && sc->phase != SCAN_PH_RESUME;
++#if CODEPLUG_DM32_ZONE_SCAN
++		if (!sm->scan_seeking)
++			sm->scan_offset = 0;
++		int pos = resume_peek ? sc->sweep_pos :
++			scan_next_slice(sc, sm->zone.count, scan_usable, sm, &sm->scan_offset);
++		sm->scan_seeking = pos == SCAN_PENDING;
++		if (sm->scan_seeking) {
++			scan_publish(sm);
++			return false;
++		}
++		// The first search doubles as the eligibility check. Avoid reading
++		// every skipped entry twice before servicing the radio task again.
++		if (!sc->steps && pos == sm->view.zone_pos)
++			pos = -1;
++#else
+ 		int pos = resume_peek ? sc->sweep_pos : scan_next_pos(sc, sm->zone.count, scan_usable, sm);
++#endif
+ 		sc->peeking = false;
+ 		channel_t ch;
+ 		if (pos < 0 || !channel_read(sm->zone.channels[pos], &ch)) {
+@@ -5759,6 +5774,10 @@ static void scan_start(radio_sm_t *sm, uint8_t kind, uint32_t lo_hz, uint32_t hi
+ 			}
+ 		}
+ 	}
++#if CODEPLUG_DM32_ZONE_SCAN
++	if (kind == SCAN_ZONE && sc->watch && sc->priority_pos == sm->view.zone_pos)
++		sc->since_priority = 0;
++#else
+ 	if (kind != SCAN_VFO) {
+ 		// Nothing to scan when no other channel qualifies
+ 		// Only these two fields change in scan_next_pos. Avoid a full scan_t
+@@ -5775,6 +5794,7 @@ static void scan_start(radio_sm_t *sm, uint8_t kind, uint32_t lo_hz, uint32_t hi
+ 			return;
+ 		}
+ 	}
++#endif
+ 	activity(sm, now_ms);
+ 	if (range) {
+ 		uint32_t at = sm->set.scan_start == 2 ? sm->scan_last_hz[sm->view.vfo_index & 1u] :
+@@ -10609,7 +10629,7 @@ static void auto_t3_poll(radio_sm_t *sm, uint32_t now)
+ 	}
+ 	v->voice_hz = t3m.state == T3_FOLLOW ? t3m.tuned.rx_hz : 0;
+ 	if (v->voice_hz) {
+-		v->tg = t3m.call.dst;
++		v->tg = t3m.call.group ? radio_t3_group_display(&t3s, t3m.call.dst) : t3m.call.dst;
+ 		v->source_id = t3m.call.src;
+ 		v->ts = t3m.call.slot;
+ 	}
+diff --git a/core/radio/radio_trunk.h b/core/radio/radio_trunk.h
+index 2cc4d43..23491a7 100644
+--- a/core/radio/radio_trunk.h
++++ b/core/radio/radio_trunk.h
+@@ -67,9 +67,14 @@ typedef struct {
+ #endif
+ 	uint8_t poll_blocks;	// polling an MS from the menus: the prearranged size, 1-4 blocks (0: 4)
+ 	bool ip_gw;		// off-net IP goes through the system's IP gateway (IPI, dmr-trunking.md 7.7)
++	bool dial_groups;	// codeplug groups are numeric dial strings (TS 102 361-2 Annex C)
+ 	bool allcall;		// the system's record follows all-calls (a channel's RX list may add it, radio_t3_talk)
+ } radio_t3_setup_t;
+ 
++// Convert only at the user boundary. The engine, received grants and DGNA stay in air addresses.
++uint32_t radio_t3_group_air(const radio_t3_setup_t *s, uint32_t id);
++uint32_t radio_t3_group_display(const radio_t3_setup_t *s, uint32_t id);
++
+ enum { RADIO_T3_DIV_CLEAR, RADIO_T3_DIV_SET, RADIO_T3_DIV_CLEAR_IN };
+ 
+ // A trunked channel's own tag flag (dmr-trunking-codeplug.md 4; the common ones are CODEPLUG_TAG_*)
+diff --git a/core/radio/radio_trunk_cp.c b/core/radio/radio_trunk_cp.c
+index 2f4daa1..c72132e 100644
+--- a/core/radio/radio_trunk_cp.c
++++ b/core/radio/radio_trunk_cp.c
+@@ -17,6 +17,7 @@ _Static_assert(RADIO_T3_SYSTEMS == CODEPLUG_SYSTEMS_RUN, "an imported system lan
+ // it only heard
+ #define CP_OPTS		(T3_OPT_ALLCALL | T3_OPT_EMERGENCY_ANY | T3_OPT_MONITOR | T3_OPT_LEARN_SYSCODE | T3_OPT_PRIVATE | \
+ 			 T3_OPT_REG_TG | T3_OPT_ALS | T3_OPT_KILL | T3_OPT_NO_ROAM | T3_OPT_STUN)
++#define OPT_DIAL_GROUPS 0x2000u
+ #define OPT_IP_GW	0x1000u		// off-net IP through the system's IP gateway (the radio core's, not the engine's)
+ 
+ // The type's block (1): the fields up to the site count, then the sites
+@@ -88,6 +89,7 @@ bool radio_t3_load(uint8_t n, radio_t3_setup_t *s)
+ 		opts &= T3_OPT_CAPPLUS | T3_OPT_CAPPLUS_TX | T3_OPT_MONITOR;
+ 	// The transmit side is the header's flag: a record without it (a zeroed one too) never registers or transmits
+ 	c->opts = (uint16_t)((opts & CP_OPTS) | ((h.flags & CODEPLUG_SYS_TX) != 0 ? 0u : T3_OPT_LISTEN_ONLY));
++	s->dial_groups = (opts & OPT_DIAL_GROUPS) != 0;
+ 	s->ip_gw = (opts & OPT_IP_GW) != 0;
+ 	s->allcall = (opts & T3_OPT_ALLCALL) != 0;
+ 	c->own_id = h.own_id <= CODEPLUG_DMR_ID_MAX ? h.own_id : 0;
+@@ -211,6 +213,36 @@ bool radio_t3_usable(uint8_t n)
+ 	return (c & bit) != 0u;
+ }
+ 
++// ETSI TS 102 361-2 C.2.1.2.6.1. Only the last four digits have radix 11.
++// Longer IDs and reserved service addresses are already raw.
++uint32_t radio_t3_group_air(const radio_t3_setup_t *s, uint32_t id)
++{
++	if (!s->dial_groups || id > 9999999u)
++		return id;
++	uint32_t value = 0, scale = 1;
++	for (unsigned i = 0; i < 4; ++i) {
++		value += (id % 10u) * scale;
++		id /= 10u;
++		scale *= 11u;
++	}
++	return id * scale + value;
++}
++
++uint32_t radio_t3_group_display(const radio_t3_setup_t *s, uint32_t id)
++{
++	if (!s->dial_groups || id >= 14641000u)
++		return id;
++	uint32_t n = id, value = 0, scale = 1;
++	for (unsigned i = 0; i < 4; ++i) {
++		if (n % 11u == 10u)
++			return id; // '*' cannot be represented by a numeric contact
++		value += (n % 11u) * scale;
++		n /= 11u;
++		scale *= 10u;
++	}
++	return n * scale + value;
++}
++
+ static t3_tg_t *tg_add(t3_cfg_t *c, uint32_t id, uint8_t flags)
+ {
+ 	for (uint8_t i = 0; i < c->ntg; i++) {
+@@ -244,7 +276,7 @@ void radio_t3_talk(const channel_t *ch, radio_t3_setup_t *s)
+ 				continue;
+ 			}
+ 			if (ct.type == CONTACT_GROUP) {
+-				(void)tg_add(c, ct.id, T3_TG_LISTEN);
++				(void)tg_add(c, radio_t3_group_air(s, ct.id), T3_TG_LISTEN);
+ 			} else if (ct.type == CONTACT_ALL_CALL) {
+ 				c->opts |= T3_OPT_ALLCALL;
+ 			}
+@@ -252,6 +284,7 @@ void radio_t3_talk(const channel_t *ch, radio_t3_setup_t *s)
+ 	}
+ 	if (ch->contact != 0 && codeplug_contact(ch->contact, &ct)) {
+ 		if (ct.type == CONTACT_GROUP) {
++			ct.id = radio_t3_group_air(s, ct.id);
+ 			if (tg_add(c, ct.id, T3_TG_TALK | T3_TG_LISTEN) == NULL) {
+ 				// A full table: the talkgroup PTT calls takes the RX list's last place
+ 				c->tg[T3_TG_MAX - 1u] = (t3_tg_t){ .id = ct.id, .flags = T3_TG_TALK | T3_TG_LISTEN };
+diff --git a/core/radio/scan.c b/core/radio/scan.c
+index a1a0188..f5f6be7 100644
+--- a/core/radio/scan.c
++++ b/core/radio/scan.c
+@@ -229,6 +229,11 @@ static bool pos_ok(const scan_t *s, uint16_t pos, scan_usable_fn usable, void *c
+ }
+ 
+ int scan_next_pos(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx)
++{
++	return scan_next_slice(s, count, usable, ctx, NULL);
++}
++
++int scan_next_slice(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx, uint8_t *offset)
+ {
+ 	if (count == 0) {
+ 		return -1;
+@@ -238,7 +243,12 @@ int scan_next_pos(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx)
+ 		s->since_priority = 0;
+ 		return s->priority_pos;
+ 	}
+-	for (uint16_t i = 1; i <= count; i++) {
++	uint16_t done = offset ? *offset : 0;
++	for (uint16_t i = done + 1; i <= count; i++) {
++		if (offset && count <= UINT8_MAX && i > done + SCAN_SLICE) {
++			*offset = (uint8_t)(i - 1u);
++			return SCAN_PENDING;
++		}
+ 		uint16_t p = (uint16_t)((s->sweep_pos + i) % count);
+ 		if (s->cfg.priority && p == s->priority_pos && count > 1) {
+ 			continue;	// visited by the priority revisits
+diff --git a/core/radio/scan.h b/core/radio/scan.h
+index 0f1999a..d1845c6 100644
+--- a/core/radio/scan.h
++++ b/core/radio/scan.h
+@@ -113,6 +113,11 @@ void scan_talked(scan_t *s, uint32_t now_ms);
+ // The next zone position of count, skipping nuisance-deleted and unusable ones, with priority revisits (SCAN_ZONE).
+ // -1 when nothing can be scanned
+ int scan_next_pos(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx);
++// Resume a zone of up to 255 entries in short slices. Pass an offset initially zero.
++// A pending search keeps the sweep position and priority cadence unchanged.
++#define SCAN_PENDING (-2)
++#define SCAN_SLICE 8u
++int scan_next_slice(scan_t *s, uint16_t count, scan_usable_fn usable, void *ctx, uint8_t *offset);
+ // The next VFO frequency after hz by step inside [lo_hz, hi_hz], wrapping, skipping nuisance frequencies. 0 if none
+ uint32_t scan_next_hz(const scan_t *s, uint32_t hz, uint32_t step);
+ // The next receive-band point on the raster lo_hz + n * step, strictly after hz, then wrapping. Bands may overlap
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index 20ae649..f624cc0 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -7,7 +7,7 @@
+ // Settings > Display > Visual style, like Classic. Included at the end of ui_screens.c so it can use that file's
+ // helpers (callers, frequencies, the dual watch panes). It draws Home (single and dual watch), ordinary list screens
+ // and Quick settings. Saved channels with extra status rows use cu_channel_details.
+-// Dedicated call, TX, hotspot and text screens keep their own layouts.
++// Dedicated call, hotspot and text screens keep their own layouts.
+ //
+ // Geometry is relative to gfx_width() x gfx_height() (240 x 320, or the inset class), fonts come from ui_layout,
+ // so a build with other fonts still lays out. Nothing here touches the radio core: it only reads radio_view_t and
+@@ -882,6 +882,20 @@ static void cu_channel_header(const radio_view_t *v, const ui_state_t *s, int y,
+ 		CU_TAN, CU_CENTER, width - 2 * (side + 6));
+ }
+ 
++// Reuse the regular TX rows, including the actual split frequency, time-out,
++// privacy, access state and DTMF digits. The caller restores the palette.
++static int cu_tx_card(const radio_view_t *v, const ui_state_t *s)
++{
++	cu_buf.page.details.colors = ui_col;
++	gfx_clear(CU_BG);
++	cu_strip(v, s, RS_TX, NULL);
++	cu_bubble(0, CU_BODY_Y, gfx_width(), gfx_height() - CU_BAR_H - CU_STRIP_Y - CU_GAP - CU_BODY_Y, 10, CU_BOX);
++	ui_col.bg = CU_BOX;
++	ui_col.fg = ui_col.dim = ui_col.tx = CU_TAN;
++	ui_col.line = CU_LINE;
++	return CU_BODY_Y + 8;
++}
++
+ // States needing the detailed channel rows or a dedicated screen.
+ static bool cu_single_ok(const radio_view_t *v, const ui_state_t *s)
+ {
+@@ -920,6 +934,14 @@ static __attribute__((noinline)) bool cu_home(const radio_view_t *v, const ui_st
+ #if CONFIG_DUAL_WATCH
+ 	if (s->dual.on)
+ 		return false;	// the stock Home hands dual watch to ui_draw_home_dual, which this style also draws
++#endif
++#if CONFIG_MDC1200
++	// The detailed card renders both a live ID and the most recent ID with age.
++	if (mdc_channel(v) && v->state < RS_TX && !s->entry && !v->hotspot && !v->bcast &&
++	    (v->state == RS_RX ? v->mdc.source != 0 : v->mdc.last_ms != 0)) {
++		cu_channel_details(v, s);
++		return true;
++	}
+ #endif
+ 	if (!cu_single_ok(v, s) || gfx_width() < 200 || gfx_height() < 300)
+ 		return false;
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index a8e551c..0240cca 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -114,6 +114,8 @@ static bool rose_palette(void)
+ #if CONFIG_UI_BUBBLES
+ static bool custom_ui_enabled(void);
+ static void cu_pal(void);
++static int cu_tx_card(const radio_view_t *v, const ui_state_t *s);
++static void cu_bottom(const ui_state_t *s, const char *hint, bool always);
+ static bool cu_home(const radio_view_t *v, const ui_state_t *s);
+ static void cu_channel_details(const radio_view_t *v, const ui_state_t *s);
+ static bool cu_detail_rows;
+@@ -2504,7 +2506,14 @@ static const char *deny_reason(const radio_view_t *v, char *buf, size_t len)
+ 	sbuf_t b;
+ 	sb_init(&b, buf, len);
+ 	switch (v->tx_deny) {
+-	case TXDENY_RX_ONLY: sb_str(&b, TR(DENY_WHY_RX_ONLY, "This channel is RX only")); break;
++	case TXDENY_RX_ONLY:
++		if (v->ch.kind == CODEPLUG_KIND_DPMR) {
++			sb_str(&b, "dPMR ");
++			sb_str(&b, TR(WORD_RX_ONLY, "RX only"));
++		} else {
++			sb_str(&b, TR(DENY_WHY_RX_ONLY, "This channel is RX only"));
++		}
++		break;
+ 	case TXDENY_BAND: {
+ 		char bands[32];
+ 		ui_bands_text(bands, sizeof bands, true);
+@@ -4096,8 +4105,13 @@ static bool draw_dmr_portrait_tx(const radio_view_t *v, const ui_state_t *s)
+ 
+ static void draw_tx(const radio_view_t *v, const ui_state_t *s)
+ {
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
++	bool bubble = custom_ui_enabled();
++#elif CONFIG_DMR
++	const bool bubble = false;
++#endif
+ #if CONFIG_DMR
+-	if (draw_dmr_portrait_tx(v, s))
++	if (!bubble && draw_dmr_portrait_tx(v, s))
+ 		return;
+ #endif
+ 	const ui_layout_t *L = &ui_layout;
+@@ -4125,8 +4139,16 @@ static void draw_tx(const radio_view_t *v, const ui_state_t *s)
+ 	}
+ #endif
+ 
+-	gfx_clear(ui_col.bg);
+-	int top = ui_draw_top(v, s, NULL, NULL);
++	int top;
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
++	if (bubble)
++		top = cu_tx_card(v, s);
++	else
++#endif
++	{
++		gfx_clear(ui_col.bg);
++		top = ui_draw_top(v, s, NULL, NULL);
++	}
+ 	if (v->ch.mode != RADIO_MODE_FM && gfx_width() >= 200 && gfx_height() >= 300) {
+ 		int next = factory_frequency(radio_tx_frequency(v), top + 2,
+ 		                             L->hint_y - L->large->h - L->medium->h - 3 * sm->h - 4 * gap,
+@@ -4271,6 +4293,14 @@ static void draw_tx(const radio_view_t *v, const ui_state_t *s)
+ 	}
+ 	sb_str(&b, ui_power_name(v->power, radio_tx_frequency(v)));
+ 	call_line(sm, y, buf, ui_col.dim);
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
++	if (bubble) {
++		ui_col = cu_buf.page.details.colors;
++		cu_bottom(s, hint, false);
++		ui_draw_banner(s);
++		return;
++	}
++#endif
+ 	ui_draw_banner(s);
+ 	ui_draw_bottom(s, hint);
+ }
+@@ -4664,8 +4694,15 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+ void ui_draw_home(const radio_view_t *v, const ui_state_t *s)
+ {
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
+-	if (custom_ui_enabled() && cu_home(v, s))
+-		return;
++	if (custom_ui_enabled()) {
++		if (v->state == RS_TX && !v->tx_auto && !v->aprs_tx && !sending_data(v) && !v->hotspot) {
++			cu_pal();
++			draw_tx(v, s);
++			return;
++		}
++		if (cu_home(v, s))
++			return;
++	}
+ #endif
+ 	uint8_t a = s->home_text_color;
+ 	if (!CONFIG_UI_COLOR || gfx_bpp() == 1 || ui_theme_is_night(ui_theme) || ui_theme == UI_THEME_BLACK_ORANGE ||
+diff --git a/docs/spec/codeplug-settings.md b/docs/spec/codeplug-settings.md
+index 6822ecd..64726ed 100644
+--- a/docs/spec/codeplug-settings.md
++++ b/docs/spec/codeplug-settings.md
+@@ -78,17 +78,15 @@ tool's bytes, a write cut short outside the journal) reads as an empty area. No
+ | bad | anything else, version 0 included | no key | yes: a new area, the old bytes dropped |
+ | newer | our magic and a version above 1 | no key | never, by the radio or a tool (6) |
+ 
+-### 2.4 Continuation (reserved, not built)
++### 2.4 Channel tag continuation
+ 
+-When 4 KB isn't enough, the reserved header bytes 12-15 will name a continuation: another sector with the same
+-header and entry format, holding more entries. The bytes give the continuation's offset in the EEPROM image (u32, a
+-multiple of 4096; 0 = none), not a fixed address. The first continuation is meant for 0xF000. A continuation's own
+-bytes 12-15 name the next one, so later sectors can go wherever the image map has room, with no version change.
++Root bytes 12–15 contain a little-endian EEPROM offset. Zero means no continuation. Fast CPS flag
++0x04 allows a single extra RFKV page at 0xF000 or 0xD000 for ordered channel tags only. Flag 0x08
++also allows 0xD02C, immediately after the last 44 bytes of the color splash. This shorter page must
++end before 0xE000. Its header, data CRC and zero next link use the normal format.
+ 
+-A reader takes a key from the first sector before any continuation, and from a continuation before the one it
+-names. A version 1 reader of today ignores the reserved bytes, so it sees only the first sector: keys that live only
+-in a continuation read as absent, and the radio keeps its own values (4). A writer that doesn't know the
+-continuation keeps the reserved bytes and the header length as it found them.
++Write an inactive sector first, then commit the root through the journal. An active continuation
++protects its entire sector. Older editors must not rewrite a split area they do not understand.
+ 
+ ## 3. Keys
+ 
+diff --git a/docs/spec/dmr-trunking-codeplug.md b/docs/spec/dmr-trunking-codeplug.md
+index d080975..0893258 100644
+--- a/docs/spec/dmr-trunking-codeplug.md
++++ b/docs/spec/dmr-trunking-codeplug.md
+@@ -32,7 +32,7 @@ The type's block:
+ | 1 | 2 | NET |
+ | 3 | 1 | Category: 1 A, 2 B |
+ | 4 | 1 | Color code, 0-15 |
+-| 5 | 2 | Options: 0x0002 follow all-calls, 0x0004 follow emergency calls on any talkgroup, 0x0020 follow private calls, 0x0040 register with the talkgroups, 0x0080 accept Ambient Listening, 0x0100 accept a kill, 0x0200 no roaming, 0x0400 accept a stun, 0x1000 off-net IP through the system's IP gateway. 0x0001 and 0x0800 are reserved (written 0, kept): listen only and authentication are the header's flags |
++| 5 | 2 | Options: 0x0002 follow all-calls, 0x0004 follow emergency calls on any talkgroup, 0x0020 follow private calls, 0x0040 register with the talkgroups, 0x0080 accept Ambient Listening, 0x0100 accept a kill, 0x0200 no roaming, 0x0400 accept a stun, 0x1000 off-net IP through the system's IP gateway, 0x2000 numeric talkgroup dialing per TS 102 361-2 Annex C. 0x0001 and 0x0800 are reserved (written 0, kept): listen only and authentication are the header's flags |
+ | 7 | 1 | Fallback hold time in seconds, 0 = 30 |
+ | 8 | 4 | Fixed plan: MS transmit Hz of the first channel, 0 = no fixed plan |
+ | 12 | 2 | Fixed plan: the first channel's LCN |
+diff --git a/docs/spec/dmr-trunking.md b/docs/spec/dmr-trunking.md
+index aa4a14c..f459392 100644
+--- a/docs/spec/dmr-trunking.md
++++ b/docs/spec/dmr-trunking.md
+@@ -115,6 +115,9 @@ A grant names a logical physical channel number (LPCN, 1-4094). `t3_plan_lookup`
+    the duplex split, or plus it when the plan says the MS transmits low. Separation codes 0-7: 5, 6.25, 10, 12.5, 15,
+    20, 25, 30 kHz.
+ 
++A Chan_Freq announcement that exactly reverses the two frequencies programmed for its LCN uses the programmed
++direction. Learning still accepts new pairs. The comparison ignores previously learned entries.
++
+ A grant whose channel nothing resolves is not followed. The engine counts it (`unmapped`) and keeps the last such
+ LPCN, so the user can see which channel is missing from the plan.
+ 
+diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
+index 94ff690..0903196 100644
+--- a/docs/spec/hardware-dm32.md
++++ b/docs/spec/hardware-dm32.md
+@@ -1114,7 +1114,8 @@ the stock AM set-up instead of leaving FM's 0xBBBF), 0x13 = 0x03FF and its gain
+ = 0x5450, each AM tune (`fd6818_set_am`, `fd6818_am_status`). Leaving AM writes 0x13 = 0x037E, 0x47 = 0x0140, 0x48 to
+ the variant's FM word and 0x4A as it read before. The AM AF word is a property of the variant: another variant without
+ a documented AM value keeps its previous behavior. The gain loop (`fd6818_agc_step`) runs at each status poll, so its
+-hold counts polls; it starts from full gain at each AM tune and writes 0x13 only when the gain changes. When the
++hold counts polls. It starts from full gain at each AM tune and writes 0x13 only when the gain changes.
++After each change it discards the previous sample so the first reading at the new gain stands on its own. When the
+ speaker opens in AM receive, the board reasserts 0x47 = 0x6740 before enabling the amplifier, preserving that gain.
+ The register sequence is tested on the host. Received audio quality still requires an on-air comparison. The squelch
+ works on noise_sq plus 17 (`fd6818_am_noise`): level 1 opens under 47, as the chip's own squelch does, and each level is
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index fe371fe..e0ff832 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -63,7 +63,9 @@ Requests: `radio_req_scan(cmd)` with stop, zone, VFO, dual, cancel, nuisance or
+ tuned channel or frequency is the core view's as usual.
+ 
+ - **Zone scan** visits the current zone's channels in order, from the one it started on, skipping empty positions and
+-  channels marked "zone skip" in the codeplug. FM, DMR, P25, NXDN and YSF channels mix freely: each stop tunes the
++  channels marked "zone skip" in the codeplug. DM32 single-zone scans check at most eight sweep positions per poll
++  in addition to the priority check. A pending search resumes at the next position and can be cancelled.
++  FM, DMR, P25, NXDN and YSF channels mix freely: each stop tunes the
+   channel as a channel change would (P25, NXDN, YSF: the engine starts there). Left out: parked channels, NXDN
+   channels at a rate the board can't receive, and YSF channels at a deviation the board can't receive ([p25.md](p25.md) 7.1, [nxdn.md](nxdn.md) 6.4, [ysf.md](ysf.md) 8).
+   A P25 trunked channel (`CONFIG_P25_TRUNK`) is visited too, so a zone can hold one channel per site of a system or
+@@ -269,9 +271,9 @@ The TX tone and the stored channel stay as they were. The debug `channel` view r
+ 
+ `tx_check` refuses PTT, before keying: TX inhibit (`inhibit`), a critical battery (`battery`, 5.2), busy channel
+ lockout (`busy`; carrier = squelch open or noise below the open threshold; wrong tone = that, while the channel's RX
+-tone is not decoded). The deny beep sounds, except for `busy`; the state is `tx_denied` until PTT is released. A
+-busy refusal is quiet so the call being received is heard in full: no deny beep (FM and DMR), and on FM a reception
+-that was playing plays on while PTT is held (`deny_rx`), until the squelch would have closed. After the release it is
++tone is not decoded). The state is `tx_denied` until PTT is released. A busy DMR channel plays the configured
++deny tone once per refused press. An audible FM reception continues quietly without a beep while PTT
++is held (`deny_rx`), until the squelch would have closed. After the release it is
+ an ordinary reception again, its RX tone still counted as heard.
+ 
+ The test TX limit (`core/radio/tx_limit.h`, built with `CONFIG_DEBUGLINK`) is a limit a test harness sets over the
+@@ -587,7 +589,7 @@ The ID is 4 hex digits. There are no names for IDs yet. Untested on a radio.
+ | TX permit, before keying | the same chirp | The TX permit on boards with `CAP_BEEP_NOT_ON_AIR`, whose beeps can't sound while DMR transmits: once the call is admitted, the stack holds the key-up (`dmr_call_config_t.permit_hold_ms`, `permit_busy`) while the radio still receives and this tone plays. It keys once the tone and the driver's buffers have played out (`hal_audio_t.spk_pending`): at least 40 ms, at most 400 ms (`DMR_CALL_PERMIT_MAX_MS`). The same conditions as the TX permit |
+ | TX permit, P25 / NXDN / YSF | 910 Hz 70 ms, 30 ms, 60 ms with 20 ms gaps (the ASTRO 25 permit) | PTT on a conventional P25, NXDN or YSF channel whose engine can transmit: the tone plays while the channel still receives, then the engine keys (`air_permit_poll`): once the beep, its own stream and the driver's buffers are done, at least 40 ms, at most 600 ms. PTT let go during it: nothing is keyed. The same conditions as the TX permit; never on trunked channels |
+ | TX permit, FM | selected chirp or triple beep | For local PTT. Default uses the chirp on boards that must play the tone before keying. Waits for the tone to finish before keying. Releasing PTT during the wait cancels the transmission. |
+-| TX deny | 300 Hz 400 ms | any TX refusal but a busy channel (3.1), unless Settings > Sound > TX denied tone is off (settings area key 0x0006) |
++| TX deny | 300 Hz 400 ms | any TX refusal except over audible FM (3.1), unless Settings > Sound > TX denied tone is off (settings area key 0x0006) |
+ | call end | 1200 Hz 50 ms, 900 Hz 70 ms | DMR: a played call ended (unless "no beep", or Settings > Sound > Call end tone is off: settings area key 0x0003) |
+ | TOT warning | 1000 Hz 100 ms twice | 3.2, unless Settings > Sound > TOT warning tone is off (settings area key 0x0004) |
+ | battery low | 800 Hz, 600 Hz | entering low, then every 2 min, unless Settings > Sound > Battery tone is off (settings area key 0x0005) |
+diff --git a/docs/user/06-home-screen.md b/docs/user/06-home-screen.md
+index 066459d..96e686a 100644
+--- a/docs/user/06-home-screen.md
++++ b/docs/user/06-home-screen.md
+@@ -12,7 +12,8 @@ Select a Bubble style under **Settings > Display > Visual style** to use it in t
+ saved channels. The channel number appears next to the zone on the main card.
+ During a zone scan or after a temporary change, the channel card shows the
+ standard channel fields, including the scan status or unsaved setting. Trunked channels keep
+-their system information. Dedicated call and transmit screens retain their own layouts.
++their system information. The selected palette stays active while you hold PTT.
++On FM the card shows the decoded MDC-1200 ID during reception and the last ID after the call.
+ 
+ ## Regions, top to bottom
+ 
+@@ -97,7 +98,7 @@ answers, and packet data from a computer on USB or serial. While it does, the st
+ lights and Home says SENDING. Data the radio receives shows RX on the status line.
+ 
+ When the radio refuses to transmit, the status line shows NO TX and the LEDs flash red, green, red, green, red, green
+-once with the deny tone. On a busy channel there is no tone, and the call you are hearing keeps playing. The screen says why, and the hint row says what to do:
++once with the deny tone. On busy DMR channels you hear the TX denied tone once if enabled. An FM call already playing continues without the tone. The screen says why, and the hint row says what to do:
+ 
+ | Message | Cause | What to do |
+ |---|---|---|
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index a619916..73eda6a 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -422,7 +422,8 @@ In the RX field, type **446003125** and press **OK** for channel 1 (446.003125 M
+ hold **OK** to save. Channel 32 is **446196875**. The VFO accepts the same digits in AUTO. The display and
+ dPMR or AUTO memory retain the nominal frequency. The receiver tunes to its hardware resolution.
+ 
+-dPMR is receive only. On a radio whose receiver takes dPMR, **OK** on a channel's Mode steps to **dPMR** after the NXDN
++dPMR is receive only. Clearing the channel's RX-only flag in an editor cannot enable a dPMR transmitter.
++Pressing PTT shows **dPMR RX only**. On a radio whose receiver takes dPMR, **OK** on a channel's Mode steps to **dPMR** after the NXDN
+ rates; save the channel and it is RX only, with no tone, power or width rows. A codeplug from a computer can hold dPMR
+ channels too. The VFO has no dPMR mode of its own: its **AUTO** mode recognizes dPMR.
+ 
+diff --git a/docs/user/09-dmr.md b/docs/user/09-dmr.md
+index 697c411..70ffccf 100644
+--- a/docs/user/09-dmr.md
++++ b/docs/user/09-dmr.md
+@@ -114,6 +114,13 @@ On a trunked channel, Find also lists "Phone call 5551234" last: **PTT** on it c
+ telephone gateway (the system refuses it when it has none). A call from the telephone network shows the caller's
+ number, or "Phone line" when the system didn't send one.
+ 
++### Monitoring several talkgroups on one channel
++
++For example, add TG4001 through TG4017 as group contacts, put the contacts in a listen list and
++assign that list to the DMR channel. A list filters calls on the selected frequency, color code and
++time slot. Use a zone scan to cover different frequencies. Set the channel’s transmit contact
++separately, for example to TG1. Set **Reply window** to **0 s** to keep TG1 selected after a call.
++
+ ## Replying
+ 
+ After a call the radio played, the reply window opens. During the window **PTT** answers the call. A group call is
+@@ -481,3 +488,9 @@ there.
+ Enable text on the channel's active slot, then choose **Settings > Talk & listen > DMR alias format**.
+ Choose ASCII 7-bit, ISO 8-bit (default), UTF-8 or UTF-16BE. The radio name supplies the text.
+ This changes the outgoing encoding only. GPS-only slots and received aliases are unaffected.
++
++### Tier III talkgroup numbers
++
++On systems such as dmrtc that expect dialed groups, enable **ETSI group dialing** on the system in the codeplug
++editor. Keep the decimal group numbers in contacts and RX lists. The radio maps them when subscribing and calling.
++Leave this off for systems using raw IDs. Private contacts and the radio's own DMR ID are unchanged.
+diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
+index 8bce88a..118083c 100644
+--- a/drivers/rf/fd6818/fd6818.c
++++ b/drivers/rf/fd6818/fd6818.c
+@@ -573,7 +573,6 @@ bool fd6818_agc_step(fd6818_agc_t *a, uint16_t r67)
+ {
+ 	uint16_t raw = r67 & 0x1FFu;
+ 	uint16_t avg = a->prev == AGC_NO_PREV ? raw : (uint16_t)((raw + a->prev) / 2u);
+-	a->prev = raw;
+ 	int32_t db = ((int32_t)avg - (int32_t)FD6818_AGC_TARGET) / 2;	// the reading is in 0.5 dB steps
+ 	uint8_t idx = a->idx;
+ 	if (a->hold > 0) {
+@@ -595,6 +594,8 @@ bool fd6818_agc_step(fd6818_agc_t *a, uint16_t r67)
+ 	if (idx < a->idx || db >= AGC_RAISE_BELOW) {
+ 		a->hold = FD6818_AGC_HOLD;
+ 	}
++	// The old 0x67 reading describes the previous gain and would trigger a second cut.
++	a->prev = changed ? AGC_NO_PREV : raw;
+ 	a->idx = idx;
+ 	return changed;
+ }
+diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
+index 659d1d3..4cfd076 100644
+--- a/drivers/rf/fd6818/fd6818.h
++++ b/drivers/rf/fd6818/fd6818.h
+@@ -256,7 +256,7 @@ static inline bool fd6818_am_on(const fd6818_t *dev)
+ 
+ // --- AM gain loop and squelch (pure) ---
+ 
+-// The gain loop keeps a signal's 0x67 reading just under FD6818_AGC_TARGET: a reading (averaged with the one before)
++// The gain loop keeps a signal's 0x67 reading just under FD6818_AGC_TARGET: a reading (averaged only at the same gain)
+ // 1 to 9 dB above it takes the gain down one entry; 10 dB or more takes it down at once by the excess less 8 dB. A
+ // reading 6 dB or more below it raises the gain one entry per reading once FD6818_AGC_HOLD readings have passed since
+ // the last cut or the last reading 6 dB under or above. A steady station settles 0-7 dB under the target (0x67
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 6ba50a7..31ed66d 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -909,7 +909,7 @@ uiFlowTestReplay: uiFlowTest.c $(UIDEPS)
+ .PHONY: check-classic-ui
+ CLASSIC_DSTAR := $(wildcard $(CORE)/dstar/dstar_codeplug.c)
+ CLASSIC_DSTAR_FLAGS := $(if $(CLASSIC_DSTAR),-DCONFIG_DSTAR=1,)
+-uiFlowTestBubble uiFlowTestBubbleCompact: UIFLAGS += -DCONFIG_UI_BUBBLES=1 -DCONFIG_SPLASH_IMAGE=1
++uiFlowTestBubble uiFlowTestBubbleCompact: UIFLAGS += -DCONFIG_UI_BUBBLES=1 -DCONFIG_SPLASH_IMAGE=1 -DCONFIG_MDC1200=1
+ uiFlowTestBubbleCompact: UIFLAGS += -DCONFIG_UI_BUBBLE_FONT=0
+ uiFlowTestBubble uiFlowTestBubbleCompact: $(CORE)/ui/custom_ui.inc
+ uiFlowTestClassic uiFlowTestBubble uiFlowTestBubbleCompact: uiFlowTest.c $(UIDEPS) $(CORE)/ui/factory_hub_art.inc
+diff --git a/tests/host/codeplugKvTest.c b/tests/host/codeplugKvTest.c
+index 4abf02a..7596e09 100644
+--- a/tests/host/codeplugKvTest.c
++++ b/tests/host/codeplugKvTest.c
+@@ -627,6 +627,22 @@ static void test_channel_tail(void)
+ 	sim_flash_data[EE + 0xD000 + 20] ^= 1;
+ 	CHECK(codeplug_kv_commit(AREA, page));
+ 	CHECK(codeplug_kv_get(tag, &v, 1) == 1 && v == 'C');
++	// Move back to the primary before reusing the sector occupied by the old page.
++	put32(page + 12, 0xF000);
++	CHECK(codeplug_kv_commit(AREA, page));
++	uint8_t *shared = sim_flash_data + EE + 0xD000;
++	memset(shared, 0xA5, 44);
++	memcpy(shared + 44, tail, STORAGE_SECTOR - 44);
++	put32(page + 12, CODEPLUG_KV_SPLASH_TAIL);
++	put16(shared + 44 + 6, STORAGE_SECTOR - CODEPLUG_KV_HDR);
++	CHECK(!codeplug_kv_commit(AREA, page));
++	put16(shared + 44 + 6, 5);
++	CHECK(codeplug_kv_commit(AREA, page));
++	CHECK(codeplug_kv_get(tag, &v, 1) == 1 && v == 'A');
++	CHECK(!codeplug_kv_commit(EE + 0xD000, page));
++	CHECK(shared[0] == 0xA5 && shared[43] == 0xA5);
++	CHECK(codeplug_kv_set_u32(CODEPLUG_KEY_IP_GATEWAY, 8));
++	CHECK(codeplug_kv_get(tag, &v, 1) == 1 && v == 'A');
+ }
+ 
+ int main(void)
+diff --git a/tests/host/cpsFastTest.c b/tests/host/cpsFastTest.c
+index 23e3854..7f6c685 100644
+--- a/tests/host/cpsFastTest.c
++++ b/tests/host/cpsFastTest.c
+@@ -1048,7 +1048,7 @@ static void test_dm32_channel_pages(void)
+ 	sim_flash_free();
+ 	sim_flash_create(0x1000000, &m);
+ 	boot(&m, false);
+-	CHECK(op(CPSF_OP_INFO) == DL_ST_OK && (rep[2] & 4) && !(rep[2] & 1));
++	CHECK(op(CPSF_OP_INFO) == DL_ST_OK && (rep[2] & 12) == 12 && !(rep[2] & 1));
+ 	static uint8_t head[BLOCK], tail[BLOCK], got[BLOCK];
+ 	CHECK(codeplug_kv_set_u32(CODEPLUG_KEY_CH_TAG + 223, 99));
+ 	memcpy(tail, sim_flash_data + m.openfw_eeprom + CODEPLUG_KV_ADDR, BLOCK);
+diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
+index 85d5bd2..b0197ef 100644
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -491,9 +491,9 @@ static void test_am_agc(void)
+ 	fd6818_agc_reset(&a);
+ 	CHECK(fd6818_agc_step(&a, 222));
+ 	CHECK(fd6818_agc_word(&a) == 0x0BF && fd6818_agc_atten_db(&a) == 32);
+-	// The reading is averaged with the one before: 222 then 142 is 182, 20 dB over, 12 dB down from -32: -45 dB (0x05E)
+-	CHECK(fd6818_agc_step(&a, 142));
+-	CHECK(fd6818_agc_word(&a) == 0x05E && fd6818_agc_atten_db(&a) == 45);
++	// The first reading at the new gain is at target. A stale peak must not cause a second cut.
++	CHECK(!fd6818_agc_step(&a, 142));
++	CHECK(fd6818_agc_word(&a) == 0x0BF && fd6818_agc_atten_db(&a) == 32);
+ 	// At the target: holds
+ 	for (int k = 0; k < 50; k++) {
+ 		CHECK(!fd6818_agc_step(&a, 142));
+@@ -510,12 +510,17 @@ static void test_am_agc(void)
+ 		}
+ 	}
+ 	CHECK(first == 29);
+-	CHECK(steps == 20 && fd6818_agc_atten_db(&a) == 0);
++	CHECK(steps == 15 && fd6818_agc_atten_db(&a) == 0);
+ 	// Steady stations settle just under the target (129-143), not over it, from just over to 58 dB over at full gain
+ 	for (int full = 146; full <= 258; full += 7) {
+ 		int r = agc_settle(full);
+ 		CHECK(r >= 129 && r <= 143);
+ 	}
++	// At constant gain the two-sample average still suppresses a single small spike.
++	fd6818_agc_reset(&a);
++	CHECK(!fd6818_agc_step(&a, 138));
++	CHECK(!fd6818_agc_step(&a, 146));
++	CHECK(fd6818_agc_step(&a, 146));
+ 	// The top of the table: never above full gain, never below the lowest entry
+ 	fd6818_agc_reset(&a);
+ 	for (int k = 0; k < 5; k++) {
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index bfe9e86..e7a73ca 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -733,8 +733,10 @@ bool codeplug_set_quick_keys(const uint16_t in[CODEPLUG_QUICK_KEYS])
+ }
+ uint32_t codeplug_serial(void) { return cp_serial; }
+ uint16_t codeplug_channel_count(void) { return NCH; }
++static unsigned channel_reads;
+ bool codeplug_channel(uint16_t n, channel_t *out)
+ {
++	channel_reads++;
+ 	if (n < 1 || n > NCH || !used[n]) {
+ 		return false;
+ 	}
+@@ -967,6 +969,10 @@ bool codeplug_set_radio_name(const char *name) { (void)name; return false; }
+ bool codeplug_set_boot_text(const char *line1, const char *line2) { (void)line1; (void)line2; return false; }
+ bool codeplug_contact(uint16_t index, contact_t *out)
+ {
++	if (index >= 400 && index <= 417) {
++		*out = (contact_t){ "Group", index == 400 ? 1u : 3600u + index, CONTACT_GROUP, 0 };
++		return true;
++	}
+ 	if (index < 1 || index > sizeof(contacts) / sizeof(contacts[0])) {
+ 		return false;
+ 	}
+@@ -1036,6 +1042,14 @@ bool dmr_iddb_lookup(uint32_t id, char *out, size_t len)
+ }
+ bool codeplug_listen_list(uint16_t index, listen_list_t *out)
+ {
++	if (index == 4) {
++		memset(out, 0, sizeof(*out));
++		strcpy(out->name, "SAMU");
++		out->count = 17;
++		for (unsigned i = 0; i < out->count; i++)
++			out->contacts[i] = 401 + i;
++		return true;
++	}
+ 	if (index < 1 || index > 3)
+ 		return false;
+ 	memset(out, 0, sizeof(*out));
+@@ -2341,6 +2355,28 @@ static void test_alias_format(void)
+ #endif
+ }
+ 
++static void test_dmr_rx_list_and_target(void)
++{
++	setup_codeplug();
++	chans[4].contact = 400;		// TG1 is independent of the 17 RX groups
++	chans[4].listen_list = 4;
++	codec_present = true;
++	start();
++	req(RREQ_ZONE_POS, 3);
++	run(50);
++	const radio_dmr_view_t *d = &sm.view.dmr;
++	CHECK(d->target_id == 1);
++	for (uint32_t tg = 4001; tg <= 4017; tg++) {
++		hear_call(true, tg, 9995555, 2, 1, true);
++		CHECK(d->last.dst == tg && d->reply_active && d->target_id == tg);
++		req(RREQ_REPLY_CANCEL, 0);
++		run(20);
++		CHECK(!d->reply_active && d->target_id == 1);
++	}
++	hear_call(true, 4018, 9995555, 2, 1, false);
++	CHECK(d->state == RDMR_RX_OTHER && d->target_id == 1);
++}
++
+ static void test_dmr_rx(void)
+ {
+ 	dmr_start(false);
+@@ -6570,6 +6606,26 @@ static void test_scan_all_receive_bands(void)
+ 	req(RREQ_SCAN, RSCAN_CANCEL);
+ 	CHECK(sm.view.zone_index == 0 && sm.view.channel_number == 1);
+ 	linked = 0;
++	// Single zone: no eligible stop. Even the initial eligibility check
++	// must yield to the next poll instead of walking all 80 flash records.
++	channel_reads = 0;
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(sm.scan_seeking && channel_reads <= SCAN_SLICE);
++	for (unsigned i = 0; i < CODEPLUG_ZONE_MAX && sm.scan_seeking; i++)
++		run(RADIO_POLL_MS);
++	CHECK(!sm.scan_seeking && sm.view.scan == SCAN_OFF && sm.view.channel_number == 1);
++	zones[0].channels[CODEPLUG_ZONE_MAX - 1] = 6;
++	start();
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(sm.scan_seeking);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	CHECK(!sm.scan_seeking && sm.view.scan == SCAN_OFF);
++	req(RREQ_SCAN, RSCAN_ZONE);
++	for (unsigned i = 0; i < CODEPLUG_ZONE_MAX && sm.scan_seeking; i++)
++		run(RADIO_POLL_MS);
++	CHECK(sm.view.scan == SCAN_ZONE && sm.view.channel_number == 6);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	CHECK(sm.view.channel_number == 1);
+ #endif
+ #if CONFIG_VFO_DMR
+ 	dmr_start(true);
+@@ -15125,6 +15181,7 @@ int main(int argc, char **argv)
+ 	test_temp_bw_tone();
+ 	test_tone_lists();
+ 	test_alias_format();
++	test_dmr_rx_list_and_target();
+ 	test_dmr_rx();
+ 	// The FM board minimum must preserve tone gating and the independent DMR receive path.
+ 	fake_radio.fm_squelch_min_close_polls = 2;
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+index 87ad917..f2dbd53 100644
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -3525,8 +3525,8 @@ static void set_bcl_tone(radio_settings_t *s) { s->bcl = RADIO_BCL_WRONG_TONE; }
+ static void set_inhibit(radio_settings_t *s) { s->tx_inhibit = true; }
+ static void clear_inhibit(radio_settings_t *s) { s->tx_inhibit = false; }
+ 
+-// A DMR call that plays: PTT refused as busy is quiet (no deny tone, no call end tone), the call plays on
+-static void test_dmr_busy_quiet(void)
++// A busy DMR refusal plays one local alert per press and the call plays on.
++static void test_dmr_busy_tone(void)
+ {
+ 	start();
+ 	signal_on(0, 438500000, 30, no_tone);
+@@ -3540,12 +3540,12 @@ static void test_dmr_busy_quiet(void)
+ 	hear_call(9, 1, 1, false);
+ 	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_BUSY);
+ 	beep_get_stats(&b1);
+-	CHECK(b1.played == b0.played);
++	CHECK(b1.played == b0.played + 1);
+ 	req(RREQ_PTT, 0);
+ 	hear_call(9, 1, 1, false);
+ 	CHECK(sm.view.dmr.state == RDMR_RX);
+ 	beep_get_stats(&b1);
+-	CHECK(b1.played == b0.played);
++	CHECK(b1.played == b0.played + 1);
+ 	hear_call(9, 1, 0, true);
+ 	run(1000);
+ 	CHECK(sm.view.dmr.state == RDMR_IDLE);
+@@ -5376,10 +5376,11 @@ static void test_dtmf(void)
+ 	// Held: as long as the key, ending with its release
+ 	run(200);
+ 	dtmf('1', true);
+-	run(400);
+-	CHECK(hw.dtmf == '1');
++	run(1500);
++	CHECK(hw.dtmf == '1' && sm.view.state == RS_TX);
+ 	dtmf('1', false);
+-	CHECK(hw.dtmf == 0 && hw.dtmf_off[1] - hw.dtmf_on[1] == 400);
++	CHECK(hw.dtmf == 0 && hw.dtmf_off[1] - hw.dtmf_on[1] == 1500);
++	CHECK(sm.view.state == RS_TX);
+ 	// The same digit again at once: it waits for the gap, so it decodes as two
+ 	dtmf('1', true);
+ 	CHECK(hw.dtmf == 0 && !hw.side);
+@@ -5752,7 +5753,7 @@ int main(void)
+ 	test_tot_and_beeps();
+ 	test_beep_follows_volume();
+ 	test_bcl_inhibit();
+-	test_dmr_busy_quiet();
++	test_dmr_busy_tone();
+ 	test_tx_limit();
+ 	test_roger_burst();
+ 	test_burst_key();
+diff --git a/tests/host/t3CodeplugTest.c b/tests/host/t3CodeplugTest.c
+index 17ee850..f1d54e8 100644
+--- a/tests/host/t3CodeplugTest.c
++++ b/tests/host/t3CodeplugTest.c
+@@ -249,6 +249,32 @@ static void test_poll_long(void)
+ }
+ 
+ // A trunked channel's talk target and talkgroups (4): its contact and RX group list
++static void test_group_dial_plan(void)
++{
++	radio_t3_setup_t s;
++	uint8_t v[SYS_LEN];
++	fresh();
++	sys_rec(v, "dmrtc", TX, 0x2040, 0, 0);
++	CHECK(codeplug_kv_set(SYS(0), v, sizeof v));
++	chan(ENTRY(0), 0, true, 42, 426025000, 421025000);
++	CHECK(radio_t3_load(0, &s) && s.dial_groups);
++	contact(1, "Main", 314946, CONTACT_GROUP);
++	contact(2, "Local", 3112, CONTACT_GROUP);
++	channel_t ch = { .listen_list = 1, .contact = 1 };
++	radio_t3_talk(&ch, &s);
++	CHECK(s.cfg.ntg == 2 && s.cfg.tg[0].id == 460334 && s.cfg.tg[1].id == 4127);
++	CHECK(s.cfg.tg[0].flags == (T3_TG_TALK | T3_TG_LISTEN));
++	CHECK(radio_t3_group_air(&s, 31121) == 45398 && radio_t3_group_air(&s, 1234567) == 0x1B91FD);
++	CHECK(radio_t3_group_display(&s, 460334) == 314946 && radio_t3_group_display(&s, 314946) == 215695);
++	CHECK(radio_t3_group_air(&s, 0xFFFFFF) == 0xFFFFFF && radio_t3_group_display(&s, 10) == 10);
++	ch.contact = 3;
++	radio_t3_talk(&ch, &s);
++	CHECK(s.talk_private && s.talk_id == 3100001);
++	s.dial_groups = false;
++	radio_t3_talk(&ch, &s);
++	CHECK(s.cfg.tg[0].id == 314946 && radio_t3_group_display(&s, 314946) == 314946);
++}
++
+ static void test_talk(void)
+ {
+ 	radio_t3_setup_t s;
+@@ -522,6 +548,7 @@ int main(void)
+ 	test_supl();
+ #endif
+ 	test_poll_long();
++	test_group_dial_plan();
+ 	test_talk();
+ 	test_chan_limit();
+ 	test_key();
+diff --git a/tests/host/t3MsTest.c b/tests/host/t3MsTest.c
+index 6aa8feb..ace6463 100644
+--- a/tests/host/t3MsTest.c
++++ b/tests/host/t3MsTest.c
+@@ -432,6 +432,36 @@ static void test_slc(void)
+ 	CHECK(ms.csc_valid && ms.csc == 168, "CSC %u", ms.csc);
+ }
+ 
++static void test_learn_mirror(void)
++{
++	setup();
++	t3_ms_t ms;
++	const t3_chan_t plan[] = { { .lcn = 41, .cc = 0, .rx_hz = 426000000, .tx_hz = 421000000 } };
++	cfg.plan.fixed.base_hz = 0;
++	cfg.plan.table = plan;
++	cfg.plan.ntable = 1;
++	hunt_to_ours(&ms);
++	t3_csbk_t b = { .op = T3_OP_C_BCAST };
++	b.u.bcast.type = T3_ANN_CHAN_FREQ;
++	b.u.bcast.syscode = ours;
++	b.u.bcast.parms2 = 41;
++	t3_cdef_t c = { .chan = 41, .rx_hz = 421000000, .tx_hz = 426000000 };
++	send_mbc(&ms, 1, &b, &c);
++	c.chan = 0; // LCN supplied by the announcement
++	send_mbc(&ms, 1, &b, &c);
++	CHECK(ms.st.learned == 1, "stable orientation on repeat");
++	t3_csbk_t g = grant(T3_OP_TV_GRANT, 41, 1, TG_A, 1u);
++	send(&ms, 1, CC, &g);
++	CHECK(ms.state == T3_FOLLOW && last.chan.rx_hz == 426000000 && last.chan.tx_hz == 421000000,
++	      "mirrored frequencies on LCN 41");
++	adv(&ms, T3_INACTIVE_MS + 100);
++	camp(&ms, 120);
++	c.rx_hz = 424000000;
++	c.tx_hz = 429000000;
++	send_mbc(&ms, 1, &b, &c);
++	CHECK(ms.learned.e[0].rx_hz == c.rx_hz && ms.learned.e[0].tx_hz == c.tx_hz, "new pair retained");
++}
++
+ static void test_learn(void)
+ {
+ 	setup();
+@@ -964,6 +994,7 @@ int main(void)
+ 	test_payload();
+ 	test_nosig();
+ 	test_slc();
++	test_learn_mirror();
+ 	test_learn();
+ 	test_monitor_emergency();
+ 	test_adjacent();
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 35b302f..89e3131 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3284,6 +3284,14 @@ static void bubble_checks(void)
+ 			// The regular Home sample is a saved DMR channel. Check the VFO round trip and
+ 			// each channel state that used to drop the selected style independently.
+ 			static const struct { const char *name, *keys; } memories[] = {
++				{ "tx", "pttdown expect:shows=TX expect:shows=TS1" },
++				{ "split", "down pttdown expect:shows=147.660 expect:hides=147.060" },
++				{ "dtmf", "down pttdown dtmf:1324 expect:shows=1324" },
++#if CONFIG_MDC1200
++				{ "mdc-live", "mdc:rx expect:shows=ID_0644" },
++				{ "mdc-last", "mdc:idle expect:shows=Last_ID_0644" },
++				{ "mdc-empty", "mdc:quiet expect:hides=0644" },
++#endif
+ 				{ "vfo", "vfokey expect:vfo=1" },
+ 				{ "return", "vfokey vfokey expect:vfo=0 expect:mode=dmr expect:shows=#3" },
+ 				{ "fm", "vfokey vfokey down expect:vfo=0 expect:mode=fm expect:shows=#2" },

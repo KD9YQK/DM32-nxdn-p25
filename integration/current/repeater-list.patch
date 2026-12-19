@@ -2633,8 +2633,8 @@ index 5593fb47..e25051ce 100644
  	quick_v = v;
  	quick_s = s;
  	quick_list_focus = s->quick_focus;
--	ui_list_t l = { TR(QUICK_TITLE, "Quick"), v->vfo ? "VFO" : v->ch.name, NULL, NULL, UI_QUICK_TILES,
-+	ui_list_t l = { TR(QUICK_TITLE, "Quick"), v->vfo ? vfo_word(v) : v->ch.name, NULL, NULL, UI_QUICK_TILES,
+-	ui_list_t l = { easy ? TR(EASY_MENU_TITLE, "Easy") : TR(QUICK_TITLE, "Quick"), v->vfo ? "VFO" : v->ch.name, NULL, NULL, UI_QUICK_TILES,
++	ui_list_t l = { easy ? TR(EASY_MENU_TITLE, "Easy") : TR(QUICK_TITLE, "Quick"), v->vfo ? vfo_word(v) : v->ch.name, NULL, NULL, UI_QUICK_TILES,
  		quick_list_focus, &top,
  			quick_list_item, NULL, split_hint != NULL ? split_hint :
  #if CONFIG_MONITOR_SCAN || CONFIG_CW

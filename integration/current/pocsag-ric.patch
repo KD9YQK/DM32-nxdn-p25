@@ -1,0 +1,123 @@
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -11432,8 +11432,13 @@
+ {
+ 	cw_rx_init(&sm->cw_envelope, sm->view.cw.wpm, CW_ENVELOPE_DBM);
+ 	cw_audio_init(&sm->cw_detector);
+-	if (sm->data_rx)
+-		data_reset(sm->data_rx, sm->view.cw.data_mode);
++	if (sm->data_rx) {
++		data_rx_t *r = sm->data_rx;
++		uint32_t filter = r->mode == DATA_POCSAG ? r->d.page.ric_plus_one : 0;
++		data_reset(r, sm->view.cw.data_mode);
++		if (r->mode == DATA_POCSAG)
++			r->d.page.ric_plus_one = filter;
++	}
+ 	sm->cw_sample_ms = 0;
+ 	sm->view.cw.evidence = false;
+ }
+@@ -11656,7 +11661,8 @@
+ 		return;
+ 	if (sm->view.cw.rf_tx && (uint8_t)control != CW_CANCEL)
+ 		return;
+-	cw_tool_config(sm, control);
++	if (action != CW_RX_POCSAG)
++		cw_tool_config(sm, control);
+ 	sm->view.cw.refused = false;
+ 	sm->view.cw.tx_deny = TXDENY_NONE;
+ 	switch ((uint8_t)control) {
+@@ -11694,6 +11700,8 @@
+ 					sm->view.cw.refused = true;
+ 					break;
+ 				}
++				if (mode == DATA_POCSAG && sm->data_rx)
++					((data_rx_t *)sm->data_rx)->d.page.ric_plus_one = control >> 8;
+ 				sm->cw_capture = true;
+ 			}
+ 			sm->cw_hz = sm->view.ch.rx_hz;
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9108,6 +9108,31 @@
+ 
+ static void morse_leave(void) { radio_req_cw(CW_CANCEL, morse_speed, morse_pitch); }
+ 
++// The two CW parameter fields carry a 24-bit RIC + 1 for POCSAG only.
++static uint32_t page_ric;
++static uint8_t page_digits;
++static bool data_key(const input_event_t *ev)
++{
++	if (ui_view()->cw.data_mode || ui_frame()->focus != 2 || ev->gesture != GESTURE_PRESS)
++		return false;
++	if (ev->action == ACT_BACK && page_digits) {
++		page_ric /= 10;
++		--page_digits;
++	} else if (ev->action >= ACT_DIGIT_0 && ev->action <= ACT_DIGIT_9) {
++		uint32_t next = page_ric * 10u + (ev->action - ACT_DIGIT_0);
++		if (next > 2097151u || page_digits == 7) {
++			ui_toast("RIC 0-2097151");
++			return true;
++		}
++		page_ric = next;
++		++page_digits;
++	} else {
++		return false;
++	}
++	ui_dirty();
++	return true;
++}
++
+ static uint16_t data_count(void) { return ui_view()->cw.data_mode ? 4 : 3; }
+ 
+ static const char *data_body(void)
+@@ -9130,7 +9155,13 @@
+ 		if (i >= 3)
+ 			return;
+ 		str_copy(it->label, sizeof it->label, names[i]);
+-		str_copy(it->value, sizeof it->value, i == 0 ? "AM" : i == 1 ? "32 kHz" : "FM");
++		if (i == 2 && page_digits) {
++			sbuf_t b;
++			sb_init(&b, it->value, sizeof it->value);
++			sb_str(&b, "RIC ");
++			sb_u32(&b, page_ric, page_digits);
++		} else
++			str_copy(it->value, sizeof it->value, i == 0 ? "AM" : i == 1 ? "32 kHz" : "FM");
+ 	} else if (i < 2) {
+ 		_Static_assert(sizeof it->label >= CW_RX_TEXT_MAX / 2 + 1, "Data RX text row");
+ 		if (!v->cw.data_pages && !i) {
+@@ -9157,7 +9188,10 @@
+ 	(void)hold;
+ 	if (ui_view()->cw.data_mode)
+ 		radio_req_cw(i == 3 ? CW_RX_STOP : CW_DATA_NEXT, 0, 0);
+-	else if (i < 3)
++	else if (i == 2 && page_digits) {
++		uint32_t filter = page_ric + 1;
++		radio_req_cw(CW_RX_POCSAG, (uint8_t)filter, (uint16_t)(filter >> 8));
++	} else if (i < 3)
+ 		radio_req_cw(CW_RX_ACARS + i, 0, 0);
+ }
+ 
+@@ -9166,7 +9200,7 @@
+ static const ui_scr_def_t data_screen = {
+ 	.name = "data-rx", .flags = SF_LIST | SF_FIELD, .prefix = TRN(DATA_RX_TITLE, "Data RX"),
+ 	.hint = TRN(HINT_BACK, "Back"), .body = data_body, .count = data_count,
+-	.item = data_item, .select = data_select, .leave = data_leave,
++	.item = data_item, .select = data_select, .key = data_key, .leave = data_leave,
+ };
+ 
+ static const ui_scr_def_t morse_screen = {
+--- a/tests/host/uiSignalToolsTest.c
++++ b/tests/host/uiSignalToolsTest.c
+@@ -312,6 +312,13 @@
+ 	ui_item_t first = {0};
+ 	d->item(0, &first);
+ 	CHECK(!strcmp(first.label, "ACARS"));
++	CHECK(run("down down 1 2 3 4 5 6 7"));
++	ui_item_t ric = {0};
++	d->item(2, &ric);
++	CHECK(!strcmp(ric.value, "RIC 1234567"));
++	CHECK(run("back back back back back back back"));
++	d->item(2, &ric);
++	CHECK(!strcmp(ric.value, "FM") && ui_frame()->scr == SCR_DATA_RX);
+ 	radio_view_t *v = (radio_view_t *)sim_view();
+ 	v->cw.data_mode = 3;
+ 	v->cw.data_pages = 2;

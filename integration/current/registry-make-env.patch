@@ -1,0 +1,47 @@
+diff --git a/tools/boards.py b/tools/boards.py
+index f354105..72f28f1 100644
+--- a/tools/boards.py
++++ b/tools/boards.py
+@@ -333,8 +333,14 @@ def make_vars(root, board, names, args=()):
+     the Makefile's print-vars target. args: more make arguments (BAND=vhf, VARIANT=amateur)."""
+     import subprocess
+     # Without the calling make's variables: run from a build's registry rule, MAKEFLAGS would carry its BUILD and
+-    # CONFIG_ overrides into this make, which then read another build's values and touched its build directory
+-    env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES")}
++    # CONFIG_ overrides into this make, which then read another build's values and touched its build directory. make
++    # also puts its command-line variables in a recipe's environment, so those are dropped too: a CONFIG_X=y meant for
++    # one board would otherwise reach every board's config.mk and fail a check there (CONFIG_P25_GPS=y needs P25)
++    words = re.split(r"(?<!\\) +", os.environ.get("MAKEFLAGS", "").strip())
++    drop = {w.partition("=")[0] for w in words[words.index("--") + 1:] if "=" in w} if "--" in words else set()
++    env = {k: v for k, v in os.environ.items()
++           if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES") and k not in drop
++           and not k.startswith("CONFIG_")}
+     try:
+         r = subprocess.run(["make", "-s", "--no-print-directory", "-C", root, "BOARD=" + board, *args,
+                             "print-vars", "VARS=" + " ".join(names)], capture_output=True, text=True, timeout=60,
+@@ -1679,6 +1685,25 @@ def self_test():
+             fails.append(what)
+         print("%s %s" % ("ok  " if cond else "FAIL", what))
+ 
++    # make_vars: the calling make's command-line variables stay out of print-vars (a build's CONFIG_P25_GPS=y reached
++    # every board's config.mk and failed its check on boards without P25)
++    import subprocess
++    from types import SimpleNamespace as NSr
++    seen = {}
++    real_run, saved = subprocess.run, dict(os.environ)
++    subprocess.run = lambda cmd, **kw: seen.update(kw["env"]) or NSr(returncode=0, stdout="PLATFORM=p\n", stderr="")
++    try:
++        os.environ.update({"MAKEFLAGS": "-j8 -- CONFIG_P25_GPS=y BUILD=build/x GITVERSION=a\\ b", "CONFIG_P25_GPS": "y",
++                           "BUILD": "build/x", "GITVERSION": "a b", "MAKELEVEL": "1", "RFTEST_KEEP": "1"})
++        got = make_vars(".", "any", ["PLATFORM"])
++    finally:
++        subprocess.run = real_run
++        os.environ.clear()
++        os.environ.update(saved)
++    ok(got == {"PLATFORM": "p"} and not {"MAKEFLAGS", "MAKELEVEL", "CONFIG_P25_GPS", "BUILD", "GITVERSION"} & set(seen)
++       and seen.get("RFTEST_KEEP") == "1",
++       "make_vars: without the calling make's flags and command-line variables; the rest of the environment kept")
++
+     # list's selection (ci.sh --platform, the workflows' per-platform jobs)
+     from types import SimpleNamespace as NS
+     fp = {p: NS(id=p, data={"toolchain": {"id": t}}) for p, t in (("p1", "t1"), ("p2", "t2"), ("p3", "t1"))}

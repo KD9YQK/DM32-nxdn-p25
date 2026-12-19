@@ -35,6 +35,17 @@ El editor reutiliza la ficha de **DMR Tier III** para guardar un sistema **Capac
 Se han probado tramas sintéticas, audio simulado, selección del slot y bloqueo de PTT. Quedan fuera de esta versión Linked Capacity Plus, acceso restringido RAS, llamadas privadas, datos, emergencia y entrada por PTT a una llamada en curso. Conserva una copia del codeplug y usa un firmware y un editor compatibles.
 
 
+## Fijar un grupo en P25T
+
+En la pantalla principal, mantén pulsado **9** mientras escuchas una llamada de grupo P25T.
+Verás **HOLD TG** y el número del grupo. El escaneo de zona se pausa y la radio sigue las respuestas
+del grupo aunque el sistema le asigne otra frecuencia de voz. Funciona también sin escaneo de zona.
+
+Mantén pulsado **9** de nuevo, incluso entre llamadas, para soltar el grupo y reanudar el escaneo si
+estaba activo. Cambiar de canal también borra la selección. Es un ajuste temporal de recepción.
+El destino del PTT, la afiliación y el codeplug se mantienen. **Sin TG activo** indica que necesitas
+esperar a una llamada de grupo para fijarla.
+
 ## Recepción P25 en redes simulcast
 
 La compensación experimental de ecos viene activada en el receptor P25 Fase 1, tanto en canales convencionales como en el canal de control y la voz FDMA de sistemas troncales. No requiere editar el codeplug. El módem estima el efecto de los símbolos vecinos durante la sincronización y solo aplica la corrección si reduce el error. Al perder la sincronización o cambiar de frecuencia descarta esos coeficientes.
@@ -42,6 +53,15 @@ La compensación experimental de ecos viene activada en el receptor P25 Fase 1, 
 Se probó con audio de discriminador a 8 kHz y ecos simulados. La entrada del módem carece de muestras I/Q, así que esta mejora tiene límites frente a distorsión LSM intensa. Falta validarla en redes reales. La transmisión no cambia.
 
 En la imagen experimental `-p25p2`, el receptor de voz TDMA también puede sincronizarse desde cualquiera de las dos cabeceras de una pareja fuerte. Sigue verificando la ranura, el grupo y el estado de cifrado antes de abrir el audio.
+
+Si el receptor no sincroniza, consulta [cómo comparar el canal de control con el VFO](docs/p25-phase2.md#when-a-control-channel-does-not-lock).
+
+## Corregir el nombre de un contacto
+
+En **Contactos**, selecciona el contacto, pulsa **#** y elige **Renombrar**.
+Corrige el nombre y confirma con **OK**. Se conserva el número de contacto,
+el ID, el tipo y la ranura. Las listas RX siguen apuntando al mismo registro.
+Para borrar contactos o cambiar la composición de una lista RX, usa el CPS.
 
 ## Modos digitales
 
@@ -271,6 +291,7 @@ pierde, por ahora:
 |---|---|
 | Cuatro claves AES en EEPROM (`0x7C00`) y la clave por canal en el byte `0x32` | Las claves van en el llavero del codeplug (CPS web, pestaña Radio). **Vuelve a cargar tus claves** después de actualizar y revisa los canales que tenían AES |
 | P25 fase 2 (TDMA) | [Compilación experimental para canales P25T](docs/p25-phase2.md). Incluye TX a baja potencia con la calibración de fábrica del DM‑32UV RF‑B. |
+| RX de datos (fase 2) | [ACARS, VDL2 beta y POCSAG](docs/data-rx.md) en Herramientas → RX de datos. Solo recepción. Pruebas de señal simulada, pendientes de validación en radio. |
 | AES-256 en DMR por canal (byte `0x32`) | Selección por canal en el editor y en la radio. **Predeterminado de la radio** usa el ajuste general de privacidad |
 | Tema «Rosa», mensajes DMR de texto libre | El tema Rosa volvió como capa Kawaii (`CONFIG_UI_KAWAII`, `7c972f0`): tema rosa claro en toda la UI y foto de arranque. Los mensajes DMR de texto libre de la serie vieja siguen fuera; lo que trae esta base es DMR SMS/TMS de RadioFoundry |
 
@@ -296,11 +317,59 @@ los temas junto con el estado de conexión y la indicación para salir. La panta
 la dibuja la versión instalada, así que el cambio se verá al volver a entrar en
 PC Loader después de instalar esta versión. El cargador de fábrica queda intacto.
 
+### FM fuera de banda nominal en la imagen experimental
+
+Para transmitir en **todos los modos disponibles** en 200–350 MHz, usa
+`python3 tools/build_current.py --extended-tx`. La imagen **-xtx** permite FM, DMR, P25, NXDN,
+YSF, M17 y D-STAR en el VFO y en memorias con TX autorizado. Conserva los límites de
+excitación del amplificador durante las ráfagas digitales. Los canales de solo recepción,
+AM y AUTO siguen sin transmitir. Esta opción es experimental y requiere validación de RF en banco.
+
+La opción `python3 tools/build_current.py --extended-fm` genera una imagen separada con el sufijo
+`-xfm`. Habilita 200–350 MHz para recepción y PTT manual en FM estrecha (12,5 kHz), incluso con
+**RX past bands** desactivado. Elige FM en el VFO o una memoria autorizada para TX. Se conservan los bloqueos
+de los canales de solo recepción, de los modos digitales y del hotspot en ese intervalo. La compilación
+normal conserva sus límites anteriores.
+
+El equipo requiere datos de calibración válidos y limita la excitación del amplificador. La potencia indicada
+en pantalla no es una medida de salida en este intervalo. La sensibilidad, la potencia y las emisiones
+espurias están pendientes de medición. Verifica el equipo en banco con carga de 50 Ω y analizador antes
+de usar una antena. Transmite únicamente en las frecuencias y condiciones autorizadas.
+
 ### WIRES-X desde el DM-32UV
 
 En un canal o VFO YSF, abre **Menú rápido › 9 WX**. **Buscar nodo** consulta qué nodo responde y muestra la sala
 enlazada. Para cambiarla, selecciona **Conectar por ID**, teclea los cinco dígitos y pulsa **OK**. **Desconectar**
 solicita cerrar el enlace. Espera el estado que confirma el nodo antes de hablar con PTT.
+
+**Guardar una sala por canal.** En una memoria YSF, usa **Conectar por ID** y, cuando responda el nodo,
+vuelve a la pantalla principal y mantén pulsado **OK**. Se guardarán la sala y los demás cambios temporales
+del canal. También puedes escribir los cinco dígitos en **Sala WIRES-X** en el editor del canal o en el CPS,
+sin transmitir. Para quitar la sala, deja ese campo vacío y guarda. En CSV usa la columna `YSF Room ID`
+y conserva los ceros iniciales, por ejemplo `00014`.
+
+**Conectar desde memoria.** Selecciona el canal y mantén pulsado **9** en la pantalla principal. Espera
+la confirmación del nodo. Cambiar de canal o escanear no transmite. **Conectar por ID** también muestra
+la sala guardada y permite escribir otra. **Desconectar** conserva la memoria. Si habías puesto el número
+en **Destino**, pásalo a **Sala WIRES-X**. **Destino** es el indicativo de voz y **DG-ID** controla el grupo de radio.
+
+**Salas** pide al nodo una página de hasta 20 salas. **Buscar salas** permite escribir hasta 16 caracteres
+del nombre. Usa **Página siguiente** o **Página anterior** para recorrer los resultados. Al pulsar **OK**
+sobre una sala, el radio solicita la conexión. Espera a que aparezca **Conectado** antes de usar el PTT.
+
+**Buscar nodo** reconoce la respuesta de 127 bytes con subcódigo `1` y estado `5` como una sala enlazada.
+Si el nodo responde en un formato desconocido y no llega otra respuesta válida antes de que termine la espera,
+el radio muestra **Formato de respuesta no compatible**. Las listas incompletas o con suma de verificación
+incorrecta se descartan. Gracias a **9V1BF** por los cambios de compatibilidad, las capturas SDR y las pruebas
+por radio de la versión aportada, y a **Jeff Gustafson** por la implementación de referencia del directorio.
+
+**Conectar** y **Desconectar** aceptan el prefijo `5D 41 5F` con cualquier cuarto byte.
+Si la respuesta pasa la suma de verificación y no confirma lo solicitado, baja hasta **Motivo**,
+**Bytes de resp.** y **Sec/Est/ETX** en **9 WX**. La secuencia y el estado se muestran en hexadecimal
+y la posición de ETX en decimal. `--` indica que faltaba el estado. Si ves **Sin confirmar**,
+**Sala incorrecta** indica que el nodo informó otra sala y **Sigue conectado** indica que el enlace
+seguía activo tras pedir la desconexión.
+El radio puede consultar el estado una vez antes de mostrar el diagnóstico, sin repetir la orden.
 
 Si el radio indica **RX** y después aparece **Sin respuesta**, revisa la fila **RX**.
 **Data FR 1/4** indica que llegó en orden el primer fragmento de los cuatro esperados.
@@ -309,8 +378,13 @@ Con **4/4**, aún se exige que la respuesta corresponda a la consulta y pase la 
 El receptor vuelve a decodificar los bloques dañados usando el nivel de cada símbolo y conserva
 las comprobaciones de CRC. Esta segunda pasada se realiza en recepción, sin volver a transmitir.
 
-Cada comando se envía una sola vez. El radio da al nodo unos 600 ms adicionales para sincronizarse y espera
-la respuesta hasta seis segundos después de terminar la transmisión. Si aparece **Desconectado** junto con el
+El equipo envía la orden de conectar o desconectar una vez. Acepta el acuse del nodo o un informe
+de estado que confirme la sala solicitada o la desconexión. Si a los seis segundos de terminar la transmisión
+falta la confirmación y el equipo sigue libre en la misma frecuencia, envía una sola consulta **Buscar nodo**.
+**Sin confirmar** significa que el nodo pudo aplicar la orden, pero el equipo no recibió una confirmación válida.
+**Sin respuesta** queda reservado para una consulta manual sin respuesta válida.
+
+Si aparece **Desconectado** junto con el
 nombre del nodo, la consulta tuvo éxito y el nodo está libre. Si aparece **Sin respuesta**, verifica el indicativo
 YSF, las frecuencias y la desviación del nodo. El DG-ID de recepción 00 acepta respuestas de cualquier DG-ID.
 
@@ -433,6 +507,32 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 
 ## English summary
 
+**P25T talkgroup hold.** On Home, hold **9** during a group call. **HOLD TG** and the group ID appear.
+The radio pauses zone scanning and follows replies even when the system assigns another voice frequency.
+Hold **9** again to release the group and resume an active scan. This also works between calls.
+Changing channels clears the hold. It affects reception only and leaves PTT and affiliation unchanged.
+
+**YSF directory.** Under **Quick → 9 WX**, select **Rooms** to browse the node's directory or
+**Search rooms** to enter a name. Press **OK** on a room to connect. The radio verifies the entire
+page before displaying it. **Find node** also recognizes the 127-byte linked-room response with
+subcode `1` and state `5`. An unknown but checksum-valid DX reply leaves the request open for a
+supported response until timeout.
+
+**YSF room memory.** On a stored YSF channel, use **Quick → 9 WX → Connect by ID**. Enter the five digits,
+press **OK** and wait for the node to reply. Return to Home and **hold OK** to save the room and any other
+temporary channel changes. Next time, select that channel and **hold 9** to link. Wait for **Connected**
+before speaking. Tuning and scanning alone never send a link request.
+
+The radio accepts a matching node status report as confirmation. After six seconds without a match,
+an idle radio on the same frequency can send one Find Node inquiry. It never repeats the room change.
+A timeout leaves the result unknown. The optional `--extended-fm` image enables experimental manual
+narrow FM on 200–350 MHz. Verify RF output into a dummy load before use.
+
+To program a room without transmitting, edit **WIRES-X room** on the radio or in the codeplug editor and save.
+Use the **YSF Room ID** column in CSV. Keep leading zeros such as `00014`. A blank field clears the preset.
+If you entered the room number in **Destination**, move it to **WIRES-X room** and use your usual voice
+destination (typically **ALL**) and DG-ID.
+
 Open firmware for the Baofeng DM-32UV with DMR (Tier II and Tier III), P25 Phase 1, NXDN48/NXDN96,
 M17, YSF (V/D-1, DN and VW), D-STAR DV simplex, FM and AM receive. D-STAR is available in the VFO and stored
 channels. M17 and D-STAR are experimental. The build includes AES-256 voice on DMR (Motorola layout, verified with stock DM-32UV firmware), P25
@@ -493,6 +593,7 @@ El perfil habitual conserva sus modos y sus idiomas. La opción `--lto` de `tool
 Usa `--extension NOMBRE` para probar funciones adicionales. Dentro de cada grupo puedes repetir la opción. Los tres grupos modifican archivos comunes y se compilan por separado.
 
 - `p25-gps`, `p25-alias`, `dstar-gps`, `ysf-gps` y `m17-gps` muestran información recibida de la estación. El envío de Soft ID en P25 requiere activar Talker alias en el canal convencional.
+- `caller-details` añade **Herramientas → Datos del llamante**: la última estación escuchada en cualquier modo, con lo que las opciones anteriores elegidas leen de ella.
 - `networks` y `repeaters` permiten definir redes y buscar repetidores. La acción Link puede iniciar una transmisión breve. Comprueba el destino y la autorización de tu canal antes de usarla.
 - `units` permite seleccionar unidades métricas o imperiales.
 

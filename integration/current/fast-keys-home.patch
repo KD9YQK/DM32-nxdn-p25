@@ -1,0 +1,528 @@
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index f116c16..39db977 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -314,6 +314,11 @@ msgctxt "ZONE_TOAST_ONLY_ONE"
+ msgid "Only one zone"
+ msgstr "Solo una zona"
+ 
++#: core/ui/ui_app.c core/ui/ui_menus.c
++msgctxt "ZONE_TOAST_VFO_TYPE_FREQUENCY"
++msgid "VFO: type a frequency"
++msgstr "VFO: teclea una frec"
++
+ #: core/ui/ui_app.c
+ msgctxt "KEYFN_WHY_YSF_ONLY"
+ msgid "DG-ID: YSF channels only"
+@@ -2184,11 +2189,6 @@ msgctxt "UNIT_CH"
+ msgid " ch"
+ msgstr " can"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "ZONE_TOAST_VFO_TYPE_FREQUENCY"
+-msgid "VFO: type a frequency"
+-msgstr "VFO: teclea una frec"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_VFO_NO_CHANNEL_LIST"
+ msgid "The VFO has no channel list"
+@@ -5404,6 +5404,16 @@ msgctxt "HINT_0_9_OPEN_BACK"
+ msgid "0-9 open  Back"
+ msgstr "0-9 abrir  Atrás"
+ 
++#: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_PREV_ZONE_VFO"
++msgid "Prev zone/VFO"
++msgstr "Zona ant./VFO"
++
++#: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_NEXT_ZONE_VFO"
++msgid "Next zone/VFO"
++msgstr "Zona sig./VFO"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_WHY_PRIVACY_VFO_AES"
+ msgid "The VFO uses its own: NXDN AES"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 2a096b9..c17bbc4 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -314,6 +314,11 @@ msgctxt "ZONE_TOAST_ONLY_ONE"
+ msgid "Only one zone"
+ msgstr "Une seule zone"
+ 
++#: core/ui/ui_app.c core/ui/ui_menus.c
++msgctxt "ZONE_TOAST_VFO_TYPE_FREQUENCY"
++msgid "VFO: type a frequency"
++msgstr "VFO: saisir fréq."
++
+ #: core/ui/ui_app.c
+ msgctxt "KEYFN_WHY_YSF_ONLY"
+ msgid "DG-ID: YSF channels only"
+@@ -2184,11 +2189,6 @@ msgctxt "UNIT_CH"
+ msgid " ch"
+ msgstr " can"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "ZONE_TOAST_VFO_TYPE_FREQUENCY"
+-msgid "VFO: type a frequency"
+-msgstr "VFO: saisir fréq."
+-
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_VFO_NO_CHANNEL_LIST"
+ msgid "The VFO has no channel list"
+@@ -5404,6 +5404,16 @@ msgctxt "HINT_0_9_OPEN_BACK"
+ msgid "0-9 open  Back"
+ msgstr "0-9 ouvrir  Retour"
+ 
++#: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_PREV_ZONE_VFO"
++msgid "Prev zone/VFO"
++msgstr "Zone préc./VFO"
++
++#: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_NEXT_ZONE_VFO"
++msgid "Next zone/VFO"
++msgstr "Zone suiv./VFO"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_WHY_PRIVACY_VFO_AES"
+ msgid "The VFO uses its own: NXDN AES"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 944a35d..eaeb992 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -314,6 +314,11 @@ msgctxt "ZONE_TOAST_ONLY_ONE"
+ msgid "Only one zone"
+ msgstr "Una sola zona"
+ 
++#: core/ui/ui_app.c core/ui/ui_menus.c
++msgctxt "ZONE_TOAST_VFO_TYPE_FREQUENCY"
++msgid "VFO: type a frequency"
++msgstr "VFO: digita una frequenza"
++
+ #: core/ui/ui_app.c
+ msgctxt "KEYFN_WHY_YSF_ONLY"
+ msgid "DG-ID: YSF channels only"
+@@ -2184,11 +2189,6 @@ msgctxt "UNIT_CH"
+ msgid " ch"
+ msgstr " can"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "ZONE_TOAST_VFO_TYPE_FREQUENCY"
+-msgid "VFO: type a frequency"
+-msgstr "VFO: digita una frequenza"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_VFO_NO_CHANNEL_LIST"
+ msgid "The VFO has no channel list"
+@@ -5404,6 +5404,16 @@ msgctxt "HINT_0_9_OPEN_BACK"
+ msgid "0-9 open  Back"
+ msgstr "0-9 apri  Indietro"
+ 
++#: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_PREV_ZONE_VFO"
++msgid "Prev zone/VFO"
++msgstr "Zona prec./VFO"
++
++#: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_NEXT_ZONE_VFO"
++msgid "Next zone/VFO"
++msgstr "Zona succ./VFO"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_WHY_PRIVACY_VFO_AES"
+ msgid "The VFO uses its own: NXDN AES"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 4da1bc0..09e5fbf 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -316,6 +316,11 @@ msgctxt "ZONE_TOAST_ONLY_ONE"
+ msgid "Only one zone"
+ msgstr "只有一个区域"
+ 
++#: core/ui/ui_app.c core/ui/ui_menus.c
++msgctxt "ZONE_TOAST_VFO_TYPE_FREQUENCY"
++msgid "VFO: type a frequency"
++msgstr "VFO：请输入频率"
++
+ #: core/ui/ui_app.c
+ msgctxt "KEYFN_WHY_YSF_ONLY"
+ msgid "DG-ID: YSF channels only"
+@@ -2186,11 +2191,6 @@ msgctxt "UNIT_CH"
+ msgid " ch"
+ msgstr " 信道"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "ZONE_TOAST_VFO_TYPE_FREQUENCY"
+-msgid "VFO: type a frequency"
+-msgstr "VFO：请输入频率"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_VFO_NO_CHANNEL_LIST"
+ msgid "The VFO has no channel list"
+@@ -5406,6 +5406,16 @@ msgctxt "HINT_0_9_OPEN_BACK"
+ msgid "0-9 open  Back"
+ msgstr "0-9 打开  返回"
+ 
++#: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_PREV_ZONE_VFO"
++msgid "Prev zone/VFO"
++msgstr "上一区域/VFO"
++
++#: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_NEXT_ZONE_VFO"
++msgid "Next zone/VFO"
++msgstr "下一区域/VFO"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_WHY_PRIVACY_VFO_AES"
+ msgid "The VFO uses its own: NXDN AES"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 5882fd3..7d215ff 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1070,6 +1070,7 @@ static void zone_go(uint16_t zi, bool home)
+ {
+ 	static zone_t z;	// large (80 channels): not on the task's stack
+ 	static char msg[CODEPLUG_NAME_LEN + 12];
++	entry_cancel();	// a frequency half typed in the VFO is not for the zone
+ 	if (view->vfo)
+ 		radio_req_vfo(false);
+ 	radio_req_zone(zi);
+@@ -1081,18 +1082,158 @@ static void zone_go(uint16_t zi, bool home)
+ 	ui_toast(msg);
+ }
+ 
+-static void zone_step(int dir)
++// Through the zones, wrapping. With vfo (P1 / P2 on Home: the arrows, pressed or held) more stops past the last zone:
++// the VFO where the radio has one, as the Zones list's first row opens it (a frequency typed there in the broadcast
++// band plays on the broadcast receiver); then the GPS pages while the GPS is on, and the APRS stations heard while
++// automatic beacons are on or a station has been heard. Those two open over Home and the radio stays where it was.
++// From the last stop the next step is the first zone, the one before the first zone the last stop; with no zones the
++// step goes to the first stop. Keys set to Next zone / Prev zone, and side or microphone keys, keep to the zones.
++// The radio takes a zone or VFO request on its own task: while the view still shows the stop the step left (for at
++// most a second: a request refused) the next step goes on from the stop asked for, so quick presses neither repeat
++// nor skip one
++enum { STOP_VFO, STOP_GPS, STOP_APRS, STOP_COUNT };
++#define ZONE_STOP_ARG	0x5A70u		// the frame arg of a screen a step opened (P1 / P2 go on from it)
++
++static int32_t zone_step_pend = -1;	// the stop asked for, -1 none
++static uint16_t zone_step_from;		// the stop the view showed then
++static uint32_t zone_step_pend_ms;
++
++// The stops past the last zone, in order
++static uint8_t zone_stops(bool vfo, uint8_t list[STOP_COUNT])
+ {
++	uint8_t n = 0;
++	if (!vfo)
++		return 0;
++	if (CONFIG_VFO_FM || CONFIG_VFO_DMR)
++		list[n++] = STOP_VFO;
++#if CONFIG_GPS_SKY
++	if ((ui_svc_features() & UI_FEAT_GPS) && ui_svc_setting_get(UI_SET_GPS) != 0)
++		list[n++] = STOP_GPS;
++#endif
++#if CONFIG_APRS_RX
++	aprs_cfg_t c;
++	ui_svc_aprs_cfg(&c);
++	if (c.tx_on || ui_svc_aprs_station_count() > 0)
++		list[n++] = STOP_APRS;
++#endif
++	return n;
++}
++
++// The screen stop open over Home now, STOP_COUNT none
++static uint8_t zone_stop_open(void)
++{
++	if (sp != 1 || stack[1].arg != ZONE_STOP_ARG)
++		return STOP_COUNT;
++#if CONFIG_GPS_SKY
++	if (stack[1].scr == SCR_GPS)
++		return STOP_GPS;
++#endif
++#if CONFIG_APRS_RX
++	if (stack[1].scr == SCR_APRS_HEARD)
++		return STOP_APRS;
++#endif
++	return STOP_COUNT;
++}
++
++static void zone_step_to(int dir, bool vfo)
++{
++	uint8_t open = zone_stop_open();
+ #if CONFIG_DUAL_WATCH
+-	if (ui_dual_zone_step(dir))	// dual watch: the selected channel's zone, and the watch goes on
++	if (open == STOP_COUNT && ui_dual_zone_step(dir))	// dual watch: the selected channel's zone, the watch goes on
+ 		return;
+ #endif
++	uint8_t list[STOP_COUNT];
+ 	uint16_t n = codeplug_zone_count();
+-	if (n < 2) {
++	uint16_t stops = zone_stops(vfo, list);
++	uint16_t total = (uint16_t)(n + stops);
++	bool vfo_stop = stops != 0 && list[0] == STOP_VFO;
++	uint16_t pos = total;	// none yet
++	if (open != STOP_COUNT) {
++		for (uint16_t i = 0; i < stops; i++)
++			if (list[i] == open)
++				pos = (uint16_t)(n + i);
++		if (pos == total) {	// turned off while open: from Home
++			ui_pop();
++			open = STOP_COUNT;
++		}
++	}
++	if (open == STOP_COUNT) {
++		pos = view->vfo && vfo_stop ? n : view->zone_index;
++		if (zone_step_pend >= 0 && zone_step_pend < total && pos == zone_step_from &&
++		    now - zone_step_pend_ms < 1000u)
++			pos = (uint16_t)zone_step_pend;
++		zone_step_from = view->vfo && vfo_stop ? n : view->zone_index;
++		if (!(view->vfo && vfo_stop) && view->zone_index >= n)	// no zones: from before the first stop
++			pos = dir > 0 ? (uint16_t)(total - 1u) : 0u;
++	}
++	bool here = open != STOP_COUNT || (view->vfo && vfo_stop) || n > 0;
++	if (total == 0 || (total == 1 && here)) {
+ 		ui_toast(TR(ZONE_TOAST_ONLY_ONE, "Only one zone"));
+ 		return;
+ 	}
+-	zone_go((uint16_t)((view->zone_index + n + dir) % n), false);
++	pos = (uint16_t)((pos + total + dir) % total);
++	entry_cancel();
++	uint8_t stop = pos < n ? STOP_COUNT : list[pos - n];
++	if (stop != STOP_GPS && stop != STOP_APRS) {
++		if (open != STOP_COUNT)
++			ui_pop();	// back over Home: the radio is still where the steps left it
++		zone_step_pend = pos;
++		zone_step_pend_ms = now;
++		if (pos < n) {
++			zone_go(pos, false);
++		} else {
++			radio_req_vfo(true);
++			ui_toast(TR(ZONE_TOAST_VFO_TYPE_FREQUENCY, "VFO: type a frequency"));
++		}
++		return;
++	}
++	if (open != STOP_COUNT)
++		ui_pop();
++#if CONFIG_GPS_SKY
++	if (stop == STOP_GPS)
++		ui_push(SCR_GPS, ZONE_STOP_ARG);
++#endif
++#if CONFIG_APRS_RX
++	if (stop == STOP_APRS)
++		ui_push(SCR_APRS_HEARD, ZONE_STOP_ARG);
++#endif
++}
++
++// The hold of an arrow that holds to the zone (P1 / P2 on the DM-32UV): ACT_USER_1 / ACT_USER_4 as the long action of
++// the key whose press is the arrow. Other radios send these from side or microphone keys, which keep to the zones
++static bool arrow_hold(const input_event_t *ev)
++{
++	if (ev->gesture != GESTURE_LONG)
++		return false;
++	for (uint8_t i = 0; i < board.keymap_len; i++) {
++		const keymap_entry_t *k = &board.keymap[i];
++		if (k->long_action == ev->action && (k->short_action == ACT_NAV_LEFT || k->short_action == ACT_NAV_RIGHT))
++			return true;
++	}
++	return false;
++}
++
++// P1 / P2 on a screen a step opened (the GPS pages, the APRS stations heard) go on through the stops, before the
++// screen's own use of the arrows; their repeats do nothing there
++static bool zone_stop_key(const input_event_t *ev)
++{
++	if (zone_stop_open() == STOP_COUNT)
++		return false;
++	if (ev->action == ACT_NAV_LEFT || ev->action == ACT_NAV_RIGHT) {
++		if (ev->gesture == GESTURE_PRESS)
++			zone_step_to(ev->action == ACT_NAV_RIGHT ? 1 : -1, true);
++		return ev->gesture == GESTURE_PRESS || ev->gesture == GESTURE_REPEAT || ev->gesture == GESTURE_LONG;
++	}
++	if ((ev->action == ACT_USER_1 || ev->action == ACT_USER_4) && arrow_hold(ev)) {
++		zone_step_to(ev->action == ACT_USER_4 ? 1 : -1, true);
++		return true;
++	}
++	return false;
++}
++
++static void zone_step(int dir)
++{
++	zone_step_to(dir, false);
+ }
+ 
+ #if CONFIG_YSF
+@@ -1410,11 +1551,11 @@ bool ui_home_key(const input_event_t *ev)
+ 		return true;
+ 	case ACT_USER_1:
+ 	case ACT_USER_4:
+-		zone_step(ev->action == ACT_USER_4 ? 1 : -1);	// "Zone picker" side keys
++		zone_step_to(ev->action == ACT_USER_4 ? 1 : -1, arrow_hold(ev));	// "Zone picker" side keys; P1 / P2 held
+ 		return true;
+ 	case ACT_NAV_LEFT:
+ 	case ACT_NAV_RIGHT:
+-		zone_step(ev->action == ACT_NAV_RIGHT ? 1 : -1);	// the arrow keys left of the menus: Home steps the zone
++		zone_step_to(ev->action == ACT_NAV_RIGHT ? 1 : -1, true);	// P1 / P2 (the arrows): the zones, then the VFO
+ 		return true;
+ 	case ACT_USER_3:
+ 		radio_req_power(1);	// power cycle (information-architecture.md 7.1)
+@@ -2709,6 +2850,7 @@ void ui_app_init(void)
+ 	roams_known = false;
+ #endif
+ 	view = &view_none;
++	zone_step_pend = -1;
+ 	memset(&ui_st, 0, sizeof ui_st);
+ 	ui_st.volbar = -1;
+ #if CONFIG_VOLUME_BAR
+@@ -3243,6 +3385,8 @@ void ui_app_key(const input_event_t *ev)
+ 		ui_push(SCR_QUICK, 0);
+ 		return;
+ 	}
++	if (zone_stop_key(ev))
++		return;
+ 	if (d->key != NULL && d->key(ev))
+ 		return;
+ 	if (d->flags & SF_LIST) {
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 71666ea..6a0ed20 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9963,8 +9963,9 @@ static const set_item_t *set_item_at(uint16_t i)
+ }
+ 
+ #if CONFIG_KEY_ASSIGN
+-// A home key left at Default (P1, P2: board.home_keys) does on Home what its arrow does there: the zone. Say that
+-// instead of "Default". NULL for any other key or value
++// A home key left at Default (P1, P2: board.home_keys) does on Home what its arrow does there: the zone, and the arrow
++// (pressed or held) past the last zone the VFO, where the radio has one (ui_home_key). Say that instead of "Default".
++// NULL for any other key or value
+ static const char *home_key_default(uint8_t id, int32_t v)
+ {
+ 	uint8_t k = (uint8_t)(id - UI_SET_KEY_FIRST);
+@@ -9976,10 +9977,13 @@ static const char *home_key_default(uint8_t id, int32_t v)
+ 		if (board.keymap[i].bit != bit)
+ 			continue;
+ 		uint8_t a = (k & 1u) ? board.keymap[i].long_action : board.keymap[i].short_action;
++		uint8_t press = board.keymap[i].short_action;
++		bool vfo = (CONFIG_VFO_FM || CONFIG_VFO_DMR) && a != ACT_ZONE_DOWN && a != ACT_ZONE_UP &&
++			   (press == ACT_NAV_LEFT || press == ACT_NAV_RIGHT);
+ 		if (a == ACT_NAV_LEFT || a == ACT_USER_1 || a == ACT_ZONE_DOWN)	// ui_home_key
+-			return TR(KEYFN_VALUE_PREV_ZONE, "Prev zone");
++			return vfo ? TR(KEYFN_VALUE_PREV_ZONE_VFO, "Prev zone/VFO") : TR(KEYFN_VALUE_PREV_ZONE, "Prev zone");
+ 		if (a == ACT_NAV_RIGHT || a == ACT_USER_4 || a == ACT_ZONE_UP)
+-			return TR(KEYFN_VALUE_NEXT_ZONE, "Next zone");
++			return vfo ? TR(KEYFN_VALUE_NEXT_ZONE_VFO, "Next zone/VFO") : TR(KEYFN_VALUE_NEXT_ZONE, "Next zone");
+ 	}
+ 	return NULL;
+ }
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index a619916..dfcef0f 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -216,6 +216,16 @@ restart.
+ On a radio with a **VFO/MR** key, press it instead: it goes between the channel and the VFO. **Settings > Keys** can
+ give any side key the same job, "VFO/Channel", on a press or a hold.
+ 
++On Home, the arrows beside the menu keys (printed **P1** and **P2** on the DM-32UV), pressed or held, step through the
++zones and, past the last one, through more stops: the **VFO**, then the **GPS** pages while the GPS is on (Settings >
++Location > GPS), then the APRS **Stations heard** while automatic beacons are on or a station has been heard. **P2**
++from the last stop goes to the first zone, **P1** from the first zone to the last stop. The GPS and APRS pages open
++over Home and leave the radio where it was; on them P1 and P2 go on through the stops, **Up / Down** page the GPS and
++move through the stations, and **Back** returns to Home. Leaving the VFO drops a frequency half typed there. Type a
++frequency in the VFO as usual; one in the broadcast band (88 to 108 MHz) plays on the broadcast receiver. **Settings >
++Keys** shows P1 and P2 left at Default as **Prev zone/VFO** and **Next zone/VFO**. Keys set to **Next zone** or
++**Prev zone**, and the side or microphone keys other radios step the zone with, keep to the zones.
++
+ <img src="../ux/screens/160x120i5/home_vfo.png" width="200" alt="Home in the VFO">
+ 
+ ### Copy a channel to the VFO
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 7b49069..c0b32df 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -3220,6 +3220,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_svc_setting_set(UI_SET_VOLUME, RADIO_VOLUME_DEFAULT);
+ 	ui_svc_setting_set(UI_SET_HINTS, 1);
+ 	ui_svc_setting_set(UI_SET_LARGE_TEXT, 0);
++	ui_svc_setting_set(UI_SET_GPS, 0);	// gps:on lasts one script
+ #if CONFIG_UI_KAWAII
+ 	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_DEFAULT);
+ 	ui_svc_setting_set(UI_SET_HOME_NAME_FIRST, 0);
+@@ -4436,6 +4437,10 @@ static bool run_token(char *t, char *err, size_t len)
+ 		advance(200);
+ 		return true;
+ 	}
++	if (strcmp(t, "gps") == 0 && arg != NULL) {	// Settings > Location > GPS: gps:on / gps:off
++		ui_svc_setting_set(UI_SET_GPS, strcmp(arg, "on") == 0);
++		return true;
++	}
+ 	if (strcmp(t, "battery") == 0 && arg != NULL) {
+ 		view.battery_pct = (uint8_t)atoi(arg);
+ 		advance(1100);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 35b302f..2098fc1 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3440,6 +3440,51 @@ static void factory_centered_checks(void)
+ }
+ #endif
+ 
++#if CONFIG_VFO_FM || CONFIG_VFO_DMR
++// P1 / P2 on Home step through the zones and the stops past the last: the VFO, then the GPS pages while the GPS is
++// on and the APRS stations heard while beacons are on or a station was heard; from the last stop the next step is the
++// first zone, the one before the first zone the last stop. The Zones list's VFO row still opens the VFO. A frequency
++// half typed in the VFO goes when the step leaves it. Side keys sending the zone actions (K: FN1 / FN2) keep to the
++// zones. aprs:evict empties the heard list (no beacons by default): the VFO is then the only stop
++static void zone_vfo_stop_checks(void)
++{
++	static const struct {
++		sim_map_t map;
++		const char *script;
++	} cases[] = {
++		{ SIM_MAP_M, "aprs:evict right expect:zone=1 right expect:zone=2 right expect:vfo=1 expect:shows=VFO right "
++			     "expect:vfo=0 expect:zone=0" },
++		{ SIM_MAP_M, "aprs:evict left expect:vfo=1 left expect:vfo=0 expect:zone=2" },
++		{ SIM_MAP_M, "aprs:evict left expect:vfo=1 right expect:vfo=0 expect:zone=0 ok 4 up ok expect:vfo=1" },
++		{ SIM_MAP_M, "aprs:evict left expect:vfo=1 1 4 right expect:vfo=0 expect:zone=0 ok expect:screen=hub" },
++		{ SIM_MAP_K, "user1 expect:vfo=0 expect:zone=2 user4 expect:vfo=0 expect:zone=0" },
++		// Stations heard: after the VFO, over Home with the radio left in the VFO; on to the first zone
++		{ SIM_MAP_M, "right right right expect:vfo=1 right expect:screen=aprs-heard expect:vfo=1 right "
++			     "expect:screen=home expect:vfo=0 expect:zone=0" },
++		// ... and back: before the first zone the last stop, the radio left on the zone
++		{ SIM_MAP_M, "left expect:screen=aprs-heard expect:vfo=0 expect:zone=0 left expect:screen=home expect:vfo=1 "
++			     "left expect:zone=2" },
++		// The GPS pages while the GPS is on, before the stations; Up / Down still page there, Back returns Home
++		{ SIM_MAP_M, "gps:on right right right right expect:screen=gps down expect:shows=Sky right "
++			     "expect:screen=aprs-heard left expect:screen=gps back expect:screen=home expect:vfo=1" },
++		// A station opened from the stop keeps the arrows as they are there; Back and the arrows go on
++		{ SIM_MAP_M, "left ok expect:screen=aprs-station right expect:screen=aprs-station back "
++			     "expect:screen=aprs-heard right expect:screen=home expect:zone=0" },
++		// The GPS pages opened from the menu: the arrows page as before
++		{ SIM_MAP_M, "gps:on ok 6 2 expect:screen=gps right expect:screen=gps expect:shows=Sky" },
++	};
++	for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
++		char err[240] = "";
++		sim_reset(sim_geom_find("240x320i10x5"), cases[i].map);
++		if (!sim_run(cases[i].script, err, sizeof err)) {
++			printf("FAIL P1/P2 VFO stop %u: %s\n", i, err);
++			fails++;
++		}
++	}
++	printf("# P1/P2 step past the last zone to the VFO and back\n");
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+     (void)argc; (void)argv;
+@@ -3482,6 +3527,9 @@ int main(int argc, char **argv)
+ 	black_orange_checks();
+ #endif
+ 	scan_and_dv_checks();
++#if CONFIG_VFO_FM || CONFIG_VFO_DMR
++	zone_vfo_stop_checks();
++#endif
+ #if CONFIG_DSTAR
+ 	dstar_received_checks();
+ #endif

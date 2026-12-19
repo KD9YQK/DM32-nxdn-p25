@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -1178,7 +1178,8 @@
+ 	.dstar_mic_preamp_q8 = 8192u,	// D-STAR only, +30 dB before the per-block peak limiter
+ #endif
+ 	.volume = NULL,
+-	.fm_squelch_l1_margin = 2,	// loosen level 1 within the close hysteresis
++	.fm_squelch_l1_margin = 3,	// open below raw 42, use two polls to confirm a loss
++	.digital_scan_l1_margin_db = 1,
+ 	.fm_squelch_min_close_polls = 2,	// an isolated FD6818 noise spike must not cut received FM voice
+ #if CONFIG_REF_TRIM
+ 	.ref_trim = ref_trim,
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -52,8 +52,11 @@
+ 	// With volume: true when that level also scales the PCM speaker path (beeps, DMR voice). False: beeps on the PCM
+ 	// path would ignore it, so the core caps each beep at the volume percent (radio_beep_level)
+ 	bool volume_pcm;
+-	// Extra noise units allowed to open FM at squelch 1. Must be less than the core's close hysteresis.
++	// Extra noise units allowed to open FM at squelch 1. At the full close hysteresis,
++	// require at least two consecutive failed hold samples to reject isolated fades.
+ 	uint8_t fm_squelch_l1_margin;
++	// Lower both digital scan RSSI thresholds by this many dB at squelch 1.
++	uint8_t digital_scan_l1_margin_db;
+ 	// Minimum consecutive failed FM hold samples, including fast close. Zero keeps the core's timing.
+ 	// Applies to ordinary FM only, not AM or broadcast FM.
+ 	uint8_t fm_squelch_min_close_polls;
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -5959,6 +5959,9 @@
+ 		sq = RADIO_SQUELCH_MAX;
+ 	}
+ 	int16_t above = (int16_t)((sq - 1) * RADIO_SQL_DB_PER_STEP), floor_dbm;
++	if (sq == 1) {
++		above -= board.radio->digital_scan_l1_margin_db;
++	}
+ 	if (scan_floor(&sm->scan, &floor_dbm) && rssi_dbm <= floor_dbm + RADIO_DMR_SQL_L1_FLOOR_DB + above) {
+ 		return false;
+ 	}
+diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
+--- a/docs/spec/hardware-dm32.md
++++ b/docs/spec/hardware-dm32.md
+@@ -779,15 +779,19 @@
+ | Tone generator 1 | 0x71 | tone in Hz × 10 (1750 Hz burst) |
+ | CSS status | 0x0C | b10 CTCSS detected; b14 DCS normal, b15 DCS inverted. Polled; nothing to clear. The datasheet puts the same results in 0x60 |
+ 
+-FM uses the shared FD6818 noise scale on both VHF and UHF. At squelch level 2 it opens below raw noise 36
++FM uses the shared FD6818 noise scale on both VHF and UHF. Level 1 opens below raw noise 42 and closes
++after two consecutive readings of 42 or higher. At squelch level 2 it opens below raw noise 36
+ and closes at raw noise 39 or above, subject to the shared close timing and receive tone. Raw noise readings
+ remain available to diagnostics. See [radio-features.md](radio-features.md) 3.5 for the shared squelch and tone
+ rules.
+ 
+ Normal FM requires two consecutive failed hold samples before closing, including the fast-close path. With the
+ 25 ms poll period, a single noise spike no longer interrupts voice; sustained carrier loss still closes after two
+-polls. The opening thresholds and noise scale are unchanged. Host regression tests cover both RF bands and every
+-nonzero squelch level; confirmation on the radio is still needed.
++polls. Host regression tests cover both RF bands and every nonzero squelch level. Confirmation on the radio
++is still needed.
++
++At level 1, conventional digital scan probes on RSSI above -113 dBm and, when available, more than 5 dB
++above the learned floor. P25 trunked zone scan continues to use the control channel and call state.
+ 
+ Receive sequences, in the radio's own order. CTCSS: 0x07 = the tone word, 0x07 = 0x21CE, 0x52, then 0x51. DCS: 0x07 =
+ 0x0AD7 followed by 0x2AD7 for the 134.4 Hz turn-off tone, the two 0x08 halves, then 0x51. With detection disabled,
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -118,9 +118,10 @@
+ FM with a tone (CTCSS detection takes 100 to 250 ms) and 450 ms for unsynchronized DMR. DMR modem lock takes 90 ms and
+ a superframe 360 ms, so the dwell plus this probe covers a complete superframe after lock with poll margin. On DMR a carrier is the noise reading at the squelch level
+ or the signal strength at the DMR scale (level 1 above -112 dBm, 3 dB a level: -100 dBm at the default level; some
+-receivers' noise reading doesn't follow a DMR signal, [gotchas](gotchas.md) 17.3). Level 1 is also at least 6 dB above
+-the floor: the lowest strength read past the settle on the last 8 stops (the first stop has none), since a strength
+-reading that isn't calibrated can sit above the scale on an empty channel ([gotchas](gotchas.md) 17.4). A carrier seen in the last 150 ms still counts (direct
++receivers' noise reading doesn't follow a DMR signal, [gotchas](gotchas.md) 17.3). Level 1 also requires more than
++6 dB above the lowest strength read after settling on the last 8 stops (the first stop has no floor). An uncalibrated
++receiver can read above the scale on an empty channel ([gotchas](gotchas.md) 17.4). At level 1 only, the board's
++`digital_scan_l1_margin_db` lowers both RSSI thresholds equally. A carrier seen in the last 150 ms still counts (direct
+ mode is on air 30 ms in every 60, and the noise reading drops between bursts), and once the modem delivers bursts with
+ the channel's color code since the stop's settle ("sync", from `dmr_call_last_activity`, a late entry still waiting for
+ its LC included) the probe lasts up to 1.5 s: a call already in progress is taken from its embedded LC, which needs the
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -47,6 +47,8 @@
+   An FM channel stops the scan when the squelch opens, with the
+   channel's tone if it needs one. DMR, P25 and NXDN channels stop it when the radio plays a call. On a signal
+   the radio can listen up to 1.5 s for a call it would play. It advances as soon as it identifies a call it would skip.
++- For weak conventional digital signals, try **Default squelch** at **1**. The scan can pause to check a weaker signal.
++  The usual call filters still apply. Try **2** if the scan pauses too often on quiet channels.
+ - Turn on [digital monitor](09-dmr.md) before you start the scan to stop on a call to any talkgroup, not only
+   the channel's talkgroup and RX group list. It stays on at every channel and on the one the scan ends on. Pressing
+   **Monitor** on a DMR channel during the scan turns it off or on for the rest of the scan.
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1561,7 +1561,7 @@
+ static void test_fm_squelch_noise_spikes(void)
+ {
+ 	static const uint32_t frequencies[] = { 146520000u, 446000000u };
+-	fake_radio.fm_squelch_l1_margin = 2;
++	fake_radio.fm_squelch_l1_margin = 3;
+ 	fake_radio.fm_squelch_min_close_polls = 2;
+ 	for (unsigned band = 0; band < sizeof(frequencies) / sizeof(frequencies[0]); band++) {
+ 		for (uint8_t level = 1; level <= RADIO_SQUELCH_MAX; level++) {
+@@ -1570,10 +1570,11 @@
+ 			start();
+ 			req(RREQ_SQUELCH, level - sm.view.squelch);
+ 			uint8_t threshold = radio_sm_squelch_open_below(level);
+-			rx_signal(UINT8_MAX, true);
++			// At level 1 the last reading allowed to open is raw 41 on both bands.
++			rx_signal(level == 1 ? fd6818_noise(42) : UINT8_MAX, true);
+ 			poll_for(2 * RADIO_POLL_MS);
+ 			CHECK(sm.view.state == RS_IDLE && !hw.audio);
+-			rx_signal(threshold - 10, true);
++			rx_signal(level == 1 ? fd6818_noise(41) : threshold - 10, true);
+ 			poll_for(RADIO_POLL_MS);
+ 			CHECK(sm.view.state == RS_RX && hw.audio);
+ 
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -1802,6 +1802,45 @@
+ 	CHECK(sm.view.zone_pos == 4);
+ }
+ 
++static void test_digital_scan_level_one(void)
++{
++	static const struct { uint8_t level, margin; int16_t floor, dbm; bool probe; } cases[] = {
++		{ 1, 0, 0, -112, false },	// unchanged on a board without a margin
++		{ 1, 1, 0, -113, false },
++		{ 1, 1, 0, -112, true },
++		{ 1, 1, -100, -95, false },	// the learned floor still rejects noise
++		{ 1, 1, -100, -94, true },
++		{ 2, 1, 0, -109, false },
++		{ 0, 1, 0, -100, false },	// open squelch still scans at the default
++	};
++	hal_radio_t radio = fake_radio;
++	board.radio = &radio;
++	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
++		radio.digital_scan_l1_margin_db = cases[i].margin;
++		start();
++		sm.base_squelch = cases[i].level;
++		req(RREQ_ZONE_POS, 4);
++		signal_on(0, 438500000, 120, no_tone);
++		hw.sig[0].dbm = cases[i].dbm;
++		req(RREQ_SCAN, RSCAN_ZONE);
++		CHECK(sm.view.squelch == cases[i].level);
++		if (cases[i].floor) {
++			sm.scan.floor_dbm[0] = cases[i].floor;
++			sm.scan.floor_n = 1;
++		}
++		run(RADIO_POLL_MS);
++		CHECK(sm.view.zone_pos == 5 && !hw.audio);	// check before the scan can reach the next FM channel
++		run(RADIO_SCAN_DMR_FALLBACK_MS - RADIO_POLL_MS);
++		CHECK(sm.scan.probes == (cases[i].probe ? 1u : 0u));
++		if (cases[i].probe) {
++			CHECK(sm.view.zone_pos == 5 && sm.scan.phase == SCAN_PH_PROBE);
++			run(RADIO_SCAN_DMR_PROBE_MS);
++			CHECK(sm.view.zone_pos != 5);	// RSSI alone never holds a call
++		}
++	}
++	board.radio = &fake_radio;
++}
++
+ static void test_fast_dmr_scan(void)
+ {
+ 	// The transmitter is asynchronous. Check every millisecond phase, including a burst
+@@ -5720,6 +5759,7 @@
+ 	test_adaptive_zone_scan();
+ 	test_adaptive_vfo_scan();
+ 	test_fast_dmr_scan();
++	test_digital_scan_level_one();
+ #if CONFIG_TONE_SCAN
+ 	test_tone_scan();
+ #endif

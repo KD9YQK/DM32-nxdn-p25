@@ -36,6 +36,22 @@ During acquisition the receiver checks the cadence of synchronization headers ac
 It can lock when one S-ISCH per pair is lost. The following information-bearing header still identifies
 the slot, and the voice path still checks the group and encryption state before playing audio.
 
+## When a control channel does not lock
+
+1. Confirm the active control frequency at the time of the test. Use a
+   listen-only P25T channel with a single control frequency so that hunting
+   among alternate sites cannot change the reading.
+2. On the same radio, compare that frequency in the VFO and on the P25T
+   channel using the RSSI graph. Keep the antenna and location unchanged.
+   An SDR level in dBFS cannot be compared directly with the radio's dBm.
+3. If both readings are weak, check the receive band and antenna first.
+   If only P25T is weak, read back the saved system and check its control
+   frequency and selected system. If both readings are strong, compare the
+   control channel type, NAC, WACN and system ID with the site's actual values.
+4. For a reproducible report, include the board revision, firmware build,
+   control frequency, control channel type and both readings. Omit private
+   identifiers and keys.
+
 ## DM32 control and voice tracking in the experimental image
 
 The DM32 `-p25p2` build accepts either discriminator polarity on FDMA control and voice channels.

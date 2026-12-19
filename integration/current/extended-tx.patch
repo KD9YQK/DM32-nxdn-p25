@@ -1,0 +1,153 @@
+diff --git a/boards/dm32/board.c b/boards/dm32/board.c
+index e56bb9c..934cb93 100644
+--- a/boards/dm32/board.c
++++ b/boards/dm32/board.c
+@@ -103,5 +103,5 @@ const board_t board = {
+ 	.bands = bands,
+ 	.band_count = sizeof(bands) / sizeof(bands[0]),
+-	.manual_fm_tx_band = &bands[BENCH_TX_BAND],
++	.extended_tx_band = &bands[BENCH_TX_BAND],
+ #if CONFIG_FM
+ 	.nfm_rx_band = &bands[LOW_NFM_BAND],
+diff --git a/boards/dm32/freertos_board.h b/boards/dm32/freertos_board.h
+index 1805681..c8e0de9 100644
+--- a/boards/dm32/freertos_board.h
++++ b/boards/dm32/freertos_board.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // FreeRTOS settings this radio changes from platform/hrc7000/FreeRTOSConfig.h (read before its defaults)
+ #ifndef FREERTOS_BOARD_H
+@@ -29,4 +30,11 @@
+ #define UI_TASK_STACK_WORDS	688
+ #endif
++// Full multimode startup needs 32 extra words with the C-SKY release container.
++// Reduced profiles and Phase 2 already provide larger stacks and matching heaps.
++#ifndef START_TASK_STACK
++#define START_TASK_STACK        672
++#undef configTOTAL_HEAP_SIZE
++#define configTOTAL_HEAP_SIZE   (32 * 1024 + 512 + 4 * (START_TASK_STACK - 640))
++#endif
+ 
+ #endif
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 46e0500..aeff878 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -658,5 +658,5 @@ static volatile uint16_t drive_override;
+ static uint16_t level_drive(uint32_t hz, uint8_t level)
+ {
+-	if (board_manual_fm_tx_only(hz)) {
++	if (board_extended_tx(hz)) {
+ 		// Use the lowest setting at the nearest rated point on the selected PA path.
+ 		uint32_t edge = hz >= UHF_FROM_HZ ? 400000000u : TX_BENCH_VHF_CAL_HZ;
+@@ -690,10 +690,10 @@ static bool tx(uint32_t hz, radio_bw_t bw, uint8_t power, const subtone_t *tone)
+ 		return false;
+ #endif
+-	bool bench = board_manual_fm_tx_only(hz);
++	bool bench = board_extended_tx(hz);
+ 	if (!board_in_band(hz, true) || rf_unlocked) {
+ 		return false;
+ 	}
+ 	if (bench) {
+-		if (mode != RADIO_MODE_FM || !bf_cal_valid()) {
++		if (!bf_cal_valid()) {
+ 			return false;
+ 		}
+@@ -708,5 +708,16 @@ static bool tx(uint32_t hz, radio_bw_t bw, uint8_t power, const subtone_t *tone)
+ #if CONFIG_DMR
+ 	if (mode == RADIO_MODE_DMR) {
++		// Check the uplink before arming the burst task, never delay a timed burst.
++		if (bench) {
++			fd6818_set_freq(&fd, synth_hz(hz));
++			bool locked = fd6818_pll_locked(&fd, RF_LOCK_MS);
++			if (have_rx)
++				fd6818_set_freq(&fd, synth_hz(rx_hz));
++			if (!locked)
++				return false;
++		}
+ 		keyup_plan(hz);
++		if (bench && ku.boost > tx_drive)
++			ku.boost = tx_drive;
+ 	}
+ #endif
+diff --git a/hal/board.h b/hal/board.h
+index a01244f..5f45b45 100644
+--- a/hal/board.h
++++ b/hal/board.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The board descriptor: everything the core may know about the radio it runs on.
+ // Core code reads this at run time; it never tests a radio define.
+@@ -79,4 +80,5 @@ typedef struct {
+ 	uint8_t rx_ext_count;
+ 	bool *rx_ext_on;
++	const band_t *extended_tx_band; // optional multimode band with reduced PA drive
+ 	const band_t *manual_fm_tx_band; // optional band where only manual FM PTT may transmit
+ 	uint8_t power_count;
+@@ -201,4 +203,10 @@ static inline bool board_nfm_rx_only(uint32_t hz)
+ }
+ 
++static inline bool board_extended_tx(uint32_t hz)
++{
++	const band_t *band = board.extended_tx_band;
++	return band != NULL && hz >= band->lo_hz && hz <= band->hi_hz;
++}
++
+ static inline bool board_manual_fm_tx_only(uint32_t hz)
+ {
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+index 19f95ae..86b5337 100644
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -200,5 +200,5 @@ const board_t board = {
+ 	.rx_ext_on = &extended_rx,
+ 	.nfm_rx_band = &bands[4],
+-	.manual_fm_tx_band = &bands[5],
++	.extended_tx_band = &bands[5],
+ 	.bcast_rx_band = &bands[3],
+ 	.bcast = &fake_bcast,
+@@ -1361,5 +1361,6 @@ static void test_bench_tx_band(void)
+ 	for (uint32_t hz = 200000000u; hz <= 350000000u; hz += 12500u) {
+ 		CHECK(board_in_band(hz, false) && board_in_band(hz, true));
+-		CHECK(board_manual_fm_tx_only(hz) && !radio_sm_hotspot_freq_ok(hz, hz));
++		CHECK(board_extended_tx(hz) && !board_manual_fm_tx_only(hz));
++		CHECK(radio_sm_hotspot_freq_ok(hz, hz));
+ 	}
+ 
+@@ -1375,7 +1376,10 @@ static void test_bench_tx_band(void)
+ 	CHECK(sm.view.ch.mode == RADIO_MODE_DMR);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_MODE && hw.tx_calls == 1);
++	run(100);
++	CHECK(sm.view.state != RS_TX_DENIED && sim.tx_begins > 0);
++	CHECK(hw.tx_calls == 2 && hw.tx_hz == 227500000);
+ 	ptt(false);
+ 
++	run(1500);	// Let the digital call finish its hang time before switching back to FM.
+ 	req(RREQ_MODE, RADIO_MODE_FM);
+ 	req(RREQ_VFO_SET, 200000000);
+@@ -1383,5 +1387,5 @@ static void test_bench_tx_band(void)
+ 	CHECK(hw.rx_hz == 200000000);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX && hw.tx_calls == 2 && hw.tx_hz == 200000000);
++	CHECK(sm.view.state == RS_TX && hw.tx_calls == 3 && hw.tx_hz == 200000000);
+ 	ptt(false);
+ 
+@@ -1390,5 +1394,5 @@ static void test_bench_tx_band(void)
+ 	run(100);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX && hw.tx_calls == 3 && hw.tx_hz == 350000000);
++	CHECK(sm.view.state == RS_TX && hw.tx_calls == 4 && hw.tx_hz == 350000000);
+ 	ptt(false);
+ 
+@@ -1397,5 +1401,5 @@ static void test_bench_tx_band(void)
+ 	CHECK(hw.rx_hz == 350012500);
+ 	ptt(true);
+-	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_BAND && hw.tx_calls == 3);
++	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_BAND && hw.tx_calls == 4);
+ 	ptt(false);
+ }

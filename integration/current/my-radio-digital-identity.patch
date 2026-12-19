@@ -59,9 +59,9 @@ index 6645481..f9c81d4 100644
  #: core/ui/ui_menus.c
  msgctxt "MYID_LABEL_BOOT_1"
  msgid "Boot 1"
-@@ -3592,6 +3622,11 @@ msgctxt "WHY_TYPING_NOT_IN_BUILD"
- msgid "Typing: not in this build"
- msgstr "Teclado: no disponible"
+@@ -3592,6 +3622,11 @@ msgctxt "MYID_TOAST_SAVED"
+ msgid "DMR ID saved"
+ msgstr "ID DMR guardado"
  
 +#: core/ui/ui_menus.c
 +msgctxt "MYID_TOAST_ID_RANGE"
@@ -119,9 +119,9 @@ index 30a3c6a..a0fd8d7 100644
  #: core/ui/ui_menus.c
  msgctxt "MYID_LABEL_BOOT_1"
  msgid "Boot 1"
-@@ -3592,6 +3622,11 @@ msgctxt "WHY_TYPING_NOT_IN_BUILD"
- msgid "Typing: not in this build"
- msgstr "Saisie non supportée"
+@@ -3592,6 +3622,11 @@ msgctxt "MYID_TOAST_SAVED"
+ msgid "DMR ID saved"
+ msgstr "ID DMR enregistré"
  
 +#: core/ui/ui_menus.c
 +msgctxt "MYID_TOAST_ID_RANGE"
@@ -179,9 +179,9 @@ index 57f7685..91c81fa 100644
  #: core/ui/ui_menus.c
  msgctxt "MYID_LABEL_BOOT_1"
  msgid "Boot 1"
-@@ -3592,6 +3622,11 @@ msgctxt "WHY_TYPING_NOT_IN_BUILD"
- msgid "Typing: not in this build"
- msgstr "Digitazione: non in questa build"
+@@ -3592,6 +3622,11 @@ msgctxt "MYID_TOAST_SAVED"
+ msgid "DMR ID saved"
+ msgstr "ID DMR salvato"
  
 +#: core/ui/ui_menus.c
 +msgctxt "MYID_TOAST_ID_RANGE"
@@ -239,9 +239,9 @@ index a875b2c..f21d3da 100644
  #: core/ui/ui_menus.c
  msgctxt "MYID_LABEL_BOOT_1"
  msgid "Boot 1"
-@@ -3594,6 +3624,11 @@ msgctxt "WHY_TYPING_NOT_IN_BUILD"
- msgid "Typing: not in this build"
- msgstr "输入：本版本无"
+@@ -3594,6 +3624,11 @@ msgctxt "MYID_TOAST_SAVED"
+ msgid "DMR ID saved"
+ msgstr "DMR ID 已保存"
  
 +#: core/ui/ui_menus.c
 +msgctxt "MYID_TOAST_ID_RANGE"

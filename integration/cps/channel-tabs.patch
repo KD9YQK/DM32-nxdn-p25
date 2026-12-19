@@ -1,0 +1,539 @@
+diff --git a/static/js/codeplug/mode_nxdn.js b/static/js/codeplug/mode_nxdn.js
+index c146b08..6d62fb1 100644
+--- a/static/js/codeplug/mode_nxdn.js
++++ b/static/js/codeplug/mode_nxdn.js
+@@ -61,6 +61,21 @@ export const unitFallback = (dmrId) => (dmrId >= 1 && dmrId <= UNIT_MAX ? dmrId
+ 
+ const ranField = (key, label, extra) => ({ key, label, type: "int", min: 0, max: RAN_MAX, ...extra });
+ 
++// Type-C trunking (nxdn_codeplug.h NXDN_CP_TRUNK, _TRUNK_ALL: byte 5 bits 0-1): 0 off, 1 the channel's group, 2 every
++// group of the site. The RX frequency is then the site's control channel (nxdn-trunking.md)
++const trunkOf = (b) => ((u8(b, 5) & 1) === 0 ? 0 : (u8(b, 5) & 2) !== 0 ? 2 : 1);
++function decodeNxdn(b) {
++	return { ...decodeConv(b), trunk: trunkOf(b) };
++}
++function encodeNxdn(p, prev = null) {
++	const v = encodeConv(p, prev);
++	const bits = p.trunk === 2 ? 3 : p.trunk === 1 ? 1 : 0;
++	if (!bits && v.length <= 5) return v;	// a block without byte 5 stays as short
++	const w = grow(v, 6);
++	w[5] = (w[5] & ~3) | bits;
++	return w;
++}
++
+ export const nxdnKind = {
+ 	id: 4,
+ 	feature: "NXDN",
+@@ -70,9 +85,9 @@ export const nxdnKind = {
+ 	defaultTx: true,
+ 	recordFields: ["contact", "dmrId"],
+ 	flags: {},
+-	newParams: () => ({ rate9600: true, squelch: 0, rxRan: 0, txRan: TX_RAN_DEFAULT, aes: false, keyId: 0 }),
+-	decode: decodeConv,
+-	encode: encodeConv,
++	newParams: () => ({ rate9600: true, squelch: 0, rxRan: 0, txRan: TX_RAN_DEFAULT, aes: false, keyId: 0, trunk: 0 }),
++	decode: decodeNxdn,
++	encode: encodeNxdn,
+ 	fields: () => [
+ 		{ key: "rate9600", label: "editor.nxdn.rate", type: "select", options: () => [[true, "editor.nxdn.rate9600"], [false, "editor.nxdn.rate4800"]] },
+ 		{ key: "squelch", label: "editor.nxdn.squelch", type: "select", options: () => [[0, "editor.nxdn.squelch0"], [1, "editor.nxdn.squelch1"]] },
+@@ -81,6 +96,8 @@ export const nxdnKind = {
+ 		ranField("txRan", "editor.nxdn.tx_ran", { blank: (p) => txDefault(p.rxRan) }),
+ 		{ key: "aes", label: "editor.nxdn.aes", type: "bool", help: "editor.nxdn.aes_help" },
+ 		{ key: "keyId", label: "editor.nxdn.key_id", type: "int", min: 0, max: 63 },
++		{ key: "trunk", label: "editor.nxdn.trunk", type: "select", help: "editor.nxdn.trunk_help",
++			options: () => [[0, "editor.nxdn.trunk0"], [1, "editor.nxdn.trunk1"], [2, "editor.nxdn.trunk2"]] },
+ 	],
+ 	validate(c, p, problem) {
+ 		targetRange(c, problem);
+diff --git a/static/js/editor/app.js b/static/js/editor/app.js
+index 08c2a3c..bc34214 100644
+--- a/static/js/editor/app.js
++++ b/static/js/editor/app.js
+@@ -27,6 +27,7 @@ import { bulkColumns, columns, channelForm, formDialog, membersDialog, refLabel,
+ import { systemsTab, systemsShown, modeSettingsPart, keyringPart } from "./modesview.js?v=121b47d6ea";
+ import { networkForm, blankNetwork, importDefinitions, importDmrGateway } from "./networksview.js";
+ import { NET_MAX } from "../codeplug/networks.js";
++import { CHANNEL_TABS, shownTabs, inTab, tabById, tabColumns, newChannelOfTab } from "./channeltabs.js";
+ import { drawBootPreview, BOOT_PREVIEW_WIDTH, BOOT_PREVIEW_HEIGHT } from "./bootpreview.js?v=e2482525d8";
+ import { syncModes, withoutSecrets } from "../codeplug/channelmodes.js?v=dfce712279";
+ import { openFile, saveBytes, secretFreeBytes, settingsForWrite, isRestrictedSnapshot, writeBaseline, tftpBytes, datedName, FileError, imageFrom, saveDraft, loadDraft, clearDraft } from "./files.js?v=4cdafb8752";
+@@ -42,6 +43,7 @@ const TABS = ["radio", "channels", "zones", "contacts", "rxLists", "dtmfContacts
+ const TABLE_MAX = { channels: LIMITS.channels, zones: LIMITS.zones, contacts: LIMITS.contacts, rxLists: LIMITS.rxLists, dtmfContacts: LIMITS.dtmfContacts, aprs: LIMITS.aprs, networks: NET_MAX };
+ 
+ const S = {
++	chanTab: "all",	// the Channels tab's mode tab (channeltabs.js)
+ 	model: null,
+ 	history: new History(),
+ 	fileName: "codeplug",
+@@ -197,14 +199,20 @@ function renderView(p) {
+ 	if (tab === "iddb") return view.replaceChildren(extensions.iddbTab(api()));
+ 	if (tab === "systems") return view.replaceChildren(systemsTab(api(), features()));
+ 	if (tab === "problems") return view.replaceChildren(problemsTab(p));
++	// the Channels tab: All, or one mode's channels with its own columns (channeltabs.js)
++	const sub = tab === "channels" ? tabById(S.chanTab) : null;
++	const key = sub ? `channels/${sub.id}` : tab;
++	const rowsOf = () => (sub ? S.model.channels.filter((c) => inTab(sub, c)) : S.model[tab]);
+ 	// a table: keep the grid (focus, sort, selection) when only its rows changed
+-	if (S.grid && S.grid.table === tab) {
+-		S.grid.g.setRows(S.model[tab]);
++	if (S.grid && S.grid.table === key) {
++		S.grid.modes?.replaceChildren(...channelTabButtons());
++		S.grid.g.setRows(rowsOf());
+ 		S.grid.update();
+ 		return;
+ 	}
+ 	const g = new Grid({
+-		columns: columns(tab, S.model, t, { features: features() }), rows: S.model[tab], t, empty: t(`editor.empty.${tab}`),
++		columns: sub ? tabColumns(sub.id, S.model, t, { features: features() }) : columns(tab, S.model, t, { features: features() }),
++		rows: rowsOf(), t, empty: sub && sub.id !== "all" ? t("editor.ctab.empty", { mode: t(`editor.ctab.${sub.id}`) }) : t(`editor.empty.${tab}`),
+ 		onChange: (row, col, value) => {
+ 			let err = null;
+ 			change(t("editor.undo.edit"), () => {
+@@ -215,24 +223,33 @@ function renderView(p) {
+ 		},
+ 		onSelect: () => S.grid?.update(),
+ 		onOpen: tab === "channels" || tab === "zones" || tab === "rxLists" || tab === "networks" ? (r) => openRecord(tab, r) : null,
+-		onShortcut: tab === "channels" ? (key) => {
++		onShortcut: tab === "channels" && sub.id === "all" ? (key) => {
+ 			if (key === "x" || key === "c") return stageChannels(g, key === "x");
+ 			if (key === "v") return pasteChannels(g);
+ 			return false;
+ 		} : null,
+ 	});
+-	g.filter = S.filter[tab] || "";
++	g.filter = S.filter[key] || "";
+ 	g.render();
+ 	const filter = h("input", { type: "search", class: "ed-filter", placeholder: t("editor.filter"), "aria-label": t("editor.filter"), value: g.filter,
+ 		oninput: (e) => {
+-			S.filter[tab] = e.target.value;
++			S.filter[key] = e.target.value;
+ 			g.setFilter(e.target.value);
+ 		} });
+ 	const actions = h("div", { class: "ed-actions" });
+ 	const update = () => actions.replaceChildren(...tableActions(tab, g));
+-	S.grid = { table: tab, g, update };
++	const modes = sub ? h("div", { class: "ed-subtabs ctab-bar", role: "tablist", "aria-label": t("editor.ctab.label") }, ...channelTabButtons()) : null;
++	S.grid = { table: key, g, update, modes };
+ 	update();
+-	view.replaceChildren(h("div", { class: "ed-bar" }, actions, filter), g.el);
++	view.replaceChildren(...(modes ? [modes] : []), h("div", { class: "ed-bar" }, actions, filter), g.el);
++}
++
++// The Channels tab's mode tabs, each with its count
++function channelTabButtons() {
++	return shownTabs(S.model).map((x) => h("button", {
++		type: "button", role: "tab", "aria-selected": String(S.chanTab === x.id), class: "ctab",
++		onclick: () => { S.chanTab = x.id; S.grid = null; refresh(); },
++	}, t(`editor.ctab.${x.id}`), h("span", { class: "ed-count" }, String(S.model.channels.filter((c) => inTab(x, c)).length))));
+ }
+ 
+ function tableActions(tab, g) {
+@@ -240,12 +257,15 @@ function tableActions(tab, g) {
+ 	const hasTarget = g.targets().length > 0;
+ 	const full = S.model[tab].length >= TABLE_MAX[tab];
+ 	const numbered = tab !== "zones";
++	// a mode tab shows some channels only: no reordering there (moves, inserts, paste, renumber are on All)
++	const modeTab = tab === "channels" && S.chanTab !== "all";
++	const bulkCols = modeTab ? { cols: tabColumns(S.chanTab, S.model, t, { features: features() }) } : {};
+ 	const out = [
+ 		// first, so it sits above the row checkboxes it acts on; not on a table with nothing it can set (zones, RX lists)
+-		bulkColumns(tab, S.model, t, { features: features() }).length ? button(sel.length ? t("editor.bulk_edit_n", { n: sel.length }) : t("editor.bulk_edit"), () => bulkSet(tab, g), { disabled: sel.length < 2 }) : null,
++		bulkColumns(tab, S.model, t, { features: features(), ...bulkCols }).length ? button(sel.length ? t("editor.bulk_edit_n", { n: sel.length }) : t("editor.bulk_edit"), () => bulkSet(tab, g), { disabled: sel.length < 2 }) : null,
+ 		button(t("editor.add"), () => addRecord(tab, g), { disabled: full }),
+ 		button(t("editor.duplicate"), () => duplicate(tab, g), { disabled: full || !hasTarget }),
+-		...(tab === "channels" ? [
++		...(tab === "channels" && !modeTab ? [
+ 			...["above", "below"].map((side) => button(t("editor.channels.insert_" + side), () => insertChannel(g, side),
+ 				{ disabled: full || !g.view[g.focus.row], quiet: true })),
+ 			button(t("editor.channels.cut"), () => stageChannels(g, true), { disabled: !hasTarget, quiet: true }),
+@@ -253,10 +273,11 @@ function tableActions(tab, g) {
+ 			button(t("editor.channels.paste_before"), () => pasteChannels(g), { disabled: !canPasteChannels(S.model, S.channelClipboard), quiet: true }),
+ 		] : []),
+ 		button(t("editor.delete"), () => del(tab, g), { disabled: !hasTarget, danger: true }),
+-		button(t("editor.move_up"), () => move(tab, g, -1), { disabled: !hasTarget, quiet: true }),
+-		button(t("editor.move_down"), () => move(tab, g, 1), { disabled: !hasTarget, quiet: true }),
++		...(modeTab ? [button(t("editor.ctab.show_all"), () => showInAll(g.targets()[0]), { disabled: !hasTarget, quiet: true })] : [
++			button(t("editor.move_up"), () => move(tab, g, -1), { disabled: !hasTarget, quiet: true }),
++			button(t("editor.move_down"), () => move(tab, g, 1), { disabled: !hasTarget, quiet: true })]),
+ 	].filter(Boolean);
+-	if (numbered) out.push(button(t("editor.renumber"), () => renumber(tab), { quiet: true }));
++	if (numbered && !modeTab) out.push(button(t("editor.renumber"), () => renumber(tab), { quiet: true }));
+ 	if (tab === "networks") out.push(button(t("editor.net.import_toml"), () => importDefinitions(api())), button(t("editor.net.import_gateway"), () => importDmrGateway(api())));
+ 	out.push(...extensions.tableActions(tab, api()));
+ 	return out;
+@@ -264,6 +285,14 @@ function tableActions(tab, g) {
+ 
+ // --- Table actions ---
+ 
++// A channel of a mode tab, found on All (where its place in the order shows)
++function showInAll(row) {
++	S.chanTab = "all";
++	S.grid = null;
++	refresh();
++	if (row) S.grid?.g.focusRow(row);
++}
++
+ function stageChannels(g, cut) {
+ 	const rows = g.targets();
+ 	if (!rows.length) return false;
+@@ -309,7 +338,7 @@ function blank(tab) {
+ 		return `${base} ${i}`;
+ 	};
+ 	switch (tab) {
+-	case "channels": return newChannel({ name: n(t("editor.new.channel")) });
++	case "channels": return newChannelOfTab(S.model, S.chanTab, { name: n(t("editor.new.channel")) });
+ 	case "contacts": return newContact({ name: n(t("editor.new.contact")), id: 9 });
+ 	case "zones": return { name: n(t("editor.new.zone")), channels: [] };
+ 	case "rxLists": return { number: null, name: n(t("editor.new.rx_list")), contacts: [] };
+@@ -388,7 +417,8 @@ function renumber(tab) {
+ 
+ function bulkSet(tab, g) {
+ 	const rows = g.selection();
+-	const cols = bulkColumns(tab, S.model, t, { features: features(), rows });
++	const modeTab = tab === "channels" && S.chanTab !== "all";
++	const cols = bulkColumns(tab, S.model, t, { features: features(), rows, ...(modeTab ? { cols: tabColumns(S.chanTab, S.model, t, { features: features() }) } : {}) });
+ 	if (!cols.length) return;
+ 	const pickCol = h("select", { id: "bulk-field" }, ...cols.map((c, i) => h("option", { value: String(i) }, c.label)));
+ 	const slot = h("div", { class: "form-row" });
+@@ -705,6 +735,7 @@ function problemsTab(p) {
+ 	const rows = p.map((x) => {
+ 		const what = x.item ? (x.item.number ? `${t(`editor.tab.${x.table}`)} ${x.item.number} · ${x.item.name}` : `${t(`editor.tab.${x.table}`)} · ${x.item.name}`) : t(`editor.tab.${x.table === "general" ? "radio" : x.table}`);
+ 		const go = x.item ? button(t("editor.problems.show"), () => {
++			if (x.table === "channels") S.chanTab = "all";	// every channel is on All
+ 			show(x.table);
+ 			S.grid?.g.focusRow(x.item);
+ 		}, { quiet: true }) : button(t("editor.problems.show"), () => show(x.table === "general" ? "radio" : x.table), { quiet: true });
+diff --git a/static/js/editor/channeltabs.js b/static/js/editor/channeltabs.js
+new file mode 100644
+index 0000000..58fadf2
+--- /dev/null
++++ b/static/js/editor/channeltabs.js
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The Channels tab's mode tabs: All (the order of every channel: number, name, mode, frequencies, network) and one tab
++// per mode, each the channels of that mode with the mode's own columns (a mode module's fields, codeplug/mode_*.js).
++// Channels are reordered on All only: a mode tab shows a subset, so a move there would reorder channels it hides.
++
++import { columns } from "./views.js?v=023abcf07e";
++import { channelNetworkColumns } from "./networksview.js";
++import { parseSpec, formatSpec, label } from "./modefields.js?v=c16ffd9bbf";
++import { kindRow } from "../codeplug/modes.js?v=d0af9dc2fd";
++import { setKind } from "../codeplug/channelmodes.js?v=dfce712279";
++import { newChannel } from "../codeplug/model.js?v=1fd60e66a2";
++
++// kinds: the channel kinds a tab holds (channel-modes.md 2), the first the one a new channel of the tab gets;
++// plain: a plain record's mode (kind 0)
++export const CHANNEL_TABS = [
++	{ id: "all" },
++	{ id: "dmr", plain: "dmr" },
++	{ id: "p25", kinds: [2, 3] },
++	{ id: "nxdn", kinds: [4, 8] },
++	{ id: "ysf", kinds: [6] },
++	{ id: "m17", kinds: [7] },
++	{ id: "dstar", kinds: [9] },
++	{ id: "fm", plain: "fm" },
++	{ id: "other", other: true },	// AM, DMR Tier III, dPMR: every column on All, the rest in the channel's form
++];
++const NAMED = new Set(CHANNEL_TABS.flatMap((x) => x.kinds ?? []));
++
++export function inTab(tab, c) {
++	if (!tab || tab.id === "all") return true;
++	if (tab.plain) return !c.kind && c.mode === tab.plain;
++	if (tab.kinds) return tab.kinds.includes(c.kind);
++	return !!c.kind && !NAMED.has(c.kind);
++}
++
++export const tabById = (id) => CHANNEL_TABS.find((x) => x.id === id) ?? CHANNEL_TABS[0];
++
++// The tabs to offer: All and every mode tab, Other only when a channel is there
++export function shownTabs(m) {
++	return CHANNEL_TABS.filter((x) => !x.other || m.channels.some((c) => inTab(x, c)));
++}
++
++// P25's "send my name" (Soft ID, p25.md 4.2): the text bit of the record's talker alias for timeslot 1
++// (CODEPLUG_ALIAS_TS1_TEXT), the APRS bit kept
++export const SOFT_ID = 2;
++export function softIdColumn(t) {
++	const on = (r) => r.kind === 2;
++	return {
++		key: "softId", label: t("editor.ctab.soft_id"), type: "bool",
++		get: (r) => on(r) && (r.aliasTs1 & SOFT_ID) !== 0,
++		set: (r, v) => { if (on(r)) r.aliasTs1 = v ? r.aliasTs1 | SOFT_ID : r.aliasTs1 & ~SOFT_ID; },
++		readOnly: (r) => !on(r),
++		format: (v, r) => (on(r) ? (v ? "✓" : "") : ""),
++	};
++}
++
++// A column for a mode module's field (spec), on the channels of the kinds that declare it
++function specColumn(spec, kinds, t) {
++	const on = (r) => kinds.has(r.kind) && kindRow(r.kind)?.module.fields().some((f) => f.key === spec.key);
++	const put = (r, v) => (r.params = { ...r.params, [spec.key]: v });
++	const col = {
++		key: `p.${spec.key}`, label: label(t, spec.label),
++		get: (r) => (on(r) ? r.params?.[spec.key] : undefined),
++		readOnly: (r) => !on(r),
++	};
++	if (spec.type === "bool") return { ...col, type: "bool", set: (r, v) => on(r) && put(r, !!v), format: (v, r) => (on(r) && v ? "✓" : "") };
++	if (spec.type === "select") {
++		const opts = () => spec.options().map(([v, l]) => [v, label(t, l)]);
++		return { ...col, type: "select", options: opts, set: (r, v) => on(r) && put(r, v), format: (v, r) => (on(r) ? opts().find(([k]) => k === v)?.[1] ?? "" : "") };
++	}
++	return {
++		...col, type: "text", numeric: spec.type === "int" || spec.type === "hex",
++		set: (r, raw) => {
++			if (!on(r)) return;
++			const res = parseSpec(spec, raw, t, r.params ?? {});
++			if (res.error) return res.error;
++			put(r, res.value);
++		},
++		format: (v, r) => (on(r) ? formatSpec(spec, v, t) : ""),
++		editValue: (v, r) => (on(r) ? formatSpec(spec, v, t) : ""),
++	};
++}
++
++// The mode fields a tab shows: the first kind's simple fields (a cipher choice and the key list stay in the form)
++function modeColumns(tab, t) {
++	const mod = kindRow(tab.kinds[0])?.module;
++	if (!mod) return [];
++	const kinds = new Set(tab.kinds);
++	return mod.fields().filter((f) => !f.ciphers && ["int", "hex", "select", "bool", "text"].includes(f.type)).map((f) => specColumn(f, kinds, t));
++}
++
++// The columns of a tab, from the channel table's own (views.js columns) and the mode's fields
++export function tabColumns(tabId, m, t, opts = {}) {
++	const base = columns("channels", m, t, opts);
++	const pick = (...keys) => keys.map((k) => base.find((c) => c.key === k)).filter(Boolean);
++	// the network a repeater or hotspot is on (its talkgroup list): always, networks defined or not
++	const net = channelNetworkColumns(m, t);
++	const tab = tabById(tabId);
++	const netOnly = net.filter((c) => c.key === "netNetwork")
++		.map((c) => (tab.id === "dstar" ? { ...c, label: t("editor.net.col.reflectors") } : c));
++	const common = pick("number", "name", "rxHz", "txHz", "power");
++	switch (tab.id) {
++	case "all": return [...pick("number", "name", "mode", "rxHz", "txHz"), ...netOnly];
++	case "dmr": return [...common, ...pick("colorCode", "timeslot", "contact", "rxList", "rxOnly"), ...net];
++	case "fm": return [...common, ...pick("bw", "rxTone", "txTone"), ...boolCols(t, [["vox", "editor.col.vox"], ["toneBurst", "editor.col.tone_burst"]]), ...pick("rxOnly")];
++	case "other": return [...pick("number", "name", "mode", "rxHz", "txHz", "power", "rxOnly")];
++	}
++	const talk = tab.id === "p25" || tab.id === "nxdn" ? pick("contact") : [];
++	const extra = tab.id === "p25" ? [softIdColumn(t)] : [];
++	const onNet = tab.id === "p25" || tab.id === "nxdn" || tab.id === "dstar" ? netOnly : [];
++	return [...common, ...modeColumns(tab, t), ...talk, ...extra, ...onNet, ...pick("rxOnly")];
++}
++
++function boolCols(t, list) {
++	return list.map(([key, lab]) => ({ key, label: t(lab), type: "bool", get: (r) => !!r[key], set: (r, v) => { r[key] = !!v; } }));
++}
++
++// A new channel of a tab's mode (All: the editor's usual new channel)
++export function newChannelOfTab(m, tabId, fields) {
++	const tab = tabById(tabId);
++	if (tab.plain) return newChannel({ ...fields, mode: tab.plain });
++	const c = newChannel(fields);
++	if (tab.kinds) setKind(m, c, tab.kinds[0], "dmr");
++	return c;
++}
+diff --git a/static/js/editor/networksview.js b/static/js/editor/networksview.js
+index 06b7e4d..5c8e2f8 100644
+--- a/static/js/editor/networksview.js
++++ b/static/js/editor/networksview.js
+@@ -115,7 +115,9 @@ const netLabel = (v, t) => (v == null ? t("editor.none") : typeof v === "number"
+ // The networks offered on a channel: those that fit its mode, and the one it is on
+ export function networkOptions(m, t, r) {
+ 	const md = netMode(r);
+-	const opts = [[null, t("editor.none")], ...(md ? m.networks.filter((n) => fits(n, md)).map((n) => [n, n.name]) : [])];
++	const fit = md ? m.networks.filter((n) => fits(n, md)) : [];
++	// None says where networks come from while there is none to pick
++	const opts = [[null, fit.length ? t("editor.none") : t(md === "dstar" ? "editor.net.none_reflectors" : "editor.net.none_defined")], ...fit.map((n) => [n, n.name])];
+ 	if (r.netNetwork != null && !opts.some(([v]) => v === r.netNetwork)) opts.push([r.netNetwork, netLabel(r.netNetwork, t)]);
+ 	return opts;
+ }
+@@ -176,18 +178,23 @@ export function channelNetworkColumns(m, t) {
+ 
+ // The channel form's Network group
+ export function channelNetworkFields(m, t) {
+-	const shown = (r) => netMode(r) != null && (m.networks.length > 0 || r.netNetwork != null);
++	// on every channel of a mode a network can serve (DMR, conventional P25 and NXDN, D-STAR), networks or not
++	const shown = (r) => netMode(r) != null || r.netNetwork != null;
++	const dmr = (r) => netMode(r) === "dmr";
++	const dstar = (r) => netMode(r) === "dstar";
+ 	return [
+ 		{ group: t("editor.net.group"), show: shown },
+-		{ key: "netNetwork", label: t("editor.net.col.network"), type: "select", options: (r) => networkOptions(m, t, r),
++		{ key: "netNetwork", label: (r) => t(dstar(r) ? "editor.net.col.reflectors" : "editor.net.col.network"), type: "select",
++			options: (r) => networkOptions(m, t, r),
+ 			optionsKey: (r) => `${netMode(r)}`, get: (r) => r.netNetwork, set: (r, v) => setNetwork(r, v), show: shown,
+ 			help: t("editor.net.network_help") },
+ 		{ key: "netPrefix", label: t("editor.net.col.prefix"), type: "select", options: () => [[null, t("editor.none")], ...[...Array(10).keys()].map((n) => [n, String(n)])],
+-			get: (r) => r.netPrefix, set: setPrefix, show: dmrBound, help: t("editor.net.prefix_help") },
++			get: (r) => r.netPrefix, set: setPrefix, show: dmr, disabled: (r) => !dmrBound(r), help: t("editor.net.prefix_help") },
+ 		{ key: "netWidth", label: t("editor.net.col.width"), type: "select", options: () => [1, 2, 3, 4, 5, 6, 7].map((n) => [n, String(n)]),
+-			get: (r) => r.netWidth ?? DEFAULT_WIDTH, set: (r, v) => { r.netWidth = v; }, show: (r) => dmrBound(r) && r.netPrefix != null, help: t("editor.net.width_help") },
++			get: (r) => r.netWidth ?? DEFAULT_WIDTH, set: (r, v) => { if (dmrBound(r) && r.netPrefix != null) r.netWidth = v; }, show: dmr,
++			disabled: (r) => !dmrBound(r) || r.netPrefix == null, help: t("editor.net.width_help") },
+ 		{ key: "netDefault", label: t("editor.net.col.default"), type: "text", parse: defaultParse(t), format: (v) => (v ? String(v) : ""),
+-			show: dmrBound, help: t("editor.net.default_help") },
++			show: dmr, disabled: (r) => !dmrBound(r), help: t("editor.net.default_help") },
+ 		{ key: "netSends", type: "note", text: (value, r) => {
+ 			if (!dmrBound(r)) return "";
+ 			const typed = String(value("netDefault") ?? "").trim();
+diff --git a/static/js/editor/views.js b/static/js/editor/views.js
+index ffa01b1..643d1cf 100644
+--- a/static/js/editor/views.js
++++ b/static/js/editor/views.js
+@@ -178,8 +178,8 @@ const refLabel = (v, t) => (v == null ? "" : typeof v === "number" ? t("editor.m
+ 
+ // The columns Bulk Edit can set: every editable one but the name and number, which must differ per record. None on a
+ // table whose members are edited in its own dialog (zones, RX lists): Bulk Edit isn't offered there
+-export function bulkColumns(table, m, t, { rows = [], ...opts } = {}) {
+-	const out = columns(table, m, t, opts).filter((c) => c.readOnly !== true && c.key !== "name" && c.key !== "number");
++export function bulkColumns(table, m, t, { rows = [], cols = null, ...opts } = {}) {
++	const out = (cols ?? columns(table, m, t, opts)).filter((c) => c.readOnly !== true && c.key !== "name" && c.key !== "number");
+ 	if (table !== "channels" || rows.length === 0) return out;
+ 	const first = rows[0];
+ 	const token = first.kind ? kindRow(first.kind)?.token.toLowerCase() : first.mode;
+@@ -544,6 +544,9 @@ export function channelForm(m, t, { features = null } = {}) {
+ 			set: (r, id) => { if (plainDmr(r)) r.dmrPrivacyKey = id ?? 0; },
+ 		}),
+ 		dmr(sel("aliasTs1", "editor.col.alias_ts1", () => aliasOptions(t))),
++		// P25's Soft ID (p25.md 4.2): the text bit of the talker alias for timeslot 1, on a conventional P25 channel
++		{ key: "softId", label: t("editor.ctab.soft_id"), type: "bool", help: t("editor.ctab.soft_id_help"), show: (r) => r.kind === 2,
++			get: (r) => (r.aliasTs1 & 2) !== 0, set: (r, v) => { if (r.kind === 2) r.aliasTs1 = v ? r.aliasTs1 | 2 : r.aliasTs1 & ~2; } },
+ 		dmr(sel("aliasTs2", "editor.col.alias_ts2", () => aliasOptions(t))),
+ 		dmr(chk("noBeep", "editor.col.no_beep")),
+ 		...channelNetworkFields(m, t),
+diff --git a/tests/channel-tabs.test.mjs b/tests/channel-tabs.test.mjs
+new file mode 100644
+index 0000000..46f9b09
+--- /dev/null
++++ b/tests/channel-tabs.test.mjs
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The Channels tab's mode tabs (editor/channeltabs.js) and the two mode settings they brought to the editor: P25's
++// Soft ID bit and NXDN Type-C trunking (nxdn_codeplug.h byte 5).
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { empty, decode, encode, newChannel } from "../static/js/codeplug/model.js";
++import { setKind } from "../static/js/codeplug/channelmodes.js";
++import { nxdnKind, nxdnScramblerKind } from "../static/js/codeplug/mode_nxdn.js";
++import { CHANNEL_TABS, inTab, tabById, tabColumns, newChannelOfTab, softIdColumn, shownTabs } from "../static/js/editor/channeltabs.js";
++
++const t = (k, p) => (p ? `${k}:${JSON.stringify(p)}` : k);
++
++function codeplug() {
++	const m = empty();
++	const add = (name, kind, mode = "dmr") => {
++		const c = newChannel({ name, mode });
++		if (kind) setKind(m, c, kind, "dmr");
++		m.channels.push(c);
++		return c;
++	};
++	return { m, fm: add("FM 1", 0, "fm"), dmr: add("DMR 1", 0), p25: add("P25 1", 2), nxdn: add("NXDN 1", 4), ysf: add("YSF 1", 6), am: add("Air", 5) };
++}
++
++test("each channel is on All and on its mode's tab only; Other appears only with such a channel", () => {
++	const { m, fm, dmr, p25, nxdn, ysf, am } = codeplug();
++	const tabsOf = (c) => CHANNEL_TABS.filter((x) => inTab(x, c)).map((x) => x.id);
++	assert.deepEqual(tabsOf(fm), ["all", "fm"]);
++	assert.deepEqual(tabsOf(dmr), ["all", "dmr"]);
++	assert.deepEqual(tabsOf(p25), ["all", "p25"]);
++	assert.deepEqual(tabsOf(nxdn), ["all", "nxdn"]);
++	assert.deepEqual(tabsOf(ysf), ["all", "ysf"]);
++	assert.deepEqual(tabsOf(am), ["all", "other"]);
++	assert.ok(shownTabs(m).some((x) => x.id === "other"));
++	m.channels = m.channels.filter((c) => c !== am);
++	assert.ok(!shownTabs(m).some((x) => x.id === "other"));
++});
++
++test("each tab's columns: All the order and frequencies, a mode tab its own fields", () => {
++	const { m } = codeplug();
++	const keys = (id) => tabColumns(id, m, t).map((c) => c.key);
++	assert.deepEqual(keys("all"), ["number", "name", "mode", "rxHz", "txHz", "netNetwork"]);
++	// the network (a repeater's talkgroup list) is there before any network is defined; DMR has its prefix and width
++	assert.equal(m.networks.length, 0);
++	assert.ok(["netNetwork", "netPrefix", "netWidth", "netDefault", "netSends"].every((k) => keys("dmr").includes(k)), keys("dmr").join());
++	assert.ok(["p25", "nxdn", "dstar"].every((id) => keys(id).includes("netNetwork")));
++	assert.ok(!keys("ysf").includes("netNetwork") && !keys("fm").includes("netNetwork"));
++	assert.equal(tabColumns("dstar", m, t).find((c) => c.key === "netNetwork").label, "editor.net.col.reflectors");
++	assert.ok(["colorCode", "timeslot", "contact", "rxList"].every((k) => keys("dmr").includes(k)));
++	assert.ok(["p.rxNac", "p.txNac", "contact", "softId"].every((k) => keys("p25").includes(k)), keys("p25").join());
++	assert.ok(["p.rxRan", "p.txRan", "p.rate9600", "p.trunk", "contact"].every((k) => keys("nxdn").includes(k)), keys("nxdn").join());
++	assert.ok(["p.dt", "p.narrow", "p.dest"].every((k) => keys("ysf").includes(k)), keys("ysf").join());
++	assert.ok(["p.ur", "p.rpt1", "p.rpt2"].every((k) => keys("dstar").includes(k)));
++	assert.ok(["bw", "rxTone", "txTone", "vox", "toneBurst"].every((k) => keys("fm").includes(k)));
++	assert.ok(!keys("fm").includes("colorCode") && !keys("dmr").includes("p.rxNac"));
++});
++
++test("a mode column edits the channel's own parameters and refuses a bad value", () => {
++	const { m, nxdn, p25 } = codeplug();
++	const col = tabColumns("nxdn", m, t).find((c) => c.key === "p.rxRan");
++	assert.equal(col.set(nxdn, "12"), undefined);
++	assert.equal(nxdn.params.rxRan, 12);
++	assert.ok(col.set(nxdn, "99"));	// out of range: an error text
++	assert.equal(nxdn.params.rxRan, 12);
++	assert.equal(col.readOnly(p25), true);
++	const back = decode(encode(m)).channels.find((c) => c.name === "NXDN 1");
++	assert.equal(back.params.rxRan, 12);
++});
++
++test("P25 Soft ID is the talker alias text bit; the APRS bit is kept; only conventional P25 channels", () => {
++	const { m, p25, dmr } = codeplug();
++	const col = softIdColumn(t);
++	p25.aliasTs1 = 1;	// APRS
++	col.set(p25, true);
++	assert.equal(p25.aliasTs1, 3);
++	assert.equal(col.get(p25), true);
++	col.set(p25, false);
++	assert.equal(p25.aliasTs1, 1);
++	col.set(dmr, true);
++	assert.equal(dmr.aliasTs1, 0);
++	p25.aliasTs1 = 2;
++	assert.equal(decode(encode(m)).channels.find((c) => c.name === "P25 1").aliasTs1, 2);
++});
++
++test("NXDN Type-C trunking: byte 5 bits 0-1, a 5-byte block kept as short while off", () => {
++	const five = Uint8Array.of(0, 1, 0, 0, 0);
++	assert.equal(nxdnKind.decode(five).trunk, 0);
++	assert.equal(nxdnKind.encode(nxdnKind.decode(five), five).length, 5);
++	const p = { ...nxdnKind.decode(five), trunk: 2 };
++	const v = nxdnKind.encode(p, five);
++	assert.deepEqual([...v], [0, 1, 0, 0, 0, 3]);
++	assert.equal(nxdnKind.decode(v).trunk, 2);
++	const g = nxdnKind.encode({ ...p, trunk: 1 }, v);
++	assert.equal(g[5], 1);
++	const off = nxdnKind.encode({ ...p, trunk: 0 }, Uint8Array.of(0, 1, 0, 0, 0, 0xF3, 9, 9));
++	assert.deepEqual([...off], [0, 1, 0, 0, 0, 0xF0, 9, 9]);	// other bits and the plan bytes kept
++	assert.ok(!nxdnScramblerKind.fields().some((f) => f.key === "trunk"));
++	// through the codeplug
++	const { m, nxdn } = codeplug();
++	nxdn.params = { ...nxdn.params, trunk: 2 };
++	assert.equal(decode(encode(m)).channels.find((c) => c.name === "NXDN 1").params.trunk, 2);
++});
++
++test("a channel added on a mode tab is of that mode", () => {
++	const m = empty();
++	assert.equal(newChannelOfTab(m, "fm", { name: "A" }).mode, "fm");
++	assert.equal(newChannelOfTab(m, "dmr", { name: "B" }).mode, "dmr");
++	assert.equal(newChannelOfTab(m, "p25", { name: "C" }).kind, 2);
++	assert.equal(newChannelOfTab(m, "nxdn", { name: "D" }).kind, 4);
++	assert.equal(tabById("nope").id, "all");
++});
++
++test("with no network defined, None says where networks come from; the form always has the DMR network rows", async () => {
++	const { networkOptions, channelNetworkFields } = await import("../static/js/editor/networksview.js");
++	const { m, dmr, fm } = codeplug();
++	assert.deepEqual(networkOptions(m, t, dmr), [[null, "editor.net.none_defined"]]);
++	const fields = channelNetworkFields(m, t);
++	const f = (k) => fields.find((x) => x.key === k);
++	assert.ok(f("netNetwork").show(dmr) && f("netPrefix").show(dmr) && f("netWidth").show(dmr) && f("netDefault").show(dmr));
++	assert.ok(f("netPrefix").disabled(dmr) && f("netWidth").disabled(dmr));	// greyed until a network is picked
++	assert.ok(!f("netNetwork").show(fm));
++	m.networks.push({ ...m.networks[0], name: "TGIF", number: 1, kind: 0, modes: 0, dialed: false, favorites: [] });
++	dmr.netNetwork = m.networks[0];
++	assert.ok(!f("netPrefix").disabled(dmr) && f("netWidth").disabled(dmr));
++	dmr.netPrefix = 5;
++	assert.ok(!f("netWidth").disabled(dmr));
++});
