@@ -1,5 +1,5 @@
 diff --git a/tools/languages/es.json b/tools/languages/es.json
-index ce4fa32..47d9ab2 100644
+index ce4fa32..a5f7367 100644
 --- a/tools/languages/es.json
 +++ b/tools/languages/es.json
 @@ -703,4 +703,5 @@
@@ -14,14 +14,30 @@ index ce4fa32..47d9ab2 100644
 + "Unconfirmed": "Sin confirmar",
   "Unidentified": "No identificado",
   "Unknown": "Desconocido",
-@@ -1376,4 +1378,5 @@
+@@ -1376,4 +1378,21 @@
   "WAITING": "WAITING",
   "WAKING RPT": "WAKING RPT",
 + "WIRES-X room": "Sala WIRES-X",
++ "Bad call": "Indicativo inválido",
++ "Bad node ID": "ID nodo inválido",
++ "Bad room ID": "ID sala inválido",
++ "Bad state": "Estado inválido",
++ "Layout": "Formato",
++ "No rooms found": "No se encontraron salas",
++ "OK connect  Back": "OK conectar  Atrás",
++ "Previous page": "Página anterior",
++ "Reply bytes": "Bytes de resp.",
++ "Reply issue": "Motivo",
++ "Rooms": "Salas",
++ "Search rooms": "Buscar salas",
++ "Seq/St/ETX": "Sec/Est/ETX",
++ "Still linked": "Sigue conectado",
++ "Unsupported reply format": "Formato de respuesta no compatible",
++ "Wrong room": "Sala incorrecta",
   "Wait": "Espera",
   "Wait before retrying": "Espere antes de intentarlo de nuevo",
 diff --git a/tools/languages/ja.json b/tools/languages/ja.json
-index eed881a..831f861 100644
+index eed881a..c037cc6 100644
 --- a/tools/languages/ja.json
 +++ b/tools/languages/ja.json
 @@ -703,4 +703,5 @@
@@ -36,14 +52,30 @@ index eed881a..831f861 100644
 + "Unconfirmed": "未確認",
   "Unidentified": "識別不能",
   "Unknown": "不明",
-@@ -1376,4 +1378,5 @@
+@@ -1376,4 +1378,21 @@
   "WAITING": "待機中",
   "WAKING RPT": "WAKING RPT",
 + "WIRES-X room": "WIRES-X ルーム",
++ "Bad call": "コール不正",
++ "Bad node ID": "ノードID不正",
++ "Bad room ID": "ルームID不正",
++ "Bad state": "状態不正",
++ "Layout": "形式",
++ "No rooms found": "ルームなし",
++ "OK connect  Back": "OK 接続  戻る",
++ "Previous page": "前のページ",
++ "Reply bytes": "応答バイト",
++ "Reply issue": "応答エラー",
++ "Rooms": "ルーム",
++ "Search rooms": "ルーム検索",
++ "Seq/St/ETX": "順/状態/ETX",
++ "Still linked": "接続中",
++ "Unsupported reply format": "未対応の応答形式",
++ "Wrong room": "別のルーム",
   "Wait": "お待ちください",
   "Wait before retrying": "再試行する前に、少し待ってください",
 diff --git a/tools/languages/ko.json b/tools/languages/ko.json
-index 9a84127..fe12f04 100644
+index 9a84127..bf86c7e 100644
 --- a/tools/languages/ko.json
 +++ b/tools/languages/ko.json
 @@ -703,4 +703,5 @@
@@ -58,14 +90,30 @@ index 9a84127..fe12f04 100644
 + "Unconfirmed": "미확인",
   "Unidentified": "정체불명의",
   "Unknown": "알 수 없음",
-@@ -1376,4 +1378,5 @@
+@@ -1376,4 +1378,21 @@
   "WAITING": "대기 중",
   "WAKING RPT": "WAKING RPT",
 + "WIRES-X room": "WIRES-X 방",
++ "Bad call": "호출 부호 오류",
++ "Bad node ID": "노드 ID 오류",
++ "Bad room ID": "방 ID 오류",
++ "Bad state": "상태 오류",
++ "Layout": "형식",
++ "No rooms found": "방 없음",
++ "OK connect  Back": "OK 연결  뒤로",
++ "Previous page": "이전 페이지",
++ "Reply bytes": "응답 바이트",
++ "Reply issue": "응답 오류",
++ "Rooms": "방 목록",
++ "Search rooms": "방 검색",
++ "Seq/St/ETX": "순번/상태/ETX",
++ "Still linked": "연결 유지",
++ "Unsupported reply format": "미지원 응답 형식",
++ "Wrong room": "다른 방",
   "Wait": "대기",
   "Wait before retrying": "재시도하기 전에 잠시 기다려 주세요",
 diff --git a/tools/languages/ru.json b/tools/languages/ru.json
-index d2add7f..1ba1cf9 100644
+index d2add7f..49d06ce 100644
 --- a/tools/languages/ru.json
 +++ b/tools/languages/ru.json
 @@ -703,4 +703,5 @@
@@ -80,9 +128,25 @@ index d2add7f..1ba1cf9 100644
 + "Unconfirmed": "Не подтверждено",
   "Unidentified": "Неопознанное",
   "Unknown": "Неизвестно",
-@@ -1376,4 +1378,5 @@
+@@ -1376,4 +1378,21 @@
   "WAITING": "Ожидание",
   "WAKING RPT": "WAKING RPT",
 + "WIRES-X room": "Комната WIRES-X",
++ "Bad call": "Неверн. позывной",
++ "Bad node ID": "Ошибка ID узла",
++ "Bad room ID": "Ошибка ID комнаты",
++ "Bad state": "Ошибка статуса",
++ "Layout": "Формат",
++ "No rooms found": "Нет комнат",
++ "OK connect  Back": "OK вход  Назад",
++ "Previous page": "Пред. стр.",
++ "Reply bytes": "Байты ответа",
++ "Reply issue": "Причина",
++ "Rooms": "Комнаты",
++ "Search rooms": "Поиск комнат",
++ "Seq/St/ETX": "Ном/Ст/ETX",
++ "Still linked": "Ещё подключён",
++ "Unsupported reply format": "Формат не поддержан",
++ "Wrong room": "Другая комната",
   "Wait": "Ожидайте",
   "Wait before retrying": "Подождите немного, прежде чем повторять попытку",
