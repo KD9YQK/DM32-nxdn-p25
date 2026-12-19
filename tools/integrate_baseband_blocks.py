@@ -12,8 +12,8 @@ from pathlib import Path
 def refine_waterfalls(edit):
     """Keep the muted audio display dark and carry actual rows across UI snapshots."""
     edit('core/radio/radio.h',
-         'uint8_t audio_fft_row[32], audio_fft_seq;',
-         'uint8_t audio_fft_rows[4][32], audio_fft_seq, audio_fft_valid, audio_fft_epoch;')
+         'uint8_t audio_fft_row[48], audio_fft_seq;',
+         'uint8_t audio_fft_rows[8][48], audio_fft_seq, audio_fft_valid, audio_fft_epoch;')
     edit('core/radio/radio_sm.c',
          '\t\tmemset(sm->view.cw.audio_fft_row, 0, sizeof sm->view.cw.audio_fft_row);\n'
          '\t\t++sm->view.cw.audio_fft_seq;',
@@ -22,7 +22,7 @@ def refine_waterfalls(edit):
     edit('core/radio/radio_sm.c',
          '''\t\t\t\tcase 7:
 \t\t\t\t\tif (pc_aw_aw_live_feed(&sm->audio_fft, samples[i])) {
-\t\t\t\t\t\tmemcpy(sm->view.cw.audio_fft_row, sm->audio_fft.row, 32);
+\t\t\t\t\t\tmemcpy(sm->view.cw.audio_fft_row, sm->audio_fft.row, 48);
 \t\t\t\t\t\t++sm->view.cw.audio_fft_seq;
 \t\t\t\t\t\tchanged(sm);
 \t\t\t\t\t}
@@ -32,19 +32,22 @@ def refine_waterfalls(edit):
                     // squelch gate here, without affecting the other decoders.
                     bool muted=sm->view.squelch && !sm->view.monitor && sm->view.state!=RS_RX;
                     if (pc_aw_aw_live_feed(&sm->audio_fft, muted?0:samples[i])) {
-                        uint8_t *row=sm->view.cw.audio_fft_rows[sm->view.cw.audio_fft_seq & 3u];
-                        if(muted) memset(row,0,32);
-                        else memcpy(row,sm->audio_fft.row,32);
+                        uint8_t *row=sm->view.cw.audio_fft_rows[sm->view.cw.audio_fft_seq & 7u];
+                        if(muted) memset(row,0,48);
+                        else memcpy(row,sm->audio_fft.row,48);
                         ++sm->view.cw.audio_fft_seq;
-                        if(sm->view.cw.audio_fft_valid<4u) ++sm->view.cw.audio_fft_valid;
+                        if(sm->view.cw.audio_fft_valid<8u) ++sm->view.cw.audio_fft_valid;
                         changed(sm);
                     }
                     break;
                 }''')
     p='core/ui/ui_menus.c'
-    edit(p, 'static uint8_t audio_hist[24][32], audio_next, audio_count, audio_seq;',
-         '#define AUDIO_HIST_ROWS 40u\n'
-         'static uint8_t audio_hist[AUDIO_HIST_ROWS][32], audio_next, audio_count, audio_seq, audio_epoch;')
+    edit(p, 'static uint8_t audio_hist[24][48], audio_next, audio_count, audio_seq;',
+         '#define AUDIO_HIST_ROWS 128u\n'
+         'static uint8_t audio_hist[AUDIO_HIST_ROWS][48], spec_smooth[96], spec_peak[96];\n'
+         'static uint8_t wf_lut_b0[320], wf_lut_f[320];\n'
+         'static int wf_lut_w;\n'
+         'static uint8_t audio_next, audio_count, audio_seq, audio_epoch, spec_decay;')
     edit(p,'audio_seq = ui_view()->cw.audio_fft_seq;',
          'audio_seq = ui_view()->cw.audio_fft_seq;\n    audio_epoch=ui_view()->cw.audio_fft_epoch;')
     edit(p,'''    if (v->cw.data_rx == 7) {
@@ -53,7 +56,7 @@ def refine_waterfalls(edit):
             /* The view publishes only the newest FFT row. Never insert
              * artificial zero rows for intermediate unpublished frames.
              * Scroll once per observed snapshot, preserving real samples. */
-            memcpy(audio_hist[audio_next], v->cw.audio_fft_row, 32);
+            memcpy(audio_hist[audio_next], v->cw.audio_fft_row, 48);
             audio_next = (uint8_t)((audio_next+1u)%24u);
             if (audio_count<24u) ++audio_count;
             audio_seq = v->cw.audio_fft_seq;
@@ -67,10 +70,10 @@ def refine_waterfalls(edit):
             delta=valid; // a capture gap is not a fabricated black row
         }
         if(delta>valid) delta=valid;
-        if(delta>4u) delta=4u;
+        if(delta>8u) delta=8u;
         uint8_t first=(uint8_t)(v->cw.audio_fft_seq-delta);
         while(delta--){
-            memcpy(audio_hist[audio_next],v->cw.audio_fft_rows[first++ & 3u],32);
+            memcpy(audio_hist[audio_next],v->cw.audio_fft_rows[first++ & 7u],48);
             audio_next=(uint8_t)((audio_next+1u)%AUDIO_HIST_ROWS);
             if(audio_count<AUDIO_HIST_ROWS) ++audio_count;
         }
@@ -118,39 +121,117 @@ def refine_waterfalls(edit):
         RGB565(255,140,0), RGB565(255,65,0), RGB565(255,25,0)
     };
     int w=gfx_width(), bottom=ui_layout.hint_y-f->h-1, h=bottom-top;
-    if(w>=64 && h>=20){
-        int trace=h/4, base=top+trace-1, water=base+2, wh=bottom-water;
-        gfx_fill(0,top,w,h,0);
-        gfx_hline(0,base,w,RGB565(64,64,64));
-        if(audio_count && !muted && v->cw.samples_live){
+    if(w>=96 && h>=24){
+        /* IC-7300 / FTDX-10 style continuous spectrum scope + 1px interpolated
+         * waterfall (96 real FFT bins, 31.25 Hz spacing, 0..3.0 kHz). */
+        const unsigned bins=96u;
+        int trace=h*28/100, base=top+trace-1, water=base+2, wh=bottom-water;
+        gfx_fill(0,top,w,h,heat[0]);
+        /* Subtle IC-7300 style midnight graticule behind the trace. */
+        for(unsigned g=1u;g<=2u;++g){
+            int gy=base-(int)g*(trace-2)/3;
+            if(gy>top)gfx_hline(0,gy,w,RGB565(16,28,52));
+        }
+        gfx_hline(0,base,w,RGB565(64,88,120));
+        for(unsigned t=1u;t<6u;++t){
+            int tx=(int)t*w/6;
+            color_t tc=(t==3u)?RGB565(64,88,120):RGB565(18,30,54);
+            gfx_vline(tx,top,trace,tc);
+        }
+        /* Precompute px -> (b0, frac) once per screen width (eliminates ~30k divides/frame). */
+        int span_x=w>1?w-1:1;
+        int lut_w=w<=320?w:320;
+        if(wf_lut_w!=lut_w){
+            for(int px=0;px<lut_w;++px){
+                unsigned pos=(unsigned)px*(bins-1u)*256u/(unsigned)span_x;
+                wf_lut_b0[px]=(uint8_t)(pos>>8);
+                wf_lut_f[px]=(uint8_t)(pos&255u);
+            }
+            wf_lut_w=lut_w;
+        }
+        /* Continuous linearly-interpolated spectrum curve + royal-blue skirt + MAX HOLD. */
+        if(audio_count && v->cw.samples_live){
             const uint8_t *row=audio_hist[(audio_next+AUDIO_HIST_ROWS-1u)%AUDIO_HIST_ROWS];
-            for(unsigned x=0;x<64u;++x){
-                unsigned q=(row[x/2u]>>((x&1u)*4u))&15u;
-                int bh=(int)q*(trace-1)/15;
-                int x0=(int)x*w/64,x1=(int)(x+1u)*w/64;
-                if(bh)gfx_fill(x0,base-bh,x1-x0,bh,heat[q]);
+            bool decay_peak=(++spec_decay>=2u);
+            if(decay_peak) spec_decay=0;
+            for(unsigned b=0;b<bins;++b){
+                unsigned q=(row[b/2u]>>((b&1u)*4u))&15u;
+                unsigned sm=q>=spec_smooth[b]?q:(q+spec_smooth[b])/2u;
+                spec_smooth[b]=(uint8_t)sm;
+                if(sm>=spec_peak[b]) spec_peak[b]=(uint8_t)sm;
+                else if(decay_peak && spec_peak[b]) --spec_peak[b];
+            }
+            int prev_y=-1, prev_py=-1;
+            int span_y=trace-2;
+            for(int px=0;px<lut_w;++px){
+                unsigned b0=wf_lut_b0[px], frac=wf_lut_f[px];
+                unsigned b1=(b0+1u<bins)?b0+1u:b0;
+                unsigned sv=(unsigned)spec_smooth[b0]*(256u-frac)+(unsigned)spec_smooth[b1]*frac;
+                unsigned pv=(unsigned)spec_peak[b0]*(256u-frac)+(unsigned)spec_peak[b1]*frac;
+                int y=base-(int)((sv*(unsigned)span_y)/(15u*256u));
+                int py=base-(int)((pv*(unsigned)span_y)/(15u*256u));
+                if(y<top) y=top;
+                if(py<top) py=top;
+                /* Soft IC-7300 royal-blue skirt fill underneath the curve. */
+                if(y<base) gfx_vline(px,y+1,base-y-1,heat[2]);
+                /* Continuous bright cyan-white live trace (connect vertical jumps). */
+                int y_lo=y, y_hi=y;
+                if(prev_y>=0){
+                    if(prev_y<y_lo) y_lo=prev_y;
+                    if(prev_y>y_hi) y_hi=prev_y;
+                }
+                gfx_vline(px,y_lo,y_hi-y_lo+1,RGB565(220,255,255));
+                prev_y=y;
+                /* Subtle MAX HOLD peak-hold envelope above the live trace. */
+                if(py<y){
+                    int p_lo=py, p_hi=py;
+                    if(prev_py>=0 && prev_py<y){
+                        if(prev_py<p_lo) p_lo=prev_py;
+                        if(prev_py>p_hi) p_hi=prev_py;
+                    }
+                    gfx_vline(px,p_lo,p_hi-p_lo+1,heat[4]);
+                }
+                prev_py=py;
             }
         }
-        // Newest time at top; no invented rows, black means quiet.
+        /* 1px-tall gap-free interpolated waterfall (LUT-accelerated, zero divides). */
         unsigned rows=(unsigned)wh<AUDIO_HIST_ROWS?(unsigned)wh:AUDIO_HIST_ROWS;
         unsigned age_limit=audio_count<rows?audio_count:rows;
         unsigned j=(audio_next+AUDIO_HIST_ROWS-1u)%AUDIO_HIST_ROWS;
         for(unsigned age=0;age<age_limit;++age){
             const uint8_t *row=audio_hist[j];
-            j=j?j-1u:AUDIO_HIST_ROWS-1u;
-            int y0=water+(int)age*wh/(int)rows,y1=water+(int)(age+1u)*wh/(int)rows;
-            unsigned start=0,prev=row[0]&15u;
-            for(unsigned x=1;x<=64u;++x){
-                unsigned q=x<64u?(row[x/2u]>>((x&1u)*4u))&15u:16u;
-                if(q==prev)continue;
-                int x0=(int)start*w/64,x1=(int)x*w/64;
-                if(prev && x1>x0)gfx_fill(x0,y0,x1-x0,y1-y0,heat[prev]);
-                start=x;prev=q;
+            unsigned j_prev=j?j-1u:AUDIO_HIST_ROWS-1u;
+            const uint8_t *prow=(age+1u<age_limit)?audio_hist[j_prev]:row;
+            j=j_prev;
+            int y0=water+(int)age;
+            if(y0>=bottom)break;
+            int start=0;
+            unsigned prev_c=255u;
+            for(int px=0;px<=lut_w;++px){
+                unsigned c=255u;
+                if(px<lut_w){
+                    unsigned b0=wf_lut_b0[px], frac=wf_lut_f[px];
+                    unsigned b1=(b0+1u<bins)?b0+1u:b0;
+                    unsigned v0=(row[b0/2u]>>((b0&1u)*4u))&15u;
+                    unsigned v1=(row[b1/2u]>>((b1&1u)*4u))&15u;
+                    unsigned p0=(prow[b0/2u]>>((b0&1u)*4u))&15u;
+                    unsigned p1=(prow[b1/2u]>>((b1&1u)*4u))&15u;
+                    if(p0>1u && p0-1u>v0) v0=p0-1u;
+                    if(p1>1u && p1-1u>v1) v1=p1-1u;
+                    unsigned q=(v0*(256u-frac)+v1*frac+128u)>>8;
+                    if(q>15u) q=15u;
+                    c=q>=14u?7u:(q+1u)/2u;
+                }
+                if(c==prev_c)continue;
+                if(prev_c>0u && prev_c<8u && px>start)
+                    gfx_hline(start,y0,px-start,heat[prev_c]);
+                start=px;prev_c=c;
             }
         }
         gfx_text(f,1,bottom,"0",ui_col.dim);
-        gfx_text(f,w/2-gfx_text_width(f,"2k")/2,bottom,"2k",ui_col.dim);
-        gfx_text(f,w-gfx_text_width(f,"4kHz")-1,bottom,"4kHz",ui_col.dim);
+        gfx_text(f,w/3-gfx_text_width(f,"1k")/2,bottom,"1k",ui_col.dim);
+        gfx_text(f,w*2/3-gfx_text_width(f,"2k")/2,bottom,"2k",ui_col.dim);
+        gfx_text(f,w-gfx_text_width(f,"3kHz")-1,bottom,"3kHz",ui_col.dim);
     }''')
     # The actual state-machine regression sends nonzero PCM before and after
     # opening the simulated squelch. Other receivers keep unmuted capture.
@@ -158,8 +239,8 @@ def refine_waterfalls(edit):
          'if(modes[k]==1) CHECK(strcmp(sm.view.cw.text,"1")==0);',
          '''if(modes[k]==1) CHECK(strcmp(sm.view.cw.text,"1")==0);
         if(modes[k]==7){
-            CHECK(sm.view.cw.audio_fft_valid==2);
-            for(unsigned r=0;r<4;r++) for(unsigned i=0;i<32;i++)
+            CHECK(sm.view.cw.audio_fft_valid==7);
+            for(unsigned r=0;r<8;r++) for(unsigned i=0;i<48;i++)
                 CHECK(!sm.view.cw.audio_fft_rows[r][i]);
             sm.view.squelch=0; // open audio, no change in the PCM test tone
             for(unsigned b=0;b<2;b++){
@@ -168,9 +249,10 @@ def refine_waterfalls(edit):
                     fm_samples[i]=(int16_t)(18000.0*sin(6.283185307179586*i/8.0));
                 now+=32;radio_sm_tick(&sm,now);
             }
-            CHECK(sm.view.cw.audio_fft_valid==3);
-            uint8_t row=(uint8_t)(sm.view.cw.audio_fft_seq-1u)&3u;
-            CHECK((sm.view.cw.audio_fft_rows[row][7]>>4)>=10);
+            CHECK(sm.view.cw.audio_fft_valid==8);
+            uint8_t row=(uint8_t)(sm.view.cw.audio_fft_seq-1u)&7u;
+            /* Bin 31 (1000 Hz = FFT bin 32 -> index 31 in 0..95) */
+            CHECK((sm.view.cw.audio_fft_rows[row][15]>>4)>=10);
         }''')
     edit('tests/host/radioCoreTest.c',
          'CHECK(!sm.view.cw.samples_live && sm.view.cw.active);\n        req(RREQ_CW_TOOL,CW_RX_STOP);',
@@ -346,10 +428,10 @@ bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mas
 \t}
 #endif
 ''','')
-    edit(p,'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 11u : 0u);',
-         'return (CONFIG_MONITOR_SCAN ? 2u : 0u) + (CONFIG_CW ? 11u : 0u);')
-    edit(p,'"FT2 receive", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"',
-         '"FT2 receive", "Audio FFT", "POCSAG alpha", "POCSAG numeric"')
+    edit(p,'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 8u : 0u);',
+         'return (CONFIG_MONITOR_SCAN ? 2u : 0u) + (CONFIG_CW ? 8u : 0u);')
+    edit(p,'"SSTV Robot36", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"',
+         '"SSTV Robot36", "Audio FFT", "POCSAG alpha", "POCSAG numeric"')
     edit(p,'''if (i == 0) {
 \t\tstr_copy(it->label, sizeof it->label, TR(MSCAN_TITLE, "Frequency Scan"));''',
          '''if(i==(CONFIG_CW?2u:1u)){
@@ -387,7 +469,7 @@ bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mas
          'case RADIO_MONITOR_STOP: m->state = MC_OFF; m->spectrum_only=m->spectrum_continuous=false; break;')
     p='tests/host/uiSignalToolsTest.c'
     edit(p,'{"Audio waterfall", SCR_AUDIO_FFT},','{"Audio FFT", SCR_AUDIO_FFT},')
-    edit(p,'{"FT2 receive",10},{"Audio waterfall",7},','{"FT2 receive",10},{"Audio FFT",7},')
+    edit(p,'{"SSTV Robot36",4},{"Audio waterfall",7},','{"SSTV Robot36",4},{"Audio FFT",7},')
     edit(p,'''    // Ordinary Tools waterfall must be the same native capture path.
     sim_reset(screen,SIM_MAP_K);
     if(run("vfokey dlmode:fm")){
@@ -541,8 +623,8 @@ void gfx_clear(color_t c)
     p='core/ui/ui_menus.c'
     edit(p,'''    gfx_clear(ui_col.bg);
     int top = ui_draw_top(v, &ui_st, "Audio FFT", NULL)+2;''',
-         '''    static const color_t heat[8]={0,RGB565(0,0,24),RGB565(0,0,64),RGB565(0,38,145),
-        RGB565(0,145,170),RGB565(35,205,60),RGB565(255,200,0),RGB565(255,35,0)};
+         '''    static const color_t heat[8]={RGB565(0,0,16),RGB565(0,16,80),RGB565(0,56,168),RGB565(0,144,224),
+        RGB565(0,216,200),RGB565(96,240,64),RGB565(255,208,0),RGB565(255,40,0)};
     gfx_clear(ui_col.bg);
     gfx_reserve_colors(heat,8);
     int top = ui_draw_top(v, &ui_st, "Audio FFT", NULL)+2;''')
@@ -554,10 +636,8 @@ void gfx_clear(color_t c)
         RGB565(255,140,0), RGB565(255,65,0), RGB565(255,25,0)
     };
 ''','')
-    edit(p,'gfx_fill(x0,base-bh,x1-x0,bh,heat[q]);',
-         'gfx_fill(x0,base-bh,x1-x0,bh,heat[q>=14u?7u:(q+1u)/2u]);')
-    edit(p,'gfx_fill(x0,y0,x1-x0,y1-y0,heat[prev]);',
-         'gfx_fill(x0,y0,x1-x0,y1-y0,heat[prev>=14u?7u:(prev+1u)/2u]);')
+    edit(p,'gfx_hline(start,y0,px-start,heat[prev_c]);',
+         'gfx_hline(start,y0,px-start,heat[prev_c]);')
     p='tests/host/gfxTest.c'
     edit(p,'// Past 16 colors on the screen a color gets the nearest one already there',
          '''// Waterfall reserves its heat colors before status and text draw.
@@ -729,8 +809,8 @@ static inline bool hal_baseband_paging_ready(const hal_baseband_t *b)
          'pc_aw_aw_live_t audio_fft; paging_pa_t paging_rx; };')
     p=tree/'core/radio/radio.h'
     edits[p]='#include "radio/pc_paging_types.h"\n'+p.read_text()
-    edit('core/radio/radio.h','uint8_t audio_fft_row[32], audio_fft_seq;',
-         'uint8_t audio_fft_row[32], audio_fft_seq;\n\t\tpaging_pa_view_t paging;')
+    edit('core/radio/radio.h','uint8_t audio_fft_row[48], audio_fft_seq;',
+         'uint8_t audio_fft_row[48], audio_fft_seq;\n\t\tpaging_pa_view_t paging;')
     # Keep paging capture separate from the speaker-audio consumer.
     # Existing CW tool cancellation handles PTT, retuning and navigation.
     edit('core/radio/radio_sm.h','bool cw_capture;',
@@ -777,8 +857,8 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
     edit(p,'if (sm->cw_capture) {\n\t\tcw_receive_audio(sm, now_ms);',
          'if (sm->paging_capture) {\n\t\tpaging_receive_tick(sm, now_ms);\n\t\treturn;\n\t}\n'
          '\tif (sm->cw_capture) {\n\t\tcw_receive_audio(sm, now_ms);')
-    edit('core/radio/radio.h','CW_RX_FT4_START, CW_RX_AUDIO_FFT_START\n',
-         'CW_RX_FT4_START, CW_RX_AUDIO_FFT_START, CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC\n')
+    edit('core/radio/radio.h','CW_RX_VIS_START, CW_RX_AUDIO_FFT_START\n',
+         'CW_RX_VIS_START, CW_RX_AUDIO_FFT_START, CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC\n')
     edit('core/radio/radio_task.c','action <= CW_RX_AUDIO_FFT_START',
          'action <= CW_RX_PAGING_NUMERIC')
     edit(p,'case CW_RX_AUDIO_FFT_START:\n\tcase CW_RX_RF_START:',
@@ -816,10 +896,10 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
          '\t\t\t}\n\t\t\tsm->view.cw.data_rx = (uint8_t)control == CW_RX_DTMF_START')
     # POCSAG receive screens share the existing tool navigation and
     # stop action. Keep numeric/alpha explicit rather than guessing.
-    edit('core/ui/ui_nav.h','SCR_FT4_RX, SCR_AUDIO_FFT,',
-         'SCR_FT4_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC,')
+    edit('core/ui/ui_nav.h','SCR_VIS_RX, SCR_AUDIO_FFT,',
+         'SCR_VIS_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC,')
     p='core/ui/ui_menus.c'
-    edit(p,'static uint8_t audio_hist[24][32]', '''static void paging_alpha_enter(void)
+    edit(p,'static uint8_t audio_hist[24][48]', '''static void paging_alpha_enter(void)
 {
     radio_req_cw(CW_RX_PAGING_ALPHA,0,0);
 }
@@ -877,53 +957,18 @@ static const ui_scr_def_t paging_numeric_screen={
     .name="paging_numeric",.flags=SF_FIELD,.draw=paging_numeric_draw,
     .key=paging_numeric_key,.enter=paging_numeric_enter,.leave=data_rx_stop,
 };
-static uint8_t audio_hist[24][32]''')
-    edit(p,'(CONFIG_CW ? 8u : 0u)','(CONFIG_CW ? 10u : 0u)')
+static uint8_t audio_hist[24][48]''')
+    edit(p,'(CONFIG_CW ? 6u : 0u)','(CONFIG_CW ? 8u : 0u)')
     ui=tree/p
-    if edits[ui].count('signal_tools_count() - 7u')!=4:
+    if edits[ui].count('signal_tools_count() - 5u')!=4:
         raise RuntimeError('Paging menu offset mismatch')
-    edits[ui]=edits[ui].replace('signal_tools_count() - 7u','signal_tools_count() - 9u')
-    edit(p,'"FT4 receive", "Audio waterfall"};',
-         '"FT4 receive", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"};')
-    edit(p,'SCR_FT4_RX, SCR_AUDIO_FFT};',
-         'SCR_FT4_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};')
+    edits[ui]=edits[ui].replace('signal_tools_count() - 5u','signal_tools_count() - 7u')
+    edit(p,'"SSTV Robot36", "Audio waterfall"};',
+         '"SSTV Robot36", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"};')
+    edit(p,'SCR_VIS_RX, SCR_AUDIO_FFT};',
+         'SCR_VIS_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};')
     edit(p,'[SCR_AUDIO_FFT] = &audio_fft_screen,',
          '[SCR_AUDIO_FFT] = &audio_fft_screen,\n\t[SCR_PAGING_ALPHA] = &paging_alpha_screen,\n\t[SCR_PAGING_NUMERIC] = &paging_numeric_screen,')
-    # FT2 shares FT8/FT4's existing receiver state; keep paging mode IDs stable.
-    edit('core/radio/radio.h','CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC\n',
-         'CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC, CW_RX_FT2_START\n')
-    edit('core/radio/radio_task.c','action <= CW_RX_PAGING_NUMERIC',
-         'action <= CW_RX_FT2_START')
-    p='core/radio/radio_sm.c'
-    edit(p,'case CW_RX_PAGING_NUMERIC:\n\tcase CW_RX_RF_START:',
-         'case CW_RX_PAGING_NUMERIC:\n\tcase CW_RX_FT2_START:\n\tcase CW_RX_RF_START:')
-    edit(p,'(uint8_t)control == CW_RX_PAGING_NUMERIC ? 9 : 0;',
-         '(uint8_t)control == CW_RX_PAGING_NUMERIC ? 9 : (uint8_t)control == CW_RX_FT2_START ? 10 : 0;')
-    edit(p,'if (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6)\n'
-         '\t\t(void)pc_ft_ft_auto_start(&sm->ft_rx, sm->view.cw.data_rx == 5 ? 8u : 4u, 0, 4);',
-         'if (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6 || sm->view.cw.data_rx == 10)\n'
-         '\t\t(void)pc_ft_ft_auto_start_mode(&sm->ft_rx, sm->view.cw.data_rx == 10 ? pc_ft_FT_MODE_2 :\n'
-         '\t\t\tsm->view.cw.data_rx == 5 ? pc_ft_FT_MODE_8 : pc_ft_FT_MODE_4, 0, 4);')
-    edit(p,'case 5: case 6:\n',
-         'case 5: case 6: case 10:\n')
-    # Expose a real receive screen only, not a promise of decoded FT2 messages.
-    edit('core/ui/ui_nav.h','SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC,',
-         'SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC, SCR_FT2_RX,')
-    p='core/ui/ui_menus.c'
-    edit(p,'#undef PC_DATA_SCREEN',
-         'PC_DATA_SCREEN(ft2_rx, 10, CW_RX_FT2_START, "FT2 receive", "Experimental FT2 audio")\n'
-         '#undef PC_DATA_SCREEN')
-    edit(p,'(CONFIG_CW ? 10u : 0u)','(CONFIG_CW ? 11u : 0u)')
-    ui=tree/p
-    if edits[ui].count('signal_tools_count() - 9u')!=4:
-        raise RuntimeError('FT2 menu offset mismatch')
-    edits[ui]=edits[ui].replace('signal_tools_count() - 9u','signal_tools_count() - 10u')
-    edit(p,'"FT4 receive", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"};',
-         '"FT4 receive", "FT2 receive", "Audio waterfall", "POCSAG alpha", "POCSAG numeric"};')
-    edit(p,'SCR_FT4_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};',
-         'SCR_FT4_RX, SCR_FT2_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC};')
-    edit(p,'[SCR_PAGING_NUMERIC] = &paging_numeric_screen,',
-         '[SCR_PAGING_NUMERIC] = &paging_numeric_screen,\n\t[SCR_FT2_RX] = &ft2_rx_screen,')
     # The VFO quick-context shortcut remains, but expose the same menu from
     # the ordinary Tools list too. Append, keeping every existing row stable.
     edit('core/ui/ui_menus.c','static const ui_scr_def_t tools_screen = {',
@@ -1081,8 +1126,8 @@ static bool data_rx_key(const input_event_t *ev, uint8_t mode, uint8_t action)
          'top=data_rx_frequency(v,f,top);\n'
          '    gfx_text(f,2,top,data_rx_status(v,7,"0 - 4 kHz  Relative level"),ui_col.fg);')
     # Do not leave an old waterfall on screen after changing receive frequency.
-    edit(p,'static uint8_t audio_hist[24][32], audio_next, audio_count, audio_seq;',
-         'static uint8_t audio_hist[24][32], audio_next, audio_count, audio_seq;\n'
+    edit(p,'static uint8_t audio_hist[24][48], audio_next, audio_count, audio_seq;',
+         'static uint8_t audio_hist[24][48], audio_next, audio_count, audio_seq;\n'
          'static uint32_t audio_hz;')
     edit(p,'audio_seq = ui_view()->cw.audio_fft_seq;',
          'audio_seq = ui_view()->cw.audio_fft_seq;\n    audio_hz=ui_view()->ch.rx_hz;')
@@ -1113,15 +1158,13 @@ static bool data_rx_key(const input_event_t *ev, uint8_t mode, uint8_t action)
     p='tests/host/sim/ui_sim.c'
     edit(p,'case CW_RX_RF_START:\n\t\tview.cw.rf_envelope = command == CW_RX_RF_START;',
          '''case CW_RX_DTMF_START: case CW_RX_RTTY_START: case CW_RX_PSK_START:
-    case CW_RX_VIS_START: case CW_RX_FT8_START: case CW_RX_FT4_START:
+    case CW_RX_VIS_START:
     case CW_RX_AUDIO_FFT_START: case CW_RX_PAGING_ALPHA: case CW_RX_PAGING_NUMERIC:
-    case CW_RX_FT2_START:
     case CW_RX_RF_START:
         view.cw.data_rx = command==CW_RX_DTMF_START?1:command==CW_RX_RTTY_START?2:
             command==CW_RX_PSK_START?3:command==CW_RX_VIS_START?4:
-            command==CW_RX_FT8_START?5:command==CW_RX_FT4_START?6:
             command==CW_RX_AUDIO_FFT_START?7:command==CW_RX_PAGING_ALPHA?8:
-            command==CW_RX_PAGING_NUMERIC?9:command==CW_RX_FT2_START?10:0;
+            command==CW_RX_PAGING_NUMERIC?9:0;
         view.cw.rf_envelope = command == CW_RX_RF_START;''')
     edit(p,'case CW_RX_STOP: view.cw.refused = view.cw.active = false; break;',
          'case CW_RX_STOP: view.cw.data_rx=0; view.cw.refused = view.cw.active = false; break;')
@@ -1154,9 +1197,9 @@ static bool data_rx_key(const input_event_t *ev, uint8_t mode, uint8_t action)
 {
     static const uint8_t commands[]={
         CW_RX_DTMF_START,CW_RX_RTTY_START,CW_RX_PSK_START,CW_RX_VIS_START,
-        CW_RX_FT8_START,CW_RX_FT4_START,CW_RX_AUDIO_FFT_START,CW_RX_FT2_START
+        CW_RX_AUDIO_FFT_START
     };
-    static const uint8_t modes[]={1,2,3,4,5,6,7,10};
+    static const uint8_t modes[]={1,2,3,4,7};
     for(unsigned k=0;k<sizeof commands;++k){
         setup_codeplug();start();
         uint32_t hz=hw.rx_hz;
@@ -1195,8 +1238,8 @@ static void test_cw_rf(void)
     edit('tests/host/cwRequestTest.py','CW_SEND_CQ, CW_SEND_CALL, CW_SEND_73,\n    };',
          'CW_SEND_CQ, CW_SEND_CALL, CW_SEND_73,\n'
          '        CW_RX_DTMF_START, CW_RX_RTTY_START, CW_RX_PSK_START, CW_RX_VIS_START,\n'
-         '        CW_RX_FT8_START, CW_RX_FT4_START, CW_RX_AUDIO_FFT_START,\n'
-         '        CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC, CW_RX_FT2_START,\n    };')
+         '        CW_RX_AUDIO_FFT_START,\n'
+         '        CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC,\n    };')
     edit('docs/spec/radio-features.md','### 2.1 Dual watch',
          '''### Native signal receivers (modem-free profile)
 
@@ -1256,12 +1299,9 @@ static void pc_menu_access_test(const sim_geom_t *screen)
         {"RTTY receive", SCR_RTTY_RX},
         {"PSK31 (experimental)", SCR_PSK_RX},
         {"SSTV Robot36", SCR_VIS_RX},
-        {"FT8 receive", SCR_FT8_RX},
-        {"FT4 receive", SCR_FT4_RX},
         {"Audio waterfall", SCR_AUDIO_FFT},
         {"POCSAG alpha", SCR_PAGING_ALPHA},
         {"POCSAG numeric", SCR_PAGING_NUMERIC},
-        {"FT2 receive", SCR_FT2_RX},
 #if CONFIG_APRS_RX
         {"iMet radiosonde", SCR_APRS_SONDE},
 #endif
@@ -1286,8 +1326,7 @@ static void pc_menu_access_test(const sim_geom_t *screen)
     // ignore the new commands.
     static const struct {const char *label; uint8_t mode;} rx[] = {
         {"DTMF receive",1},{"RTTY receive",2},{"PSK31 (experimental)",3},
-        {"SSTV Robot36",4},{"FT8 receive",5},{"FT4 receive",6},
-        {"FT2 receive",10},{"Audio waterfall",7},{"POCSAG alpha",8},{"POCSAG numeric",9}
+        {"SSTV Robot36",4},{"Audio waterfall",7},{"POCSAG alpha",8},{"POCSAG numeric",9}
     };
     for(unsigned n=0;n<sizeof rx/sizeof rx[0];++n){
         sim_reset(screen,SIM_MAP_K);

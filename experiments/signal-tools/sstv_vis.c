@@ -18,17 +18,17 @@ static int vis_decision(vis_t *s, unsigned tone)
     switch(s->state) {
     case V_LEADER:
         if(tone==T_1900) { if(s->ticks<65) ++s->ticks; }
-        else if(s->ticks>=50 && (tone==T_1200 || tone==T_NONE)) { s->state=V_BREAK; s->ticks=1; s->bits=(tone==T_1200); }
+        else if(s->ticks>=35 && (tone==T_1200 || tone==T_NONE)) { s->state=V_BREAK; s->ticks=1; s->bits=(tone==T_1200); }
         else s->ticks=0;
         break;
     case V_BREAK:
         if(tone==T_1900 && s->bits) { s->state=V_SECOND; s->ticks=1; }
-        else if(tone==T_1200 && s->ticks<4) { s->bits=1; ++s->ticks; }
-        else if(++s->ticks>4) { s->state=V_LEADER; s->ticks=0; }
+        else if(tone==T_1200 && s->ticks<5) { s->bits=1; ++s->ticks; }
+        else if(++s->ticks>5) { s->state=V_LEADER; s->ticks=0; }
         break;
     case V_SECOND:
         if(tone==T_1900) { if(s->ticks<65) ++s->ticks; }
-        else if((tone==T_1200 || tone==T_NONE) && s->ticks>=50) {
+        else if((tone==T_1200 || tone==T_NONE) && s->ticks>=35) {
             s->state=V_START; s->ticks=1; s->code=s->bits=s->parity=0;
         } else { s->state=V_LEADER; s->ticks=0; }
         break;
@@ -57,10 +57,12 @@ static int vis_decision(vis_t *s, unsigned tone)
 }
 int sstv_vis_feed(vis_t *s, int16_t pcm)
 {
-    int32_t x=pcm/64;
+    /* Use /8 instead of /64 so real DM32 tap levels (~150..600 peak) retain
+     * smooth Goertzel selectivity across 1100/1200/1300/1900 Hz. */
+    int32_t x=pcm/8;
     s->energy+=(uint32_t)(x*x);
     for(unsigned k=0;k<4;++k) {
-        int32_t v=x+coeff[k]*s->a[k]/16384-s->b[k];
+        int32_t v=x+((int64_t)coeff[k]*s->a[k])/16384-s->b[k];
         s->b[k]=s->a[k]; s->a[k]=v;
     }
     if(++s->n<VIS_N) return -1;
@@ -108,6 +110,11 @@ int main(void)
 {
     for(unsigned c=0;c<128;++c) packet(c,0,12000,0,false,false);
     for(unsigned c=0;c<128;++c) for(unsigned o=0;o<40;++o) packet(c,o,10000,700,false,false);
+    /* Verify real DM32 HR_C7000 tap levels (~150..600 peak). */
+    packet(8,0,150,20,false,false);
+    packet(44,0,450,40,false,false);
+    packet(60,0,450,40,false,false);
+    packet(56,0,250,25,false,false);
     packet(8,0,12000,0,true,false); packet(44,0,12000,0,false,true);
     vis_t s={0}; found=0; send(&s,1900,16000,9000,0); send(&s,0,8000,0,500); assert(!found);
     printf("VIS self-test: 128 codes, 40 sample alignments, parity and stop rejection; state %zu bytes\n",sizeof s);

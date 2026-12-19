@@ -19,12 +19,16 @@ static int16_t sat16(int32_t n)
 {
     return n > 32767 ? 32767 : n < -32768 ? -32768 : (int16_t)n;
 }
-/* Optional triangular window for inexpensive suppression of leakage. */
+/* Optional Hann window (reusing quarter-wave sin LUT) for cleaner sidelobes. */
 void af_load(af_fft_t *f, const int16_t *pcm, bool window)
 {
     for (unsigned i=0;i<AF_N;++i) {
-        unsigned gain = i < 128u ? i : 255u-i;
-        f->re[i] = window ? (int16_t)((int32_t)pcm[i]*(int32_t)gain/127) : pcm[i];
+        if (window) {
+            int32_t w = (32767 - sin_q15(i + 64u)) >> 1; /* 0..32767 */
+            f->re[i] = (int16_t)(((int32_t)pcm[i] * w) >> 15);
+        } else {
+            f->re[i] = pcm[i];
+        }
         f->im[i] = 0;
     }
 }

@@ -18,7 +18,6 @@ TESTS = {
     'dtmf_rx': 'DTMF_SELFTEST', 'rtty_rx': 'RT_SELFTEST', 'psk31_rx': 'PSK_SELFTEST',
     'sstv_vis': 'VIS_SELFTEST', 'sstv_freq': 'SF_SELFTEST', 'sstv_robot36': 'R36_SELFTEST',
     'pocsag_bch': 'PS_SELFTEST', 'pocsag_frame': 'PS_FRAME_SELFTEST', 'pocsag_pcm': 'PC_SELFTEST',
-    'ft_tones': 'FT_SELFTEST', 'ft_bits': 'FT_BITS_SELFTEST', 'ft_frame': 'FF_SELFTEST', 'ft_energy_scale': 'FT_SCALE_SELFTEST',
 }
 
 # These TUs are tested independently: the session includes several decoders,
@@ -70,7 +69,7 @@ def main():
             elf = d/'link-smoke.elf'
             run(args.cross, *flags, '-fno-builtin', '-c', ROOT/'ck803s_smoke_runtime.c', '-o', runtime)
             # No startup or radio memory map: link validation only, never flash.
-            run(prefix+'ld', '--no-undefined', '-e', 'ft_crc77', '-Ttext', '0x10000', '-o', elf, obj, runtime)
+            run(prefix+'ld', '--no-undefined', '-e', 'af_transform', '-Ttext', '0x10000', '-o', elf, obj, runtime)
             undefined = subprocess.check_output([prefix+'nm', '-u', str(elf)], text=True).strip()
             if undefined:
                 raise SystemExit('Unresolved smoke-link symbols: '+undefined)

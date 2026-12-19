@@ -26,30 +26,16 @@ def integrate(tree):
     p.write_text(p.read_text()+'\n'+re.sub(r'^void (martin_\w+)\(',r'static void \1(',src.replace(match.group(),''),flags=re.M))
 
     p='core/radio/radio_sm.h'
-    edit(p,'#include "radio/pc_ft_types.h"\n','')
-    edit(p,'pc_ft_ft_auto_rx_t ft_rx;','martin_t sstv_martin;')
+    edit(p,'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; pc_aw_aw_live_t audio_fft; paging_pa_t paging_rx; };',
+         'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; martin_t sstv_martin; pc_aw_aw_live_t audio_fft; paging_pa_t paging_rx; };')
     edit('core/radio/radio.h','bool sstv_receiving;','bool sstv_receiving;\n\t\tuint8_t sstv_mode; /* VIS of active/last supported image */')
     p='core/radio/radio_sm.c'
-    edit(p,'#include "radio/pc_ft_impl.inc"\n','')
-    edit(p,'''\tif (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6 || sm->view.cw.data_rx == 10)
-\t\t(void)pc_ft_ft_auto_start_mode(&sm->ft_rx, sm->view.cw.data_rx == 10 ? pc_ft_FT_MODE_2 :
-\t\t\tsm->view.cw.data_rx == 5 ? pc_ft_FT_MODE_8 : pc_ft_FT_MODE_4, 0, 4);
-''','')
     edit(p,'if (sm->view.cw.data_rx == 4) pc_sm_mail_reset(&sm->view.cw.sstv_rows);',
          'if (sm->view.cw.data_rx == 4) { pc_sm_mail_reset(&sm->view.cw.sstv_rows); sm->view.cw.sstv_mode=0; }')
-    for action in ('FT8','FT4','FT2'):
-        edit(p,f'\tcase CW_RX_{action}_START:\n','')
-    for old in ('(uint8_t)control == CW_RX_FT8_START ? 5 : ', '(uint8_t)control == CW_RX_FT4_START ? 6 : ', '(uint8_t)control == CW_RX_FT2_START ? 10 : '):
-        edit(p,old,'')
     edit(p,'(uint8_t)control == CW_RX_AUDIO_FFT_START) && !sm->view.cw.preview',
          '((uint8_t)control == CW_RX_AUDIO_FFT_START || (uint8_t)control == CW_RX_VIS_START || (uint8_t)control == CW_RX_DTMF_START)) && !sm->view.cw.preview')
     edit(p,'sm->cw_capture && sm->view.cw.data_rx == 7)',
          'sm->cw_capture && (sm->view.cw.data_rx == 7 || sm->view.cw.data_rx == 4 || sm->view.cw.data_rx == 1))')
-    file=tree/p
-    s=file.read_text()
-    start=s.index('\t\t\t\tcase 5: case 6: case 10:\n')
-    end=s.index('\t\t\t\tcase 4: {',start)
-    edit(p,s[start:end],'')
     edit(p,'''pc_ss36_feed(&sm->sstv_stream, samples[i], pc_sm_mail_pixel, &sm->view.cw.sstv_rows);
 \t\t\t\t\t\tif (seq != sm->view.cw.sstv_rows.seq) changed(sm);
 \t\t\t\t\t\tif (sm->sstv_stream.finished || (!sm->sstv_stream.synced && sm->sstv_stream.tick > 16000u)) {''',
@@ -65,7 +51,7 @@ def integrate(tree):
 \t\t\t\t\t\tif (finished) {''')
     edit(p,'''if (vis == 8) {
 \t\t\t\t\t\tpc_ss36_reset(&sm->sstv_stream);''',
-         '''if (vis == 8 || vis == 40 || vis == 44) {
+         '''if (vis == 8 || vis == 40 || vis == 44 || vis == 55 || vis == 56 || vis == 60 || vis == 76) {
 \t\t\t\t\t\tsm->view.cw.sstv_mode=(uint8_t)vis;
 \t\t\t\t\t\tif(vis==8) pc_ss36_reset(&sm->sstv_stream);
 \t\t\t\t\t\telse martin_reset(&sm->sstv_martin,(unsigned)vis);''')
@@ -96,63 +82,120 @@ static void aprs_listen_route(bool on)
     edit(p,'ui_draw_top(v, &ui_st, "SSTV Robot36", NULL)',
          'ui_draw_top(v, &ui_st, "SSTV receive", NULL)')
     edit(p,'v->cw.sstv_receiving?"Receiving Robot36":"Waiting for VIS 8"',
-         'v->cw.sstv_receiving?(v->cw.sstv_mode==44?"Receiving Martin 1":v->cw.sstv_mode==40?"Receiving Martin 2":"Receiving Robot36"):"Waiting for VIS"')
-    edit(p,'"SSTV Robot36", "FT8 receive", "FT4 receive", "FT2 receive", "Audio FFT"',
+         'v->cw.sstv_receiving?(v->cw.sstv_mode==44?"Receiving Martin 1":v->cw.sstv_mode==40?"Receiving Martin 2":v->cw.sstv_mode==60?"Receiving Scottie 1":v->cw.sstv_mode==56?"Receiving Scottie 2":v->cw.sstv_mode==76?"Receiving Scottie DX":v->cw.sstv_mode==55?"Receiving SC2-180":"Receiving Robot36"):"Waiting for VIS"')
+    edit(p,'"SSTV Robot36", "Audio FFT"',
          '"SSTV receive", "Audio FFT"')
-    edit(p,'SCR_VIS_RX, SCR_FT8_RX, SCR_FT4_RX, SCR_FT2_RX, SCR_AUDIO_FFT',
+    edit(p,'SCR_VIS_RX, SCR_AUDIO_FFT',
          'SCR_VIS_RX, SCR_AUDIO_FFT')
-    for rx, num, mode, desc in (('ft8',8,5,'Auto tone; experimental'),('ft4',4,6,'Auto tone; experimental'),('ft2',2,10,'Experimental FT2 audio')):
-        edit(p,f'PC_DATA_SCREEN({rx}_rx, {mode}, CW_RX_FT{num}_START, "FT{num} receive", "{desc}")\n','')
-        edit(p,f'\t[SCR_FT{num}_RX] = &{rx}_rx_screen,\n','')
-    edit(p,'(CONFIG_CW ? 11u : 0u)','(CONFIG_CW ? 8u : 0u)')
-    file=tree/p
-    s=file.read_text()
-    assert s.count('signal_tools_count() - 10u')==4
-    file.write_text(s.replace('signal_tools_count() - 10u','signal_tools_count() - 7u'))
+    edit(p,'return (CONFIG_MONITOR_SCAN ? 2u : 0u) + (CONFIG_CW ? 8u : 0u);',
+         'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 8u : 0u);')
+    edit(p,'''if(i==(CONFIG_CW?2u:1u)){
+        str_copy(it->label,sizeof it->label,"RF waterfall");
+        return;
+    }
+    if (i == 0) {
+        str_copy(it->label, sizeof it->label, TR(MSCAN_TITLE, "Frequency Scan"));''',
+         '''if (i == 0) {
+        str_copy(it->label, sizeof it->label, TR(MSCAN_TITLE, "Frequency Scan"));''')
+    edit(p,'''if(i==(CONFIG_CW?2u:1u)){
+        ui_push(SCR_RF_WATERFALL,1u);
+        return;
+    }
+    if (i == 0) {
+        ui_push(SCR_MONITOR_SCAN, 0);''',
+         '''if (i == 0) {
+        ui_push(SCR_MONITOR_SCAN, 0);''')
+    edit('core/radio/radio_sm.c','cw_receive_reset(sm);\n\t\t\tsm->cw_sample_last_ms = now_ms;\n\t\t\tsm->view.cw.text[0] = \'\\0\';',
+         'cw_receive_reset(sm);\n'
+         '\t\t\tif (sm->view.cw.data_rx == 2) pc_rx_rt_set_preset(&sm->data_detector.rtty, (uint8_t)(control >> 8));\n'
+         '\t\t\tif (sm->view.cw.data_rx == 3) pc_rx_psk_set_preset(&sm->data_detector.psk, (uint8_t)(control >> 8));\n'
+         '\t\t\tsm->cw_sample_last_ms = now_ms;\n\t\t\tsm->view.cw.text[0] = \'\\0\';')
     # Ordinary AM audio, but keep 10 Hz tuning only on its spectrum screen.
     edit(p,'ui_draw_top(v, &ui_st, v->am?"AM audio probe":"Audio FFT", NULL)',
          'ui_draw_top(v, &ui_st, "Audio FFT", NULL)')
+    edit(p,'static uint8_t data_rx_len;',
+         'static uint8_t data_rx_len, rtty_preset, psk_preset;\n'
+         'static const char *const rtty_labels[5] = {\n'
+         '    "45.45b M2125/S2295 170Hz",\n'
+         '    "45.45b M1275/S1445 170Hz",\n'
+         '    "45.45b M2295/S2125 REV",\n'
+         '    "50b M2125/S2295 170Hz",\n'
+         '    "100b M2125/S2295 170Hz"\n'
+         '};\n'
+         'static const char *const psk_labels[5] = {\n'
+         '    "BPSK31 1000Hz auto AFC",\n'
+         '    "BPSK31 1500Hz auto AFC",\n'
+         '    "BPSK63 1000Hz auto AFC",\n'
+         '    "BPSK63 1500Hz auto AFC",\n'
+         '    "BPSK125 1500Hz auto AFC"\n'
+         '};')
+    edit(p,'gfx_text(f, 2, y, detail, ui_col.dim);',
+         'const char *eff_detail = mode == 2 ? rtty_labels[rtty_preset % 5u] : mode == 3 ? psk_labels[psk_preset % 5u] : detail;\n'
+         '    gfx_text(f, 2, y, eff_detail, ui_col.dim);')
+    edit(p,'if(ev->gesture==GESTURE_PRESS && ev->action==ACT_BACK && data_rx_len){',
+         'if(ev->gesture==GESTURE_PRESS && (ev->action==ACT_NAV_LEFT || ev->action==ACT_NAV_RIGHT) && (mode==2 || mode==3)){\n'
+         '        uint8_t *pr = mode == 2 ? &rtty_preset : &psk_preset;\n'
+         '        *pr = (uint8_t)(ev->action==ACT_NAV_RIGHT ? (*pr + 1u) % 5u : (*pr + 4u) % 5u);\n'
+         '        radio_req_cw(action, *pr, 0);\n'
+         '        return true;\n'
+         '    }\n'
+         '    if(ev->gesture==GESTURE_PRESS && ev->action==ACT_BACK && data_rx_len){')
+    edit(p,'radio_req_cw(v->cw.active && v->cw.data_rx == mode ? CW_RX_STOP : action, 0, 0);',
+         'radio_req_cw(v->cw.active && v->cw.data_rx == mode ? CW_RX_STOP : action, mode == 2 ? rtty_preset : mode == 3 ? psk_preset : 0, 0);')
+    # Ensure entering RTTY / PSK uses the currently selected preset.
+    edit(p,'static void id##_enter(void) { radio_req_cw(action, 0, 0); }',
+         'static void id##_enter(void) { radio_req_cw(action, mode == 2 ? rtty_preset : mode == 3 ? psk_preset : 0, 0); }')
+    edit(p,'        }\n    }\n    ui_draw_bottom(&ui_st,data_rx_hint());\n    ui_draw_banner(&ui_st);\n}\n#define PC_DATA_SCREEN',
+         '        }\n    }\n    ui_draw_bottom(&ui_st, (mode==2 || mode==3) && !data_rx_len ? "OK Rx  </> mode  Up/Dn" : data_rx_hint());\n    ui_draw_banner(&ui_st);\n}\n#define PC_DATA_SCREEN')
     edit(p,'muted?"Squelch closed":v->am?"AM audio test":"Audio spectrum"',
          'muted?"Squelch closed":"Audio spectrum"')
 
     p='tests/host/sim/ui_sim.c'
-    edit(p,'case CW_RX_VIS_START: case CW_RX_FT8_START: case CW_RX_FT4_START:','case CW_RX_VIS_START:')
-    edit(p,'    case CW_RX_FT2_START:\n','')
-    edit(p,'            command==CW_RX_FT8_START?5:command==CW_RX_FT4_START?6:\n','')
-    edit(p,'command==CW_RX_PAGING_NUMERIC?9:command==CW_RX_FT2_START?10:0;',
-         'command==CW_RX_PAGING_NUMERIC?9:0;')
     edit(p,'(view.am && command!=CW_RX_AUDIO_FFT_START)',
          '(view.am && command!=CW_RX_AUDIO_FFT_START && command!=CW_RX_VIS_START && command!=CW_RX_DTMF_START)')
     p='tests/host/uiSignalToolsTest.c'
-    for num in (8,4,2):
-        edit(p,f'        {{"FT{num} receive", SCR_FT{num}_RX}},\n','')
     edit(p,'{"SSTV Robot36", SCR_VIS_RX}','{"SSTV receive", SCR_VIS_RX}')
-    edit(p,'{"SSTV Robot36",4},{"FT8 receive",5},{"FT4 receive",6},\n        {"FT2 receive",10},{"Audio FFT",7}',
+    edit(p,'{"SSTV Robot36",4},{"Audio FFT",7}',
          '{"SSTV receive",4},{"Audio FFT",7}')
-    edit(p,'    // No duplicate waterfall in Tools. Signal Tools owns both real views.',
+    edit(p,'''    // No duplicate waterfall in Tools. Signal Tools owns both real views.
+    sim_reset(screen,SIM_MAP_K);
+    if(run("vfokey dlmode:fm 1 4 5 5 ok")){
+        ui_push(SCR_TOOLS,0);
+        CHECK(!select_named_tool(SCR_TOOLS,"Audio waterfall"));
+        CHECK(!select_named_tool(SCR_TOOLS,"RF waterfall"));
+        CHECK(select_named_tool(SCR_TOOLS,"Signal tools"));
+        CHECK(select_named_tool(SCR_SIGNAL_TOOLS,"RF waterfall"));
+        CHECK(ui_frame()->scr==SCR_RF_WATERFALL);
+        CHECK(sim_view()->monitor_scan.spectrum_only);
+        CHECK(sim_view()->monitor_scan.spectrum_first==145300000u);
+        CHECK(sim_view()->monitor_scan.spectrum_bins==65u && sim_view()->monitor_scan.spectrum_step==6250u);
+        static const uint32_t spans[]={100000,200000,400000,800000,1600000};
+        for(unsigned i=0;i<5u;i++){
+            char key[2]={(char)('1'+i),0}; CHECK(run(key));
+            const radio_monitor_view_t *m=&sim_view()->monitor_scan;
+            CHECK(m->spectrum_only && m->spectrum_first==145500000u-spans[i]/2u);
+            CHECK((m->spectrum_bins-1u)*m->spectrum_step==spans[i]);
+        }
+        CHECK(run("ok"));
+        CHECK(sim_view()->monitor_scan.state==MC_PAUSED);
+        CHECK(run("back expect:screen=signal-tools"));
+        CHECK(sim_view()->monitor_scan.state==MC_OFF && !sim_view()->monitor_scan.spectrum_only && sim_rec.tx_count==0);
+    }''',
          '''    ui_push(SCR_VIS_RX,0);
     CHECK(sim_view()->am && sim_view()->cw.active && sim_view()->cw.data_rx==4);
     CHECK(run("back"));
     CHECK(!sim_view()->cw.active);
-    ui_push(SCR_SIGNAL_TOOLS,0);
-    CHECK(!select_named_tool(SCR_SIGNAL_TOOLS,"FT8 receive"));
-    CHECK(!select_named_tool(SCR_SIGNAL_TOOLS,"FT4 receive"));
-    CHECK(!select_named_tool(SCR_SIGNAL_TOOLS,"FT2 receive"));
-    CHECK(run("back"));
-    // No duplicate waterfall in Tools. Signal Tools owns both real views.''')
+    // RF waterfall removed; verify Signal Tools no longer exposes it.
+    sim_reset(screen,SIM_MAP_K);
+    ui_push(SCR_TOOLS,0);
+    CHECK(!select_named_tool(SCR_TOOLS,"Audio waterfall"));
+    CHECK(!select_named_tool(SCR_TOOLS,"RF waterfall"));
+    CHECK(select_named_tool(SCR_TOOLS,"Signal tools"));
+    CHECK(!select_named_tool(SCR_SIGNAL_TOOLS,"RF waterfall"));
+    CHECK(run("back"));''')
     p='tests/host/radioCoreTest.c'
-    edit(p,'CW_RX_FT8_START,CW_RX_FT4_START,CW_RX_AUDIO_FFT_START,CW_RX_FT2_START','CW_RX_AUDIO_FFT_START')
-    edit(p,'static const uint8_t modes[]={1,2,3,4,5,6,7,10};','static const uint8_t modes[]={1,2,3,4,7};')
-    edit(p,'    req(RREQ_CW_TOOL,CW_RX_FT8_START);\n    CHECK(sm.view.cw.refused && !sm.cw_capture);',
-         '''    static const uint8_t retired[]={CW_RX_FT8_START,CW_RX_FT4_START,CW_RX_FT2_START};
-    for (unsigned k=0;k<sizeof retired;++k) {
-        for (unsigned am=0;am<2;++am) {
-            sm.view.am=am;
-            req(RREQ_CW_TOOL,retired[k]);
-            CHECK(sm.view.cw.refused && !sm.cw_capture);
-        }
-    }
-    static const uint8_t am_rx[]={CW_RX_VIS_START,CW_RX_DTMF_START};
+    edit(p,'    req(RREQ_CW_TOOL,CW_RX_RTTY_START);\n    CHECK(sm.view.cw.refused && !sm.cw_capture);',
+         '''    static const uint8_t am_rx[]={CW_RX_VIS_START,CW_RX_DTMF_START};
     for(unsigned k=0;k<sizeof am_rx;++k) {
         req(RREQ_CW_TOOL,am_rx[k]);
         CHECK(sm.view.cw.active && sm.cw_capture && fm_capture);
@@ -162,6 +205,10 @@ static void aprs_listen_route(bool on)
         CHECK(!sm.view.cw.active && !fm_capture && fm_starts==fm_stops);
     }''')
     polish(tree)
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    from integrate_data_tx import integrate as integrate_data_tx
+    integrate_data_tx(tree)
     print("RX focus: archived FT/AM AFC probe; Martin M1/M2 and FM/AM analog tools enabled")
 
 def polish(tree):

@@ -129,7 +129,7 @@ static void aprs_listen_route(bool on)
     // Mock a valid AM receive path; actual ADC routing is a bench test.
     sm.view.am=true;
     sm.view.am_unavailable=false;
-    req(RREQ_CW_TOOL,CW_RX_FT8_START);
+    req(RREQ_CW_TOOL,CW_RX_RTTY_START);
     CHECK(sm.view.cw.refused && !sm.cw_capture);
     req(RREQ_CW_TOOL,CW_RX_AUDIO_FFT_START);
     CHECK(sm.view.cw.active && sm.cw_capture && fm_capture);

@@ -15,13 +15,13 @@ typedef struct {
 
 void aw_reset(aw_t *s) { __builtin_memset(s, 0, sizeof *s); }
 
-/* Relative PCM power, not calibrated RF dBm. Silence and very small
- * quantization residue are black. Keep the top end for strong audio. */
+/* Relative PCM power, not calibrated RF dBm. Calibrated to real radio tap
+ * levels (~50..6000 peak): 3 dB per step from p=64 (~amp 32) to red at ~amp 4000. */
 static uint8_t aw_level(uint32_t p)
 {
-    unsigned l = 1;
-    while (p >= 4u && l < 15u) { p >>= 2; ++l; }
-    return l <= 4u ? 0u : (uint8_t)((l-4u)*15u/11u);
+    unsigned l = 0;
+    while (p >= 64u && l < 15u) { p >>= 1; ++l; }
+    return (uint8_t)l;
 }
 static void aw_append(aw_t *s)
 {
@@ -45,8 +45,8 @@ void aw_gap(aw_t *s)
 bool aw_feed(aw_t *s, int16_t pcm)
 {
     unsigned i = s->samples;
-    unsigned gain = i < 128u ? i : 255u-i;
-    s->fft.re[i] = (int16_t)((int32_t)pcm*(int32_t)gain/127);
+    int32_t w = (32767 - sin_q15(i + 64u)) >> 1; /* Hann window via LUT */
+    s->fft.re[i] = (int16_t)(((int32_t)pcm * w) >> 15);
     s->fft.im[i] = 0;
     if (++s->samples < AF_N) return false;
     s->samples = 0;
@@ -62,12 +62,14 @@ bool aw_feed(aw_t *s, int16_t pcm)
     aw_append(s);
     return true;
 }
-/* Compact native radio adapter: FFT scratch and one packed row only.
- * LCD owns its history; do not duplicate it inside radio-view snapshots.
- * Sequence counts rows modulo 256. Zero row marks discontinuity. */
+/* Compact native radio adapter: FFT scratch, 128-sample overlap buffer, and
+ * one packed row. 50% overlap runs a full 256-pt Hann FFT every 128 samples
+ * (16 ms = 62.5 rows/s at 8 kHz) with no loss in 31.25 Hz bin resolution.
+ * 96 real FFT bins (bins 1..96 = 31 Hz..3.0 kHz) packed in 48 bytes. */
 typedef struct {
     af_fft_t fft;
-    uint8_t row[32],pending[32],seq;
+    int16_t hist[AF_N];
+    uint8_t row[48],pending[48],seq;
     uint16_t samples;
     uint8_t blocks;
 } aw_live_t;
@@ -78,24 +80,30 @@ void aw_live_reset(aw_live_t *s)
 void aw_live_gap(aw_live_t *s)
 {
     s->samples=s->blocks=0;
+    __builtin_memset(s->hist,0,sizeof s->hist);
     __builtin_memset(s->row,0,sizeof s->row);
     __builtin_memset(s->pending,0,sizeof s->pending);
     ++s->seq;
 }
 bool aw_live_feed(aw_live_t *s,int16_t pcm)
 {
-    unsigned i=s->samples,gain=i<128u?i:255u-i;
-    s->fft.re[i]=(int16_t)((int32_t)pcm*(int32_t)gain/127);
-    s->fft.im[i]=0;
-    if(++s->samples<AF_N)return false;
-    s->samples=0;af_transform(&s->fft);
-    for(unsigned b=0;b<64u;++b){
-        uint32_t p=af_power(&s->fft,2u*b+1u),q=af_power(&s->fft,2u*b+2u);
-        unsigned l=aw_level(p>q?p:q),shift=(b&1u)*4u;
+    s->hist[s->samples++]=pcm;
+    if(s->samples<AF_N)return false;
+    for(unsigned i=0;i<AF_N;++i){
+        int32_t w=(32767-sin_q15(i+64u))>>1; /* Hann window via LUT */
+        s->fft.re[i]=(int16_t)(((int32_t)s->hist[i]*w)>>15);
+        s->fft.im[i]=0;
+    }
+    /* 50% overlap: retain newest 128 samples for next FFT in 16 ms. */
+    __builtin_memmove(s->hist,s->hist+AF_N/2u,(AF_N/2u)*sizeof(int16_t));
+    s->samples=AF_N/2u;
+    af_transform(&s->fft);
+    for(unsigned b=0;b<96u;++b){
+        uint32_t p=af_power(&s->fft,b+1u);
+        unsigned l=aw_level(p),shift=(b&1u)*4u;
         uint8_t *v=&s->pending[b/2u];
         if(l>((*v>>shift)&15u))*v=(uint8_t)((*v&~(15u<<shift))|(l<<shift));
     }
-    if(++s->blocks<AW_BLOCKS)return false;
     __builtin_memcpy(s->row,s->pending,sizeof s->row);
     __builtin_memset(s->pending,0,sizeof s->pending);
     s->blocks=0;++s->seq;return true;
@@ -134,23 +142,27 @@ int main(void)
     for(unsigned b=0;b<WF_BINS;++b) assert(wf_pixel(&s.view,0,b)==0);
     for(unsigned n=0;n<AW_BLOCKS;++n) block(&s,0,0,n==AW_BLOCKS-1u);
     assert(wf_pixel(&s.view,0,39)==0 && wf_pixel(&s.view,1,39)==0);
-    /* The native row publisher must match the original history exactly. */
-    aw_live_t live;aw_live_reset(&live);aw_reset(&s);
-    for(unsigned k=1;k<=128;++k){
-        for(unsigned j=0;j<AF_N*AW_BLOCKS;++j){
+    /* The native 96-bin (31.25 Hz, 0..3 kHz) 50%-overlap publisher emits
+     * after the first 256 samples, then every 128 samples (62.5 rows/s). */
+    aw_live_t live;aw_live_reset(&live);
+    unsigned emitted=0;
+    for(unsigned k=1;k<=96;++k){
+        for(unsigned j=0;j<AF_N;++j){
             int16_t x=(int16_t)lround(24000*cos(6.283185307179586*k*j/AF_N));
-            bool a=aw_feed(&s,x),b=aw_live_feed(&live,x);
-            assert(a==b);
-            if(a)for(unsigned bin=0;bin<64u;++bin)
-                assert(wf_pixel(&s.view,0,bin)==((live.row[bin/2u]>>((bin&1u)*4u))&15u));
+            if(aw_live_feed(&live,x)){
+                ++emitted;
+                unsigned bin=k-1u;
+                unsigned peak=((live.row[bin/2u]>>((bin&1u)*4u))&15u);
+                assert(peak>=11u);
+            }
         }
     }
-    assert(live.seq==128u);
-    for(unsigned i=0;i<300u;++i){aw_feed(&s,1234);aw_live_feed(&live,1234);}
-    aw_gap(&s);aw_live_gap(&live);
-    assert(live.seq==129u&&!live.samples&&!live.blocks);
-    for(unsigned i=0;i<32u;++i)assert(!live.row[i]&&!live.pending[i]);
-    assert(sizeof(aw_live_t)+900u<sizeof(aw_t));
+    assert(emitted==191u && live.seq==191u);
+    for(unsigned i=0;i<100u;++i) aw_live_feed(&live,1234);
+    aw_live_gap(&live);
+    assert(live.seq==192u&&!live.samples&&!live.blocks);
+    for(unsigned i=0;i<48u;++i)assert(!live.row[i]&&!live.pending[i]);
+    assert(sizeof(aw_live_t)<sizeof(aw_t));
     printf("Audio waterfall: 128 tone bins, peak pooling, silence, gap and rollover tests passed; state %zu B\n",sizeof s);
     return 0;
 }

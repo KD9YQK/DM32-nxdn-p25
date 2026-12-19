@@ -37,8 +37,8 @@ def integrate(tree):
     # Add further tested decoders in the same capture task and workspace.
     # Prefix private identifiers to avoid collisions in radio_sm.c.
     for name, typ, macro, words in (
-        ('rtty_rx', 'rt_t', 'RT_SELFTEST', ('RT_N','RT_HOP','RT_BIT','letters','figures','rt_power','rt_tone','rt_feed','rt_t')),
-        ('psk31_rx', 'psk_t', 'PSK_SELFTEST', ('osc','vc','bit_feed','psk31_feed','psk_t')),
+        ('rtty_rx', 'rt_t', 'RT_SELFTEST', ('RT_N','RT_HOP','RT_BIT','letters','figures','rt_power','rt_tone','rt_set_preset','rt_feed','rt_t')),
+        ('psk31_rx', 'psk_t', 'PSK_SELFTEST', ('osc','vc','bit_feed','psk_set_preset','psk31_feed','psk_t')),
         ('sstv_vis', 'vis_t', 'VIS_SELFTEST', ('VIS_N','T_NONE','T_1100','T_1200','T_1300','T_1900','V_LEADER','V_BREAK','V_SECOND','V_START','V_DATA','coeff','vis_decision','sstv_vis_feed','vis_t')),
     ):
         extra = (ROOT/'experiments/signal-tools'/f'{name}.c').read_text().split('#ifdef '+macro)[0]
@@ -153,8 +153,8 @@ static const ui_scr_def_t id##_screen = { \\
     .key = id##_key, .enter = id##_enter, .leave = data_rx_stop, \\
 };
 PC_DATA_SCREEN(dtmf_rx, 1, CW_RX_DTMF_START, "DTMF receive", "16 symbols")
-PC_DATA_SCREEN(rtty_rx, 2, CW_RX_RTTY_START, "RTTY receive", "45.45 baud 2125/2295 Hz")
-PC_DATA_SCREEN(psk_rx, 3, CW_RX_PSK_START, "PSK31 experimental", "1 kHz fixed; timing limited")
+PC_DATA_SCREEN(rtty_rx, 2, CW_RX_RTTY_START, "RTTY receive", "45.45b M2125/S2295 170Hz")
+PC_DATA_SCREEN(psk_rx, 3, CW_RX_PSK_START, "PSK receive", "BPSK31 1000Hz auto AFC")
 PC_DATA_SCREEN(vis_rx, 4, CW_RX_VIS_START, "SSTV VIS receive", "Mode header only")
 #undef PC_DATA_SCREEN
 #endif
@@ -178,90 +178,11 @@ static uint16_t signal_tools_count(void)''')
          '[SCR_MORSE] = &morse_screen,\n\t[SCR_DTMF_RX] = &dtmf_rx_screen,\n\t[SCR_RTTY_RX] = &rtty_rx_screen,\n\t[SCR_PSK_RX] = &psk_rx_screen,\n\t[SCR_VIS_RX] = &vis_rx_screen,')
     from integrate_sstv_image import integrate_sstv_image
     integrate_sstv_image(tree, files)
-    # Generate private FT source, not yet connected to the radio task.
-    ft_impl = []
-    for name in ('ft_bits','ft_tones','ft_energy_scale','ft_frame'):
-        src = (ROOT/'experiments/signal-tools'/f'{name}.c').read_text()
-        src = re.split(r'^#ifdef [A-Z0-9_]*SELFTEST', src, maxsplit=1, flags=re.M)[0]
-        src = re.sub(r'^#include "[^"]+"\s*$', '', src, flags=re.M)
-        ft_impl.append(src)
-    joined = '\n'.join(ft_impl)
-    names = set(re.findall(r'^(?:static\s+)?(?:bool|void|unsigned|int|int32_t|uint32_t|ft_msg_kind|ff_result)\s+(\w+)\s*\(', joined, re.M))
-    names.update(re.findall(r'\b(?:ft_\w+_t|ft_msg_kind|ff_result|FT_[A-Z0-9_]+|FF_[A-Z0-9_]+)\b', joined))
-    names.update(re.findall(r'^static const uint8_t (\w+)\[', joined, re.M))
-    name_rx = re.compile(r'\b(?:'+'|'.join(sorted(names))+r')\b')
-    joined = name_rx.sub(lambda m: 'pc_ft_'+m.group(), joined)
-    type_rx = re.compile(r'^typedef (?:struct|enum)\s*\{[^}]*\}\s+\w+;', re.M)
-    ft_types = [m.group() for m in type_rx.finditer(joined)]
-    required = ('pc_ft_ft_phase_rx_t','pc_ft_ft_frame_t','pc_ft_ft_bank_t','pc_ft_ft_auto_rx_t')
-    if not all(any(t.endswith(n+';') for t in ft_types) for n in required):
-        raise RuntimeError('FT generated type extraction failed')
-    macros = '\n'.join(re.findall(r'^#define pc_ft_.*$', joined, re.M))
-    files[tree/'core/radio/pc_ft_types.h'] = (
-        '#ifndef PC_FT_TYPES_H\n#define PC_FT_TYPES_H\n#include <stdint.h>\n#include <stdbool.h>\n'
-        +macros+'\n'+'\n'.join(ft_types)+'\n#endif\n')
-    files[tree/'core/radio/pc_ft_impl.inc'] = (
-        '#include "radio/pc_ft_types.h"\n'+type_rx.sub('',joined))
-    # Native FT8/FT4 uses the same mutually exclusive FM capture session.
-    # Automatic dominant-tone frequency and symbol timing acquisition.
-    # Compile-time check the shared state without enabling menu entry yet.
-    edit('core/radio/radio_sm.h',
-         'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; };',
-         'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; pc_ft_ft_auto_rx_t ft_rx; };')
-    p = tree/'core/radio/radio_sm.h'
-    files[p] = '#include "radio/pc_ft_types.h"\n' + files[p]
-    edit('core/radio/radio_sm.c', '#include "radio/pc_sstv_radio.inc"',
-         '#include "radio/pc_sstv_radio.inc"\n#include "radio/pc_ft_impl.inc"')
-    edit('core/radio/radio_sm.c',
-         'if (sm->view.cw.data_rx == 4) pc_sm_mail_reset(&sm->view.cw.sstv_rows);',
-         'if (sm->view.cw.data_rx == 4) pc_sm_mail_reset(&sm->view.cw.sstv_rows);\n'
-         '\tif (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6)\n'
-         '\t\t(void)pc_ft_ft_auto_start(&sm->ft_rx, sm->view.cw.data_rx == 5 ? 8u : 4u, 0, 4);')
-    edit('core/radio/radio_sm.c',
-         '\t\t\t\tcase 3: d = pc_rx_psk31_feed(&sm->data_detector.psk, samples[i]); break;',
-         '\t\t\t\tcase 3: d = pc_rx_psk31_feed(&sm->data_detector.psk, samples[i]); break;\n'
-         '\t\t\t\tcase 5: case 6:\n'
-         '\t\t\t\t\tif (pc_ft_ft_auto_feed(&sm->ft_rx, samples[i]) == pc_ft_FF_READY) {\n'
-         '\t\t\t\t\t\tchar msg[25];\n'
-         '\t\t\t\t\t\tif (pc_ft_ft_adaptive_message(&sm->ft_rx.rx.frame, msg, 12) != pc_ft_FT_MSG_INVALID) {\n'
-         '\t\t\t\t\t\t\tfor (unsigned j = 0; j < sizeof msg && msg[j]; ++j) cw_receive_char(sm, msg[j]);\n'
-         '\t\t\t\t\t\t\tcw_receive_char(sm, 32);\n'
-         '\t\t\t\t\t\t}\n'
-         '\t\t\t\t\t}\n'
-         '\t\t\t\t\tbreak;')
-    # Enable the native receive-only menu actions after decoder integration.
-    edit('core/radio/radio.h',
-         'CW_RX_PSK_START, CW_RX_VIS_START\n',
-         'CW_RX_PSK_START, CW_RX_VIS_START, CW_RX_FT8_START, CW_RX_FT4_START\n')
-    edit('core/radio/radio_task.c', 'action <= CW_RX_VIS_START',
-         'action <= CW_RX_FT4_START')
-    edit('core/radio/radio_sm.c', 'case CW_RX_VIS_START:\n\tcase CW_RX_RF_START:',
-         'case CW_RX_VIS_START:\n\tcase CW_RX_FT8_START:\n\tcase CW_RX_FT4_START:\n\tcase CW_RX_RF_START:')
-    edit('core/radio/radio_sm.c', '(uint8_t)control == CW_RX_VIS_START ? 4 : 0;',
-         '(uint8_t)control == CW_RX_VIS_START ? 4 : (uint8_t)control == CW_RX_FT8_START ? 5 : (uint8_t)control == CW_RX_FT4_START ? 6 : 0;')
-    edit('core/ui/ui_nav.h', 'SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX,',
-         'SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX, SCR_FT8_RX, SCR_FT4_RX,')
-    edit('core/ui/ui_menus.c', '#undef PC_DATA_SCREEN',
-         'PC_DATA_SCREEN(ft8_rx, 5, CW_RX_FT8_START, "FT8 receive", "Auto tone; experimental")\n'
-         'PC_DATA_SCREEN(ft4_rx, 6, CW_RX_FT4_START, "FT4 receive", "Auto tone; experimental")\n'
-         '#undef PC_DATA_SCREEN')
-    edit('core/ui/ui_menus.c', 'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 5u : 0u);',
-         'return (CONFIG_MONITOR_SCAN ? 1u : 0u) + (CONFIG_CW ? 7u : 0u);')
-    p=tree/'core/ui/ui_menus.c'
-    if files[p].count('signal_tools_count() - 4u') != 4:
-        raise RuntimeError('FT menu offset anchor mismatch')
-    files[p]=files[p].replace('signal_tools_count() - 4u','signal_tools_count() - 6u')
-    edit('core/ui/ui_menus.c', '"SSTV Robot36"};',
-         '"SSTV Robot36", "FT8 receive", "FT4 receive"};')
-    edit('core/ui/ui_menus.c', 'SCR_PSK_RX, SCR_VIS_RX};',
-         'SCR_PSK_RX, SCR_VIS_RX, SCR_FT8_RX, SCR_FT4_RX};')
-    edit('core/ui/ui_menus.c', '[SCR_VIS_RX] = &vis_rx_screen,',
-         '[SCR_VIS_RX] = &vis_rx_screen,\n\t[SCR_FT8_RX] = &ft8_rx_screen,\n\t[SCR_FT4_RX] = &ft4_rx_screen,')
     # Native audio FFT publisher: only a packed row is copied to radio view.
     fft = (ROOT/'experiments/signal-tools/audio_fft.c').read_text().split('#ifdef AF_SELFTEST')[0]
     aw = (ROOT/'experiments/signal-tools/audio_waterfall.c').read_text().split('#ifdef AW_SELFTEST')[0]
     level = aw[aw.index('static uint8_t aw_level'):aw.index('static void aw_append')]
-    live = aw[aw.index('typedef struct {\n    af_fft_t fft;\n    uint8_t row'): ]
+    live = aw[aw.index('typedef struct {\n    af_fft_t fft;\n    int16_t hist'): ]
     src = fft+'\n#define AW_BLOCKS 2u\n'+level+live
     words = ('AF_N AW_BLOCKS af_fft_t af_sin sin_q15 sat16 af_load af_transform af_power '
              'aw_level aw_live_t aw_live_reset aw_live_gap aw_live_feed').split()
@@ -276,41 +197,41 @@ static uint16_t signal_tools_count(void)''')
         '#include "radio/pc_aw_types.h"\n'+types_rx.sub('',src))
     p=tree/'core/radio/radio_sm.h'
     files[p]='#include "radio/pc_aw_types.h"\n'+files[p]
-    edit('core/radio/radio_sm.h','pc_ft_ft_auto_rx_t ft_rx; };',
-         'pc_ft_ft_auto_rx_t ft_rx; pc_aw_aw_live_t audio_fft; };')
+    edit('core/radio/radio_sm.h','union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; };',
+         'union { pc_data_rx_t data_detector; pc_ss36_t sstv_stream; pc_aw_aw_live_t audio_fft; };')
     edit('core/radio/radio.h','bool sstv_receiving;',
-         'bool sstv_receiving;\n\t\tuint8_t audio_fft_row[32], audio_fft_seq;')
-    edit('core/radio/radio_sm.c','#include "radio/pc_ft_impl.inc"',
-         '#include "radio/pc_ft_impl.inc"\n#include "radio/pc_aw_impl.inc"')
-    edit('core/radio/radio_sm.c','if (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6)',
-         'if (sm->view.cw.data_rx == 7) {\n'
+         'bool sstv_receiving;\n\t\tuint8_t audio_fft_row[48], audio_fft_seq;')
+    edit('core/radio/radio_sm.c','#include "radio/pc_sstv_radio.inc"',
+         '#include "radio/pc_sstv_radio.inc"\n#include "radio/pc_aw_impl.inc"')
+    edit('core/radio/radio_sm.c','if (sm->view.cw.data_rx == 4) pc_sm_mail_reset(&sm->view.cw.sstv_rows);',
+         'if (sm->view.cw.data_rx == 4) pc_sm_mail_reset(&sm->view.cw.sstv_rows);\n'
+         '\tif (sm->view.cw.data_rx == 7) {\n'
          '\t\tpc_aw_aw_live_reset(&sm->audio_fft);\n'
          '\t\tmemset(sm->view.cw.audio_fft_row, 0, sizeof sm->view.cw.audio_fft_row);\n'
-         '\t\t++sm->view.cw.audio_fft_seq;\n\t}\n'
-         '\tif (sm->view.cw.data_rx == 5 || sm->view.cw.data_rx == 6)')
-    edit('core/radio/radio_sm.c','\t\t\t\tcase 5: case 6:',
+         '\t\t++sm->view.cw.audio_fft_seq;\n\t}')
+    edit('core/radio/radio_sm.c','\t\t\t\tcase 4: {',
          '\t\t\t\tcase 7:\n'
          '\t\t\t\t\tif (pc_aw_aw_live_feed(&sm->audio_fft, samples[i])) {\n'
-         '\t\t\t\t\t\tmemcpy(sm->view.cw.audio_fft_row, sm->audio_fft.row, 32);\n'
+         '\t\t\t\t\t\tmemcpy(sm->view.cw.audio_fft_row, sm->audio_fft.row, 48);\n'
          '\t\t\t\t\t\t++sm->view.cw.audio_fft_seq;\n'
          '\t\t\t\t\t\tchanged(sm);\n'
          '\t\t\t\t\t}\n'
          '\t\t\t\t\tbreak;\n'
-         '\t\t\t\tcase 5: case 6:')
+         '\t\t\t\tcase 4: {')
     # Activate the audio FFT application. History belongs to the UI.
-    edit('core/radio/radio.h','CW_RX_FT8_START, CW_RX_FT4_START\n',
-         'CW_RX_FT8_START, CW_RX_FT4_START, CW_RX_AUDIO_FFT_START\n')
-    edit('core/radio/radio_task.c','action <= CW_RX_FT4_START',
+    edit('core/radio/radio.h','CW_RX_PSK_START, CW_RX_VIS_START\n',
+         'CW_RX_PSK_START, CW_RX_VIS_START, CW_RX_AUDIO_FFT_START\n')
+    edit('core/radio/radio_task.c','action <= CW_RX_VIS_START',
          'action <= CW_RX_AUDIO_FFT_START')
-    edit('core/radio/radio_sm.c','case CW_RX_FT4_START:\n\tcase CW_RX_RF_START:',
-         'case CW_RX_FT4_START:\n\tcase CW_RX_AUDIO_FFT_START:\n\tcase CW_RX_RF_START:')
-    edit('core/radio/radio_sm.c','(uint8_t)control == CW_RX_FT4_START ? 6 : 0;',
-         '(uint8_t)control == CW_RX_FT4_START ? 6 : (uint8_t)control == CW_RX_AUDIO_FFT_START ? 7 : 0;')
-    edit('core/ui/ui_nav.h','SCR_FT8_RX, SCR_FT4_RX,',
-         'SCR_FT8_RX, SCR_FT4_RX, SCR_AUDIO_FFT,')
+    edit('core/radio/radio_sm.c','case CW_RX_VIS_START:\n\tcase CW_RX_RF_START:',
+         'case CW_RX_VIS_START:\n\tcase CW_RX_AUDIO_FFT_START:\n\tcase CW_RX_RF_START:')
+    edit('core/radio/radio_sm.c','(uint8_t)control == CW_RX_VIS_START ? 4 : 0;',
+         '(uint8_t)control == CW_RX_VIS_START ? 4 : (uint8_t)control == CW_RX_AUDIO_FFT_START ? 7 : 0;')
+    edit('core/ui/ui_nav.h','SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX,',
+         'SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX, SCR_AUDIO_FFT,')
     edit('core/ui/ui_menus.c','#undef PC_DATA_SCREEN',
          '''#undef PC_DATA_SCREEN
-static uint8_t audio_hist[24][32], audio_next, audio_count, audio_seq;
+static uint8_t audio_hist[24][48], audio_next, audio_count, audio_seq;
 static void audio_fft_enter(void)
 {
     memset(audio_hist, 0, sizeof audio_hist);
@@ -331,7 +252,7 @@ static void audio_fft_draw(void)
             /* The view publishes only the newest FFT row. Never insert
              * artificial zero rows for intermediate unpublished frames.
              * Scroll once per observed snapshot, preserving real samples. */
-            memcpy(audio_hist[audio_next], v->cw.audio_fft_row, 32);
+            memcpy(audio_hist[audio_next], v->cw.audio_fft_row, 48);
             audio_next = (uint8_t)((audio_next+1u)%24u);
             if (audio_count<24u) ++audio_count;
             audio_seq = v->cw.audio_fft_seq;
@@ -371,18 +292,18 @@ static const ui_scr_def_t audio_fft_screen={
     .name="audio_fft", .flags=SF_FIELD, .draw=audio_fft_draw,
     .key=audio_fft_key, .enter=audio_fft_enter, .leave=data_rx_stop,
 };''')
-    edit('core/ui/ui_menus.c','(CONFIG_CW ? 7u : 0u)',
-         '(CONFIG_CW ? 8u : 0u)')
+    edit('core/ui/ui_menus.c','(CONFIG_CW ? 5u : 0u)',
+         '(CONFIG_CW ? 6u : 0u)')
     p=tree/'core/ui/ui_menus.c'
-    if files[p].count('signal_tools_count() - 6u')!=4:
+    if files[p].count('signal_tools_count() - 4u')!=4:
         raise RuntimeError('Audio FFT menu offset mismatch')
-    files[p]=files[p].replace('signal_tools_count() - 6u','signal_tools_count() - 7u')
-    edit('core/ui/ui_menus.c','"FT8 receive", "FT4 receive"};',
-         '"FT8 receive", "FT4 receive", "Audio waterfall"};')
-    edit('core/ui/ui_menus.c','SCR_FT8_RX, SCR_FT4_RX};',
-         'SCR_FT8_RX, SCR_FT4_RX, SCR_AUDIO_FFT};')
-    edit('core/ui/ui_menus.c','[SCR_FT4_RX] = &ft4_rx_screen,',
-         '[SCR_FT4_RX] = &ft4_rx_screen,\n\t[SCR_AUDIO_FFT] = &audio_fft_screen,')
+    files[p]=files[p].replace('signal_tools_count() - 4u','signal_tools_count() - 5u')
+    edit('core/ui/ui_menus.c','"SSTV Robot36"};',
+         '"SSTV Robot36", "Audio waterfall"};')
+    edit('core/ui/ui_menus.c','SCR_PSK_RX, SCR_VIS_RX};',
+         'SCR_PSK_RX, SCR_VIS_RX, SCR_AUDIO_FFT};')
+    edit('core/ui/ui_menus.c','[SCR_VIS_RX] = &vis_rx_screen,',
+         '[SCR_VIS_RX] = &vis_rx_screen,\n\t[SCR_AUDIO_FFT] = &audio_fft_screen,')
     for p, content in files.items():
         p.write_text(content)
     print('Modem-free: DTMF/RTTY/PSK31/SSTV VIS share existing FM audio session')
