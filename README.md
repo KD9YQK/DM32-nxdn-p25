@@ -54,6 +54,15 @@ Se probó con audio de discriminador a 8 kHz y ecos simulados. La entrada del m�
 
 En la imagen experimental `-p25p2`, el receptor de voz TDMA también puede sincronizarse desde cualquiera de las dos cabeceras de una pareja fuerte. Sigue verificando la ranura, el grupo y el estado de cifrado antes de abrir el audio.
 
+Si el receptor no sincroniza, consulta [cómo comparar el canal de control con el VFO](docs/p25-phase2.md#when-a-control-channel-does-not-lock).
+
+## Corregir el nombre de un contacto
+
+En **Contactos**, selecciona el contacto, pulsa **#** y elige **Renombrar**.
+Corrige el nombre y confirma con **OK**. Se conserva el número de contacto,
+el ID, el tipo y la ranura. Las listas RX siguen apuntando al mismo registro.
+Para borrar contactos o cambiar la composición de una lista RX, usa el CPS.
+
 ## Modos digitales
 
 | Modo | Disponible en la compilación oficial |

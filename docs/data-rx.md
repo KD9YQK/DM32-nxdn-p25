@@ -20,6 +20,14 @@ They do not follow a trunked system in the background.
 | VDL2 (beta) | A VDL Mode 2 channel, for example 136.975 MHz where in use | Four source address bytes in wire order as hex, followed by a printable preview of the AVLC information field. |
 | POCSAG | Analog FM, preferably 25 kHz and no tone | Capcode, function A–D, bit rate and page. The receiver tries 512, 1200 and 2400 bit/s in either polarity. |
 
+## Filter POCSAG by RIC
+
+Highlight **POCSAG** before starting reception. Type one capcode (0–2097151,
+up to seven digits) and press OK. Only matching pages update the display.
+Back removes one digit. Clear all digits to receive every address again.
+The setting lasts until power-off and does not change the codeplug.
+It is a display filter with no audible alert.
+
 ## Scope and limitations
 
 - Bench status is synthetic PCM and host simulation. Reception, gain, the

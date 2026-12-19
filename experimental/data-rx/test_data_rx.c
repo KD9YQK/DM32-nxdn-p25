@@ -34,9 +34,11 @@ static unsigned codeword(unsigned w)
 	return (data | r) + __builtin_parity(data | r);
 }
 
+static uint32_t filter;
 static void page(unsigned rate, int sign, unsigned offset, bool numeric, unsigned flip)
 {
 	start(DATA_POCSAG);
+	rx.d.page.ric_plus_one = filter;
 	for (unsigned i = 0; i < 576; ++i) bit(i);
 	msb(0x7cd215d8);
 	for (unsigned i = 0; i < 4; ++i) msb(0x7a89c197);
@@ -57,7 +59,7 @@ static void page(unsigned rate, int sign, unsigned offset, bool numeric, unsigne
 	msb(0x7a89c197);
 	for (unsigned k = offset; k / 8000 < size; k += rate)
 		sample(sign * (stream[k / 8000] ? 8000 : -8000) + 920);
-	if (flip == 7) {
+	if (flip == 7 || (filter && filter != 98763)) {
 		assert(!rx.last.sequence);
 		return;
 	}
@@ -222,6 +224,14 @@ int main(void)
 				for (int i = 0; i < 2; ++i)
 					page(rates[j],sign,k,i,0x40010);
 	page(1200,1,0,false,7);
+	for (unsigned j = 0; j < 3; ++j) {
+		filter = 98763;
+		page(rates[j], 1, 0, false, 0);
+		filter = 98762;
+		page(rates[j], -1, 0, true, 0);
+		filter = 1;
+		page(rates[j], 1, 0, false, 0);
+	}
 	puts("POCSAG OK");
 	int hits = 0;
 	for (int i = 0; i < 6; ++i)

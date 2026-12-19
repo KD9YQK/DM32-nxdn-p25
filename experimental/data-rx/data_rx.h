@@ -68,6 +68,7 @@ typedef struct {
 
 typedef struct {
 	dr_clock_t clocks[3];
+	uint32_t ric_plus_one; // zero accepts every capcode, including RIC 0
 	int32_t dc;
 	uint8_t lock, slot, bits, value, used, width;
 	bool inverted, last, addressed;
@@ -128,13 +129,14 @@ static void dr_page_word(dr_pocsag_t *p, uint32_t w, unsigned rate, data_text_t 
 	if (!(w >> 31)) {
 		if (p->addressed)
 			dr_publish(out, t);
-		p->addressed = w != 0x7a89c197u;
+		uint32_t ric = (w >> 13) * 8 + slot / 2;
+		p->addressed = w != 0x7a89c197u && (!p->ric_plus_one || p->ric_plus_one == ric + 1);
 		if (!p->addressed)
 			return;
 		unsigned fn = (w >> 11) & 3;
 		p->width = fn == 0 ? 4 : 7;
 		p->value = p->used = t->len = 0;
-		dr_number(t, (w >> 13) * 8 + slot / 2);
+		dr_number(t, ric);
 		dr_put(t, '/');
 		dr_put(t, 'A' + fn);
 		dr_put(t, ' ');
