@@ -1,0 +1,64 @@
+diff --git a/static/js/codeplug/channelmodes.js b/static/js/codeplug/channelmodes.js
+--- a/static/js/codeplug/channelmodes.js
++++ b/static/js/codeplug/channelmodes.js
+@@ -23,5 +23,5 @@
+ import { KINDS, kindRow, typeRow, radioRuns } from "./modes.js?v=d0af9dc2fd";
+ import { u16, u32, put16, put32, sameBytes, sameValue, nameCheck } from "./modebytes.js?v=c16ffd9bbf";
+-import { SCRAMBLER_ALG, SCRAMBLER_SEED_MAX } from "./mode_nxdn.js";
++import { nxdnKind, SCRAMBLER_KIND, SCRAMBLER_ALG, SCRAMBLER_SEED_MAX } from "./mode_nxdn.js";
+ 
+ export const MODE_KEY = { system: 0x0100, entry: 0x0200, secret: 0x0300, tag: 0x0400, setting: 0x0A00 };
+@@ -198,4 +198,7 @@
+ 	if (c.kind === kind) return;
+ 	const mod = kindRow(kind).module;
++	// Switching privacy changes the tag. Only the conventional link settings are shared.
++	const link = (c.kind === nxdnKind.id && kind === SCRAMBLER_KIND) ||
++		(c.kind === SCRAMBLER_KIND && kind === nxdnKind.id) ? c.params : null;
+ 	const tx = c.kind ? c.tagTx : !c.rxOnly;
+ 	setKind(m, c, 0);
+@@ -205,4 +208,8 @@
+ 	if (mod.systemType) c.system = m.systems.find((s) => s.type === mod.systemType) ?? null;
+ 	Object.assign(c, standIn(m, c));
++	if (link) {
++		for (const field of ["rate9600", "rxRan", "txRan", "squelch"])
++			if (link[field] != null) c.params[field] = link[field];
++	}
+ }
+ 
+diff --git a/static/js/editor/modesview.js b/static/js/editor/modesview.js
+--- a/static/js/editor/modesview.js
++++ b/static/js/editor/modesview.js
+@@ -12,4 +12,5 @@
+ import { newSystem, syncModes, SHARE, MODE_LIMITS, KEY_ALGS, KEY_MAX, keyAlg, keyBytes, validKeyHex, newKey, scramblerSeed, scramblerKeyHex } from "../codeplug/channelmodes.js?v=dfce712279";
+ import { DMR_PRIV } from "../codeplug/records.js?v=4a6f63fa1c";
++import { SCRAMBLER_ALG, SCRAMBLER_KIND } from "../codeplug/mode_nxdn.js";
+ import { remove, assignNumbers } from "../codeplug/model.js?v=1fd60e66a2";
+ 
+@@ -333,5 +334,15 @@
+ 			api.change(t("editor.undo.edit"), () => {
+ 				m.keyring = m.keyring.map((other) => other === k ? { ...k, id: n } : other);
+-				if (privacy === undefined || !validKeyHex(k.alg, k.key)) return;
++				if (!validKeyHex(k.alg, k.key)) return;
++				if (k.alg === SCRAMBLER_ALG) {
++					// A duplicate source ID is ambiguous. Do not move the other key's channels.
++					if (!ring.some((other) => other !== k && other.alg === k.alg && other.id === k.id)) {
++						for (const ch of m.channels)
++							if (ch.kind === SCRAMBLER_KIND && ch.params?.keyId === k.id)
++								ch.params = { ...ch.params, keyId: n };
++					}
++					return;
++				}
++				if (privacy === undefined) return;
+ 				for (const ch of m.channels) {
+ 					const currentPrivacy = ch.dmrPrivacy ?? (ch.dmrAesKid ? DMR_PRIV.aes : DMR_PRIV.default);
+diff --git a/static/js/codeplug/csv.js b/static/js/codeplug/csv.js
+--- a/static/js/codeplug/csv.js
++++ b/static/js/codeplug/csv.js
+@@ -184,5 +184,6 @@
+ 		if (["nxdn scrambler", "nxdn-s", "nxdn 9600 scrambler", "nxdn 4800 scrambler"].includes(v)) {
+ 			setKind(m, r, SCRAMBLER_KIND);
+-			r.params = { ...r.params, rate9600: v !== "nxdn 4800 scrambler" };
++			if (v === "nxdn 4800 scrambler" || v === "nxdn 9600 scrambler")
++				r.params = { ...r.params, rate9600: v === "nxdn 9600 scrambler" };
+ 			return;
+ 		}

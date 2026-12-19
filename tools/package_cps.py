@@ -80,6 +80,9 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         ysf_module = "static/js/codeplug/mode_ysf.js"
         shutil.copyfile(editor_source / ysf_module, tree / ysf_module)
         git("apply", str(ASSETS / "ysf-room-csv.patch"))
+        git("apply", "-C1", str(ASSETS / "nxdn-scrambler.patch"))
+        shutil.copyfile(ASSETS / "nxdn-scrambler.test.mjs", tree / "tests/nxdn-scrambler.test.mjs")
+        subprocess.run(["node", "--test", str(tree / "tests/nxdn-scrambler.test.mjs")], check=True)
         subprocess.run(["node", "--test", str(tree / "tests/channel-tabs.test.mjs")], check=True)
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")

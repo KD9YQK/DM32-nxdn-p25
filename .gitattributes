@@ -6,3 +6,4 @@ integration/current/*.patch -whitespace
 integration/cps/dpmr446.patch -whitespace
 integration/cps/ysf-room-csv.patch -whitespace
 tools/patches/dsd-fme-ysf-vd1-audio.patch -whitespace
+integration/cps/nxdn-scrambler.patch -whitespace
