@@ -47,6 +47,9 @@ class BuildTreeGuards(unittest.TestCase):
                 tracking = 'p25-phase2-rx-tracking.patch'
                 self.assertEqual(applied.count('wiresx-status-confirmation.patch'), 1)
                 self.assertEqual(applied.count('ysf-wiresx-directory.patch'), 1)
+                self.assertEqual(applied.count('ysf-wiresx-reply-diagnostics.patch'), 1)
+                self.assertEqual(applied.index('ysf-wiresx-reply-diagnostics.patch'),
+                                 applied.index('ysf-wiresx-directory.patch') + 1)
                 self.assertEqual(applied.count('dm32-ysf-budget.patch'), int('--p25-phase2' not in options))
                 self.assertLess(applied.index('wiresx-status-confirmation.patch'), applied.index('ysf-wiresx-directory.patch'))
                 self.assertEqual(applied.count('extended-fm.patch'), int('--extended-fm' in options))

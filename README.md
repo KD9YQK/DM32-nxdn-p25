@@ -354,6 +354,14 @@ el radio muestra **Formato de respuesta no compatible**. Las listas incompletas 
 incorrecta se descartan. Gracias a **9V1BF** por los cambios de compatibilidad, las capturas SDR y las pruebas
 por radio de la versión aportada, y a **Jeff Gustafson** por la implementación de referencia del directorio.
 
+**Conectar** y **Desconectar** aceptan el prefijo `5D 41 5F` con cualquier cuarto byte.
+Si la respuesta pasa la suma de verificación y no confirma lo solicitado, baja hasta **Motivo**,
+**Bytes de resp.** y **Sec/Est/ETX** en **9 WX**. La secuencia y el estado se muestran en hexadecimal
+y la posición de ETX en decimal. `--` indica que faltaba el estado. Si ves **Sin confirmar**,
+**Sala incorrecta** indica que el nodo informó otra sala y **Sigue conectado** indica que el enlace
+seguía activo tras pedir la desconexión.
+El radio puede consultar el estado una vez antes de mostrar el diagnóstico, sin repetir la orden.
+
 Si el radio indica **RX** y después aparece **Sin respuesta**, revisa la fila **RX**.
 **Data FR 1/4** indica que llegó en orden el primer fragmento de los cuatro esperados.
 Con **4/4**, aún se exige que la respuesta corresponda a la consulta y pase la suma de verificación.
