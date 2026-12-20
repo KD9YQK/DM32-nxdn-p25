@@ -1,0 +1,200 @@
+diff --git a/core/air/air_softmodem.c b/core/air/air_softmodem.c
+index cf13460..5180002 100644
+--- a/core/air/air_softmodem.c
++++ b/core/air/air_softmodem.c
+@@ -119,6 +119,8 @@ void air_softmodem_rx_reset(air_softmodem_t *m)
+ {
+ 	memset(m->in, 0, sizeof m->in);
+ 	memset(m->sum, 0, sizeof m->sum);
++	memset(m->fir_in, 0, sizeof m->fir_in);
++	m->fir_at = 0;
+ 	m->acc = 0;
+ 	m->in_at = m->sum_at = 0;
+ 	m->pos = 0;
+@@ -145,6 +147,35 @@ void air_softmodem_rx_reset(air_softmodem_t *m)
+ 	m->n = 0;
+ }
+ 
++// The receive filters of NXDN (TS 1-A 3.5) at five samples a symbol: root raised cosine 0.2 with the inverse of the
++// transmitter's sinc. And for dPMR, whose standard (TS 102 658 figure 14.0) shows that sinc undone by the receiver but not
++// in the transmitter, half of it: near the best for either. The first half and the center of 31 taps; all of them sum to the box's (3), Q14
++#define FIR		AIR_SOFTMODEM_FIR
++static const int16_t fir_sinc[FIR / 2] = {
++	-237, -51, 324, 748, 961, 703, -130, -1344,
++	-2437, -2746, -1719, 797, 4396, 8183, 11061, 12134,
++};
++static const int16_t fir_half[FIR / 2] = {
++	-165, -3, 295, 608, 730, 465, -243, -1210,
++	-2006, -2090, -1028, 1273, 4448, 7732, 10206, 11128,
++};
++
++// One sample in, one out. The taps are symmetric: the first half, the center the last. The samples are halved, since the
++// taps' magnitudes sum to 5.1 and a saturated input would pass 32 bits
++static int32_t matched(air_softmodem_t *m, int32_t y)
++{
++	const int16_t *t = m->fir, *x = m->fir_in;
++	unsigned at = m->fir_at;
++	int32_t sum;
++
++	m->fir_in[at] = (int16_t)(y >> 1);
++	m->fir_at = (uint8_t)((at + 1u) & (FIR - 1u));
++	sum = t[FIR / 2 - 1] * x[(at - (FIR / 2 - 1)) & (FIR - 1u)];
++	for (unsigned k = 0; k < FIR / 2 - 1; k++)
++		sum += t[k] * (x[(at - k) & (FIR - 1u)] + x[(at + 2u + k) & (FIR - 1u)]);
++	return sum >> 13;
++}
++
+ bool air_softmodem_rx_open(air_softmodem_t *m, const air_profile_t *p, uint32_t rate_hz, uint16_t counts_per_khz,
+ 			   air_softmodem_out_t out, void *ctx)
+ {
+@@ -165,6 +196,9 @@ bool air_softmodem_rx_open(air_softmodem_t *m, const air_profile_t *p, uint32_t
+ 	// to preserve the short transitions in the sync patterns.
+ 	m->box = (p->shape == AIR_SHAPE_C4FM || p->shape == AIR_SHAPE_NRZ) ? SPS :
+ 		 (p->levels == 2 && p->shape == AIR_SHAPE_GAUSS) ? 1 : 3;
++	// At 4800 symbols/s without the sinc (YSF, M17) the tap's own 8 kHz band leaves it nothing to gain
++	if (p->shape == AIR_SHAPE_RRC && p->shape_param == 20 && p->levels == 4 && (p->sinc || p->sym_rate <= 2400))
++		m->fir = p->sinc ? fir_sinc : fir_half;
+ 	m->gain_known = counts_per_khz != 0;
+ 	if (m->gain_known) {
+ 		// The outer symbol (dev_outer_hz) to 3 x LINE_LVL, after the sum over box samples
+@@ -559,7 +593,7 @@ void air_softmodem_rx(air_softmodem_t *m, const int16_t *samples, uint16_t n, ui
+ 	uint32_t out_rate = (uint32_t)m->p->sym_rate * SPS;
+ 	// From the newest input sample back to the newest filtered one: the interpolator's 47.5 / 12 input samples
+ 	// (less the phase, below) and half the integrate and dump
+-	uint32_t delay_us = (uint32_t)((47500000ull / 12) / m->rate_hz) + (uint32_t)(m->box - 1) * 500000u / out_rate;
++	uint32_t delay_us = (uint32_t)((47500000ull / 12) / m->rate_hz) + (uint32_t)((m->fir ? FIR - 1 : m->box) - 1) * 500000u / out_rate;
+ 	int32_t target = (m->p->levels == 4 ? 2 : 3) * LINE_LVL;
+ 	unsigned box = m->box, den = m->den;
+ 	// What a filtered sample's step adds to the interpolator phase: whole phases, and the rest in 1/den
+@@ -609,9 +643,13 @@ void air_softmodem_rx(air_softmodem_t *m, const int16_t *samples, uint16_t n, ui
+ 			int32_t y = fxp_sat16(fxp_dot16_8(interp[PHASES - 1 - m->ph], &m->in[at + 1]) >> 14);
+ 			unsigned sa = m->sum_at, r = m->ph_r + ph_rstep;
+ 
+-			m->acc += y - m->sum[sa];
+-			m->sum[sa] = (int16_t)y;
+-			m->sum_at = (uint8_t)(sa + 1 == box ? 0 : sa + 1);
++			if (m->fir) {
++				m->acc = matched(m, y);
++			} else {
++				m->acc += y - m->sum[sa];
++				m->sum[sa] = (int16_t)y;
++				m->sum_at = (uint8_t)(sa + 1 == box ? 0 : sa + 1);
++			}
+ 			filtered(m, m->acc, t_us - delay_us);
+ 			m->pos = (uint16_t)(m->pos + m->step);
+ 			m->ph = (uint8_t)(m->ph + ph_step);
+diff --git a/core/air/air_softmodem.h b/core/air/air_softmodem.h
+index 7f15771..0ceaaac 100644
+--- a/core/air/air_softmodem.h
++++ b/core/air/air_softmodem.h
+@@ -22,6 +22,7 @@
+ #define AIR_SOFTMODEM_SPS	5			// filtered samples per symbol
+ #define AIR_SOFTMODEM_CHUNK	48			// symbols per chunk handed out, at most
+ #define AIR_SOFTMODEM_LINE	((AIR_SYNC_SYMS_MAX + 4) * AIR_SOFTMODEM_SPS)	// the delay line: a sync and some
++#define AIR_SOFTMODEM_FIR	32			// samples the matched filter keeps: 31 taps (6 symbols), a power of two
+ #define AIR_SOFTMODEM_TAPS	8			// interpolator taps per phase (input samples of history)
+ 
+ typedef void (*air_softmodem_out_t)(const air_chunk_t *c, void *ctx);
+@@ -55,6 +56,10 @@ typedef struct {
+ 	int16_t sum[AIR_SOFTMODEM_SPS];
+ 	int32_t acc;
+ 	uint8_t sum_at, box;
++	// ... or the matched filter, where the mode has one (NULL: none): a ring
++	uint8_t fir_at;
++	const int16_t *fir;
++	int16_t fir_in[AIR_SOFTMODEM_FIR];
+ 	int8_t line[AIR_SOFTMODEM_LINE];	// line units (16 per symbol level at nominal), a ring: the newest at line_at - 1
+ 	uint8_t line_at;
+ 	uint8_t line_n;				// valid samples in it (saturates)
+diff --git a/core/nxdn/nxdn_rx.c b/core/nxdn/nxdn_rx.c
+index 16b7bb6..00bea9a 100644
+--- a/core/nxdn/nxdn_rx.c
++++ b/core/nxdn/nxdn_rx.c
+@@ -151,6 +151,7 @@ const air_mode_t nxdn_air_mode = {
+ 		.levels = 4,
+ 		.shape = AIR_SHAPE_RRC,		// 3.4: root raised cosine 0.2 (and a sinc shaper, see nxdn.md 2)
+ 		.shape_param = 20,
++		.sinc = true,
+ 		.dev_outer_hz = 1050,		// table 3.3-1, 4800 bit/s
+ 		.timing = AIR_TIMING_CONTINUOUS,
+ 		.bw = RADIO_BW_12K5,		// the narrowest the radios have; the channel is 6.25 kHz
+@@ -173,6 +174,7 @@ const air_mode_t nxdn_air_mode_9600 = {
+ 		.levels = 4,
+ 		.shape = AIR_SHAPE_RRC,
+ 		.shape_param = 20,
++		.sinc = true,
+ 		.dev_outer_hz = 2400,		// table 3.3-1, 9600 bit/s
+ 		.timing = AIR_TIMING_CONTINUOUS,
+ 		.bw = RADIO_BW_12K5,
+diff --git a/docs/spec/air-interface.md b/docs/spec/air-interface.md
+index 389b39c..8adc582 100644
+--- a/docs/spec/air-interface.md
++++ b/docs/spec/air-interface.md
+@@ -142,7 +142,7 @@ down to a hundredth of it).
+ |---|---|
+ | Offset | a slow average of the input is taken off; it holds while a signal is locked |
+ | Resampling | a polyphase interpolator (12 phases, 8 taps) to five samples per symbol |
+-| Receive filter | an integrate and dump over one symbol for C4FM and square pulses, a shorter one otherwise |
++| Receive filter | an integrate and dump over one symbol for C4FM and square pulses. For NXDN and dPMR the matched filter, 31 taps. A shorter integrate and dump otherwise: an 8 kHz tap leaves a 4800 symbol/s root raised cosine nothing to gain |
+ | Sync fit | the newest symbol-spaced samples are fitted to each pattern (level and offset, least squares). Where the error passes through a minimum under the limit, that sample is a symbol center; a parabola through the neighbors places it between samples |
+ | Gate | the fit runs only where a pattern can be: per sample phase the modem keeps one bit per symbol (this sample was above the one a symbol before), and a pattern is fitted when the steps of four levels or more among its last 17 symbols are all there but one. Two missing steps put a fit over the limit whatever the rest does, so the gate changes no output; it removes the fit from all but a few percent of the samples of noise or data |
+ | Output | symbols leave from the far end of a delay line 26 symbols long, sampled on the latest sync's timing and scaled by its level and offset, so a sync is sampled on the timing it gave |
+diff --git a/docs/spec/nxdn.md b/docs/spec/nxdn.md
+index 6e2efa8..231b39d 100644
+--- a/docs/spec/nxdn.md
++++ b/docs/spec/nxdn.md
+@@ -297,7 +297,7 @@ scrambler examples), so the codec checks against itself and the clauses only.
+ | CRC register form (the bit order of the remainder on air) | highest register bit first, as figure 4.5-10 draws it | 4.5.3, 4.5.4 |
+ | Encoder start state | zero | 4.5.3 |
+ | What a 9600 bit/s call's FACCH1 frames carry | the VCALL again | TS 1-B 4.1.2.1 |
+-| The transmit shaper | the soft modem and `nxdntool mod` use root raised cosine alone on receive; the sinc shaper is in the model only | 3.4, 3.5 |
++| The transmit shaper | received with its inverse, as 3.5 says (`air_profile_t.sinc`). The chip transmits root raised cosine alone | 3.4, 3.5 |
+ | A 6.25 kHz channel | radios set 12.5 kHz; whether a board's filter can do 6.25 is per board | table 2.3-1 |
+ | A short sync | one wrong symbol in a header's FSW makes the framer miss the header (10 symbols, the fit's limit); the call is joined late at the next superframe | 5.3.1.2 |
+ | Unit ID range | 1 to 65519 (the top IDs are special) | TS 1-B |
+diff --git a/hal/hal_air.h b/hal/hal_air.h
+index 72eac99..fdcd462 100644
+--- a/hal/hal_air.h
++++ b/hal/hal_air.h
+@@ -46,6 +46,7 @@ typedef struct {
+ 	uint8_t levels;			// 2 or 4
+ 	uint8_t shape;			// air_shape_t
+ 	uint8_t shape_param;		// roll-off or BT, x 100
++	bool sinc;			// RRC: transmitted through a sinc of one symbol as well (NXDN), undone on receive
+ 	uint16_t dev_outer_hz;		// deviation of the outer symbol; the inner one is a third of it (4 levels)
+ 	uint8_t timing;			// air_timing_t
+ 	uint8_t bw;			// radio_bw_t the mode wants
+diff --git a/platform/hrc7000/dmr_glue.c b/platform/hrc7000/dmr_glue.c
+index 68b2e27..a4cb4ce 100644
+--- a/platform/hrc7000/dmr_glue.c
++++ b/platform/hrc7000/dmr_glue.c
+@@ -54,13 +54,9 @@ typedef struct {
+ 	hrc7000_air_buf_t b;
+ } air_mem_t;
+ _Static_assert(sizeof(air_mem_t) <= sizeof(eng.evq), "the air session no longer fits the slot engine's event queue");
+-// The soft modem lives in the engine's transmit queue, a queue of bytes: the state starts at its first address aligned
+-// for it, or the first word store faults (the queue sits at an odd offset in the engine)
+-#define AIR_SM_ALIGN	(_Alignof(air_softmodem_t))
+-_Static_assert(sizeof(air_softmodem_t) + AIR_SM_ALIGN - 1u <= sizeof(eng.txq),
+-	       "the soft modem no longer fits the slot engine's TX queue");
+-#define AIR_SM \
+-	((air_softmodem_t *)(void *)(((uintptr_t)(void *)eng.txq + AIR_SM_ALIGN - 1u) & ~(uintptr_t)(AIR_SM_ALIGN - 1u)))
++// The soft modem's state has its own memory: with the matched filter's samples it no longer fits the engine's transmit queue
++static air_softmodem_t air_sm;
++#define AIR_SM		(&air_sm)
+ #define AIR		(&((air_mem_t *)(void *)eng.evq)->a)
+ static volatile bool air_on;
+ static air_event_cb_t air_cb;
+diff --git a/tests/host/airSoftmodemTest.c b/tests/host/airSoftmodemTest.c
+index 0fa7077..03e52fe 100644
+--- a/tests/host/airSoftmodemTest.c
++++ b/tests/host/airSoftmodemTest.c
+@@ -311,7 +311,7 @@ static void testFit(void)
+ 	bb.rx_rate_hz = 96000;
+ 	CHECK(air_softmodem_rx_fit(&p, &bb) == 0, "96 kHz needs a decimator the board must do");
+ 	CHECK(!air_softmodem_rx_open(&m, &p, 96000, 0, on_chunk, NULL) && air_softmodem_rx_open(&m, &p, 8000, 0, on_chunk, NULL), "open follows the rate");
+-	CHECK(sizeof(air_softmodem_t) <= 400, "state is %zu bytes", sizeof(air_softmodem_t));	// (three 8-byte pointers here)
++	CHECK(sizeof(air_softmodem_t) <= 480, "state is %zu bytes", sizeof(air_softmodem_t));	// (four 8-byte pointers here)
+ }
+ 
+ // A stream of P25-shaped symbols at every tap phase and a few tap rates: no symbol wrong, soft values on their
