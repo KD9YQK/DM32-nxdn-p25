@@ -11,6 +11,21 @@ spec.loader.exec_module(build_current)
 
 
 class BuildTreeGuards(unittest.TestCase):
+    def test_packet_kiss_overlay_is_applied_once_before_build(self):
+        with patch('sys.argv', ['build_current.py']), \
+                patch.object(build_current, 'check_monitor_cw'), \
+                patch.object(build_current, 'prepare'), \
+                patch.object(build_current, 'out', side_effect=['f4efc177', '1796523680']), \
+                patch.object(build_current, 'run') as run:
+            build_current.main()
+            calls = run.call_args_list
+            applied = [c.args[-1].name for c in calls if c.args[:3] == ('git', 'apply', '--binary')]
+            self.assertEqual(applied.count('packet-kiss.patch'), 1)
+            self.assertLess(applied.index('lossless-ui-decode.patch'), applied.index('packet-kiss.patch'))
+            overlay = next(i for i, c in enumerate(calls) if c.args[-1] == build_current.PATCH_DIR / 'packet-kiss.patch')
+            build = next(i for i, c in enumerate(calls) if c.args[0] == 'make')
+            self.assertLess(overlay, build)
+
     def test_high_band_gain_default_and_opt_out(self):
         cases = (([], True), (['--weak-uhf-rx'], True), (['--no-weak-uhf-rx'], False))
         for options, enabled in cases:
