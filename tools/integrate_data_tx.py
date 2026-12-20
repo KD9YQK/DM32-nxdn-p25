@@ -297,6 +297,69 @@ void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32
     )
 
 
+    _edit(
+        tree,
+        "core/radio/radio_sm.c",
+        """\t\tcw_tool_stop(sm, now_ms);
+\t\tif (req->type == RREQ_PTT && req->arg != 0)
+\t\t\treturn;\t// the first press exits receive/practice only""",
+        """\t\tbool was_audio_fft = (sm->view.cw.data_rx == 7u && sm->view.cw.active &&
+\t\t\t\t      !sm->view.cw.preview && !sm->view.cw.key_armed && !sm->view.cw.rf_tx);
+\t\tcw_tool_stop(sm, now_ms);
+\t\tif (req->type == RREQ_PTT && req->arg != 0 && !was_audio_fft)
+\t\t\treturn;\t// the first press exits receive/practice only (audio FFT yields straight to TX)""",
+    )
+
+    # Persistent Home waterfall setting using reserved bit 3 of settings_t.sound_flags
+    _edit(
+        tree,
+        "core/settings/settings.h",
+        "#define SETTINGS_TA_FORMAT_MASK 0x06u",
+        "#define SETTINGS_TA_FORMAT_MASK 0x06u\n#define SETTINGS_HOME_WF\t\t0x08u\t// mini Home audio waterfall (0 = off)",
+    )
+    _edit(
+        tree,
+        "core/ui/ui_svc.h",
+        "\tUI_SET_COUNT",
+        "\tUI_SET_HOME_WF,\n\tUI_SET_COUNT",
+    )
+    _edit(
+        tree,
+        "core/ui/ui_svc_storage.c",
+        """\tcase UI_SET_KNOB_WHEN_LOCKED:
+\t\tsettings_read(&st);
+\t\treturn (st.sound_flags & SETTINGS_KNOB_LOCK) == 0;\t// stored as the lock, shown as the knob working""",
+        """\tcase UI_SET_KNOB_WHEN_LOCKED:
+\t\tsettings_read(&st);
+\t\treturn (st.sound_flags & SETTINGS_KNOB_LOCK) == 0;\t// stored as the lock, shown as the knob working
+\tcase UI_SET_HOME_WF:
+\t\tsettings_read(&st);
+\t\treturn (st.sound_flags & SETTINGS_HOME_WF) != 0;""",
+    )
+    _edit(
+        tree,
+        "core/ui/ui_svc_storage.c",
+        """\tcase UI_SET_KNOB_WHEN_LOCKED:
+\t\tst = settings_begin();
+\t\tst->sound_flags = (uint8_t)(value == 0 ? st->sound_flags | SETTINGS_KNOB_LOCK :
+\t\t\t\t\t\t\tst->sound_flags & ~SETTINGS_KNOB_LOCK);
+\t\tsettings_end(hal_millis());
+\t\treturn true;""",
+        """\tcase UI_SET_KNOB_WHEN_LOCKED:
+\t\tst = settings_begin();
+\t\tst->sound_flags = (uint8_t)(value == 0 ? st->sound_flags | SETTINGS_KNOB_LOCK :
+\t\t\t\t\t\t\tst->sound_flags & ~SETTINGS_KNOB_LOCK);
+\t\tsettings_end(hal_millis());
+\t\treturn true;
+\tcase UI_SET_HOME_WF:
+\t\tst = settings_begin();
+\t\tst->sound_flags = (uint8_t)(value != 0 ? st->sound_flags | SETTINGS_HOME_WF :
+\t\t\t\t\t\t\tst->sound_flags & ~SETTINGS_HOME_WF);
+\t\tsettings_end(hal_millis());
+\t\treturn true;""",
+    )
+
+
 def _patch_ui(tree):
     _edit(
         tree,
@@ -869,11 +932,15 @@ static const ui_scr_def_t tg_dial_screen = {
         "core/ui/ui_menus.c",
         "static uint8_t audio_next, audio_count, audio_seq, audio_epoch, spec_decay;",
         "static uint8_t audio_next, audio_count, audio_seq, audio_epoch, spec_decay;\n"
-        "static bool home_wf_on, home_wf_capturing;",
+        "static bool home_wf_on, home_wf_capturing, home_wf_loaded;",
     )
     home_wf_helpers = """
 bool ui_home_wf_active(void)
 {
+    if (!home_wf_loaded) {
+        home_wf_loaded = true;
+        home_wf_on = ui_svc_setting_get(UI_SET_HOME_WF) != 0;
+    }
     const radio_view_t *v = ui_view();
     return home_wf_on && !ui_st.dual.on && v != NULL && !v->scan &&
            (v->ch.mode == RADIO_MODE_FM || v->am) && v->state != RS_TX;
@@ -881,7 +948,12 @@ bool ui_home_wf_active(void)
 
 void ui_home_wf_toggle(void)
 {
+    if (!home_wf_loaded) {
+        home_wf_loaded = true;
+        home_wf_on = ui_svc_setting_get(UI_SET_HOME_WF) != 0;
+    }
     home_wf_on = !home_wf_on;
+    ui_svc_setting_set(UI_SET_HOME_WF, home_wf_on ? 1 : 0);
     if (!home_wf_on && home_wf_capturing) {
         radio_req_cw(CW_RX_STOP, 0, 0);
         home_wf_capturing = false;
