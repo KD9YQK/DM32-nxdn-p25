@@ -466,6 +466,8 @@ def prepare(tree, dstar=False, data_rx=False):
 		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-audio.patch', cwd=tree)
 		# Jeff Gustafson's D-STAR TX audio update, jeffgus/DM32-nxdn-p25 b50da3a8.
 		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-voice-tone.patch', cwd=tree)
+		for header in ('voice_mic.h', 'micagc.h', 'miclimit.h'):
+			shutil.copyfile(ROOT / 'src/voice_mic' / header, tree / 'core/dsp' / header)
 	run('git', 'apply', '--binary', PATCH_DIR / 'talkaround-key-vfo-home.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'battery-poll.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-display.patch', cwd=tree)
@@ -522,6 +524,8 @@ def main():
 	                + '; its catalog is built in even without --lang')
 	ap.add_argument('--dstar', action=argparse.BooleanOptionalAction, default=True,
 	                help='build experimental D-STAR DV for the VFO and stored channels (RF unverified)')
+	ap.add_argument('--voice-agc', action=argparse.BooleanOptionalAction, default=None,
+	                help='include the Mic AGC option for M17 and D-STAR (default on DM32 when either mode is built)')
 	ap.add_argument('--dstar-tx-gmsk', action='store_true',
 	                help='use the experimental Gaussian D-STAR transmitter through the modem FM sample RAM')
 	ap.add_argument('--no-m17', action='store_true', help='build with CONFIG_M17=n (M17 voice; Codec 2 real time on the MCU unverified)')
@@ -575,6 +579,8 @@ def main():
 	if args.no_mdc1200 or 'aprs' in disabled:
 		disabled.add('mdc1200')
 	dstar = 'dstar' not in disabled
+	if args.voice_agc and (args.tetra_board != 'dm32' or (not dstar and 'm17' in disabled)):
+		ap.error('--voice-agc needs DM32 with M17 or D-STAR')
 	if args.dstar_tx_gmsk and not dstar:
 		ap.error('--dstar-tx-gmsk requires the full build with D-STAR enabled')
 	build_tree = 'p25-phase2' if args.p25_phase2 else 'current'
@@ -723,6 +729,10 @@ def main():
 		for patch in patches:
 			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	# Apply after the optional mode overlays. Default follows M17/D-STAR in config/features.mk
+	# so direct make, release manifests and the mode presets all see the same audio path.
+	if args.tetra_board == 'dm32':
+		run('git', 'apply', '--binary', PATCH_DIR / 'voice-mic-agc.patch', cwd=tree)
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
 	p25_phase2_options = ()
@@ -753,6 +763,8 @@ def main():
 	options['M17'] = 'n' if 'm17' in disabled else 'y'
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
 	options['DSTAR'] = 'y' if dstar else 'n'
+	if args.voice_agc is not None and args.tetra_board == 'dm32':
+		options['VOICE_MIC_AGC'] = 'y' if args.voice_agc else 'n'
 	# --lang is a selection: the languages it does not name are left out, so several catalogs share the flash.
 	# Without it, the tree's own defaults apply; --default-lang only adds its catalog and the start switch.
 	if args.lang:
