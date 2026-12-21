@@ -541,7 +541,19 @@ def main():
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
+	ap.add_argument('--tetra', action='store_true', help='experimental receive-only TETRA, English and Spanish')
+	ap.add_argument('--tetra-board', choices=('dm32', 'dm1801pro'), default='dm32',
+	                help='select the handheld for --tetra')
 	args = ap.parse_args()
+	if args.tetra_board != 'dm32' and not args.tetra:
+		ap.error('--tetra-board requires --tetra')
+	if args.tetra:
+		if (args.variant != 'full' or args.extended_fm or args.extended_tx or args.bench_tx_1p25m or
+		    args.p25_phase2 or args.with_modules or args.without or not args.dstar or args.no_m17 or
+		    args.no_mdc1200 or args.dstar_tx_gmsk or args.lang or args.default_lang or args.extension):
+			ap.error('--tetra is a separate multimode RX profile')
+		if args.tree is None:
+			args.tree = ROOT / 'build' / ('tetra' if args.tetra_board == 'dm32' else 'tetra-' + args.tetra_board)
 	if (args.extended_fm or args.extended_tx) and args.bench_tx_1p25m:
 		ap.error('select only one experimental TX profile')
 	if args.p25_phase2_calibration and not args.p25_phase2:
@@ -688,6 +700,7 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
 	# NXDN and dPMR: the receive filter their standards give (root raised cosine and inverse sinc) in the soft modem
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-rx-filter.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dstar-rfb-bt55.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
@@ -700,6 +713,13 @@ def main():
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'lossless-ui-decode.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
+	if args.tetra:
+		patches = ['tetra-rx.patch', 'tetra-es.patch']
+		if args.tetra_board == 'dm1801pro':
+			patches.append('tetra-dm1801pro.patch')
+		for patch in patches:
+			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
+		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
 	p25_phase2_options = ()
@@ -756,7 +776,15 @@ def main():
 	if 'repeaters' in extra:
 		options['REPEATER_LIST'] = 'y'
 	lto_options = ('LTO=1',) if args.lto or args.variant == 'full' else ()
-	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
+	if args.tetra:
+		# Leave the codec region untouched and keep every voice mode in this profile.
+		version += '-tetra'
+		preset = 'custom'
+		options.update(TETRA='y', NET_PPP='n', DMR_IP_GATEWAY='n', SATELLITE_TLE='n',
+		               LANG_ES='y', LANG_DEFAULT_ES='y')
+		if args.tetra_board == 'dm1801pro':
+			options.update(UI_KAWAII='n', MONITOR_SCAN='n', CW='n')
+	run('make', '-j%d' % args.jobs, 'BOARD=' + args.tetra_board, 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *extended_options, *lto_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)
 
