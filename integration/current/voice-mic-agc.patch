@@ -1,15 +1,15 @@
 diff --git a/core/config.h b/core/config.h
 --- a/core/config.h
 +++ b/core/config.h
-@@ -382,6 +382,9 @@
- #ifndef CONFIG_DSTAR
- #define CONFIG_DSTAR			0
+@@ -388,6 +388,9 @@
+ #ifndef CONFIG_DSTAR_TX_GMSK
+ #define CONFIG_DSTAR_TX_GMSK		0
  #endif
 +#ifndef CONFIG_VOICE_MIC_AGC
 +#define CONFIG_VOICE_MIC_AGC		(CONFIG_M17 || CONFIG_DSTAR)
 +#endif
- #ifndef CONFIG_DSTAR_TX_EQ
- #define CONFIG_DSTAR_TX_EQ		CONFIG_DSTAR
+ #ifndef CONFIG_AIR
+ #define CONFIG_AIR			(CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF)
  #endif
 diff --git a/config/features.mk b/config/features.mk
 --- a/config/features.mk
@@ -119,16 +119,16 @@ diff --git a/core/settings/settings.c b/core/settings/settings.c
 diff --git a/core/radio/radio_m17.c b/core/radio/radio_m17.c
 --- a/core/radio/radio_m17.c
 +++ b/core/radio/radio_m17.c
-@@ -11,6 +11,9 @@
- #include "m17/m17_engine.h"
- #include "m17/m17_codeplug.h"
- #include "m17/m17_voice.h"
+@@ -5,6 +5,9 @@
+ #if CONFIG_M17	// the whole file
+ #include <string.h>
+ #include "board.h"
 +#if CONFIG_VOICE_MIC_AGC
 +#include "settings/settings.h"
 +#endif
- #include "codeplug/codeplug_modes.h"
- 
- // M17's memory while it runs: the engine, then Codec 2's arena, then the codec's stack. Where the vocoder lends its
+ #include "radio/radio.h"
+ #include "radio/radio_m17.h"
+ #include "radio/radio_bands.h"
 @@ -240,6 +243,10 @@
  	if (!m17_engine_tx_prepare(eng))
  		return false;
