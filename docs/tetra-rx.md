@@ -2,7 +2,11 @@
 
 Selecciona **TETRA RX** en el [flasher](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/). Antes de escribir guarda el respaldo completo de tu equipo. En el paso de voz, descarga el ZIP de ETSI desde el enlace del instalador y selecciónalo sin descomprimir. El navegador comprueba el archivo y añade las tablas a la imagen local. También puedes omitirlo y ver solo la señalización. En cada nueva instalación se necesita el ZIP para tener voz.
 
-Abre **Herramientas → TETRA** o recorre los modos del VFO. Pulsa OK para cambiar entre red (TMO) y directo (DMO), buscar portadoras, guardar hasta 16 memorias o filtrar grupos. Con **#** ves información adicional. Al salir se libera el receptor. Las paletas Bubbles en pantalla de color reutilizan el estilo de inicio. Los demás temas mantienen la vista clásica.
+En **VFO → Ajustes rápidos → 4 (Modo)** selecciona **TETRA TMO** para red o **TETRA DMO** para directo. Puedes cambiar de frecuencia, volver a FM y guardar canales desde el editor de la radio. El botón **5** abre la herramienta TETRA con la frecuencia seleccionada. Con OK puedes buscar, filtrar grupos o guardar hasta 16 memorias de la herramienta. Con # ves información adicional. Al salir vuelves al canal o VFO. El tema Bubbles usa la misma vista de recepción en color.
+
+En el [CPS](https://donttellmeimcute.github.io/dm32-web-cps-flasher/codeplug/), abre **Canales → TETRA**, agrega el nombre y la frecuencia RX, elige **TETRA TMO** o **TETRA DMO** y añade el canal a una zona. Los archivos CSV usan esos mismos nombres. El perfil anuncia TETRA al conectarse. Sin radio también se pueden preparar canales. Para usarlos en el equipo instala la variante **TETRA RX** actualizada. Las imágenes anteriores con la herramienta independiente no reconocen estos dos tipos de canal.
+
+Los identificadores del codeplug son 12 para TMO y 13 para DMO. Usan una etiqueta sin parámetros y un registro base DMR de solo recepción, sin desplazamiento. Los canales TETRA quedan fuera del escaneo convencional y la doble escucha. Para buscar portadoras usa la herramienta TETRA.
 
 Esta variante solo recibe TETRA. Bloquea PTT durante la sesión y silencia las comunicaciones cifradas. El firmware distribuido excluye tanto las tablas ETSI como el códec AMBE. El perfil conserva los modos de voz convencionales y prescinde de PPP, pasarela IP DMR y TLE. P25 Fase 2 y TX extendida siguen en sus propios perfiles. La selección de idioma incluye inglés y español.
 
