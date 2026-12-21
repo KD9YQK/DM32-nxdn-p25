@@ -60,6 +60,7 @@ class ReadOnlyPort:
         self.go = module.rom_cmd(0x1b, (0x10000).to_bytes(4, 'big'))
         self.sent = set()
         self.monitor = False
+        self.failed = False
         self.limits = {'progmem': 0, 'q128': 0}
         self.counts = {}
 
@@ -89,13 +90,13 @@ class ReadOnlyPort:
             raise ValueError('Read outside identified flash capacity')
 
     def validate(self, data):
+        if self.failed:
+            raise OSError('Serial transmission failed; start a new session')
         if not self.monitor:
             if data == self.m.ROM_REPLY: return 'rom_greeting'
             if data in self.blocks:
-                self.sent.add(data)
                 return 'ram_download'
             if data == self.go and self.sent == self.blocks:
-                self.monitor = True
                 return 'ram_execute'
             raise ValueError('Only the exact pinned RAM image may be downloaded/executed')
         if len(data) < 6 or data[0] != 2 or data[5] != 3:
@@ -129,9 +130,19 @@ class ReadOnlyPort:
         raise ValueError(f'Monitor operation {op:#x} refused by read-only transport')
 
     def write(self, data):
-        kind = self.validate(bytes(data))
-        result = self.raw.write(data)
-        if result is not None and result != len(data): raise OSError('Short serial write')
+        data = bytes(data)
+        kind = self.validate(data)
+        try:
+            result = self.raw.write(data)
+            if result != len(data):
+                raise OSError('Incomplete serial write')
+        except BaseException:
+            self.failed = True
+            raise
+        if kind == 'ram_download':
+            self.sent.add(data)
+        elif kind == 'ram_execute':
+            self.monitor = True
         self.counts[kind] = self.counts.get(kind, 0) + 1
         return result
 

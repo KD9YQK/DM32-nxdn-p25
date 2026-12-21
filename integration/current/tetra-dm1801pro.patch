@@ -1,0 +1,79 @@
+diff --git a/boards/dm1801pro/radio_dm1801pro.c b/boards/dm1801pro/radio_dm1801pro.c
+index eba058d..caa3325 100644
+--- a/boards/dm1801pro/radio_dm1801pro.c
++++ b/boards/dm1801pro/radio_dm1801pro.c
+@@ -270,7 +270,22 @@ static const hrc_rfburst_board_t rf_board = { .on = burst_on, .off = burst_off }
+ static void dmr_tx_end(void);
+ 
+ // burst_off() puts the FD6818 back on the RX frequency: the slots between our bursts hear a repeater's outbound
+-static const hrc_dmr_board_t dmr_board = { .burst = &rf_board, .tx_end = dmr_tx_end, .listen_split = true };
++#include "radio/radio_tetra.h"
++static volatile bool wide_rx;	// the wide tap holds the receiver: its filter at every tune
++
++static uint16_t dmr_bw(void)
++{
++	return wide_rx ? (uint16_t)(fd.variant->bw_dmr | FD6818_BW_WIDEST) : fd.variant->bw_dmr;
++}
++
++static void air_wide(bool on)
++{
++	wide_rx = on;
++	fd6818_set_bandwidth(&fd, dmr_bw());
++	fd6818_write(&fd, FD6818_REG_AF, on ? FD6818_AF_WIDE : FD6818_AF_FM);
++}
++
++static const hrc_dmr_board_t dmr_board = { .air_wide = air_wide, .burst = &rf_board, .tx_end = dmr_tx_end, .listen_split = true };
+ 
+ // Per-burst keying off (task level): waits for the RF task to finish the burst it is in and leave the RF receiving
+ static void dmr_disarm(void)
+@@ -365,7 +380,7 @@ static bool rx_tune(uint32_t hz, radio_bw_t bw, const subtone_t *tone, bool am,
+ 	} else if (mode == RADIO_MODE_DMR) {
+ 		fd6818_set_freq(&fd, synth_hz(hz));
+ 		fd6818_set_rx_tone(&fd, FD6818_TONE_NONE, 0);
+-		fd6818_set_bandwidth(&fd, fd.variant->bw_dmr);
++		fd6818_set_bandwidth(&fd, dmr_bw());
+ 		fd6818_set_state(&fd, FD6818_STATE_RX);
+ 		rx_path(hz, true);
+ 	} else {
+@@ -425,6 +440,8 @@ static void retune(bool keep)
+ // waits are an uncalibrated busy-wait count; 1 ms each is at least as long
+ static bool tx(uint32_t hz, radio_bw_t bw, uint8_t power, const subtone_t *tone)
+ {
++	if (radio_tetra_requested() || radio_tetra_running())
++		return false;
+ 	if (!board_in_band(hz, true) || !bf_cal_valid()) {
+ 		return false;
+ 	}
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -168,7 +168,7 @@
+ 		ui_svc_focus_target(0, false);
+ }
+ 
+-#if CONFIG_BACKLIGHT_TEST || CONFIG_TONE_SCAN || CONFIG_STARTUP_PIN || CONFIG_MONITOR_SCAN || CONFIG_CW || CONFIG_SATELLITE_TLE
++#if CONFIG_BACKLIGHT_TEST || CONFIG_TONE_SCAN || CONFIG_STARTUP_PIN || CONFIG_MONITOR_SCAN || CONFIG_CW || CONFIG_SATELLITE_TLE || CONFIG_TETRA
+ // Screens from the top down to stack level `from` run their leave hooks.
+ static void left(uint8_t from)
+ {
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -164,7 +164,7 @@
+ 	bool (*key)(const input_event_t *ev);		// screen keys before the list's own (true: used)
+ 	void (*draw)(void);				// own drawing instead of the list
+ 	void (*enter)(void);				// on push
+-#if CONFIG_BACKLIGHT_TEST || CONFIG_TONE_SCAN || CONFIG_MONITOR_SCAN || CONFIG_CW || CONFIG_SATELLITE_TLE
++#if CONFIG_BACKLIGHT_TEST || CONFIG_TONE_SCAN || CONFIG_MONITOR_SCAN || CONFIG_CW || CONFIG_SATELLITE_TLE || CONFIG_TETRA
+ 	void (*leave)(void);				// on leaving the stack (BACK, Home, replaced)
+ #endif
+ 	const ui_filter_def_t *filter;			// SF_FILTER: the rows before filtering (NULL: not a filtered list)
+diff --git a/boards/dm1801pro/freertos_board.h b/boards/dm1801pro/freertos_board.h
+new file mode 100644
+--- /dev/null
++++ b/boards/dm1801pro/freertos_board.h
+@@ -0,0 +1,6 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 lyra XE1POC
++// Multimode startup, with the existing 40 KiB platform heap.
++#ifndef START_TASK_STACK
++#define START_TASK_STACK 704
++#endif

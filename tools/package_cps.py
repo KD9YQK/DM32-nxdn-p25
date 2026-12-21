@@ -83,7 +83,10 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         git("apply", "-C1", str(ASSETS / "nxdn-scrambler.patch"))
         shutil.copyfile(ASSETS / "nxdn-scrambler.test.mjs", tree / "tests/nxdn-scrambler.test.mjs")
         subprocess.run(["node", "--test", str(tree / "tests/nxdn-scrambler.test.mjs")], check=True)
-        subprocess.run(["node", "--test", str(tree / "tests/channel-tabs.test.mjs")], check=True)
+        git("apply", str(ASSETS / "tetra-channels.patch"))
+        shutil.copyfile(ASSETS / "tetra-channels.test.mjs", tree / "tests/tetra-channels.test.mjs")
+        subprocess.run(["node", "--test", str(tree / "tests/tetra-channels.test.mjs"),
+                        str(tree / "tests/channel-tabs.test.mjs")], check=True)
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")
         # The pinned editor predates the DM-36. Its offline catalog drives serial identification.

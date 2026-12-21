@@ -389,6 +389,25 @@ static void flip(uint8_t *frame, unsigned i)
 	frame[i / 8] ^= 0x80u >> (i % 8);
 }
 
+static void test_second_word_extension(void)
+{
+	// Full-word D-STAR fixtures checked with the M17Forge decoder. Both values of the extended bit
+	// occur on air. Slot 24 in the 49-slot legacy buffer is not speech.
+	static const uint8_t frames[][DSTAR_VOICE_BYTES] = {
+		{0x9e, 0x8d, 0x32, 0x88, 0x26, 0x1a, 0x3f, 0x61, 0xe8},
+		{0x88, 0xd7, 0x98, 0x89, 0x05, 0xf0, 0xba, 0x67, 0x6e},
+	};
+	for (unsigned i = 0; i < sizeof frames / sizeof frames[0]; i++) {
+		uint8_t raw[DSTAR_AMBE_BITS], copy[DSTAR_VOICE_BYTES];
+		assert(dstar_ambe_wire_decode(frames[i], raw));
+		for (unsigned v = 0; v < 2; v++) {
+			raw[24] = (uint8_t)v;
+			dstar_ambe_wire_encode(raw, copy);
+			assert(memcmp(copy, frames[i], sizeof copy) == 0);
+		}
+	}
+}
+
 static void test_channel_words(void)
 {
 	// Synthetic priority bits with Golay/whitening and the original DSD channel interleaver.
@@ -437,6 +456,7 @@ int main(void)
 	test_end_errors(false);
 	test_end_errors(true);
 	test_channel_words();
+	test_second_word_extension();
 	puts("D-STAR stream and AMBE channel words passed");
 	return 0;
 }

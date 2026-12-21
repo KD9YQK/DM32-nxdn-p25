@@ -1,5 +1,7 @@
 # DM32-nxdn-p25 — NXDN-P25-DM32 multimodo para el Baofeng DM-32UV
 
+**[TETRA RX · DM-32UV y DM-1801 Pro](docs/tetra-rx.md)** · Perfil experimental TMO/DMO, solo recepción. Incluye TMO y DMO en el VFO, canales de memoria, CPS y voz en claro con las tablas de ETSI que añade el usuario en el flasher.
+
 [![Regálame un radio en Throne](https://img.shields.io/badge/Throne-Reg%C3%A1lame%20un%20radio-ff69b4?style=for-the-badge)](https://throne.com/lyraarsgoetia) [![Apóyame en Ko-fi](https://img.shields.io/badge/Ko--fi-Ap%C3%B3yame-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/lyraarsgoetia)
 
 **¿Quieres firmware para tu radio?** Regálamelo desde mi lista de deseos y lo porto: **<https://throne.com/lyraarsgoetia>** · *Want firmware for your radio? Gift it from my wishlist and I'll port it.*
@@ -123,6 +125,18 @@ Descarga [dm32-codeplug-editor.zip](https://github.com/donttellmeimcute/DM32-nxd
 **Nivel de recepción digital.** Abre **Settings → Sound → Digital RX level → Auto level**
 para compensar voces fuertes y débiles en DMR, P25, NXDN, YSF, M17 y D-STAR. El ajuste inicial es **Off (0 dB)**.
 
+### Audio de transmisión en M17 y D-STAR
+
+En el DM32-UV, activa **Settings → Talk & listen → Mic AGC** para que el radio ajuste el nivel del micrófono
+al hablar y limite los picos antes de codificar. M17 también realza las consonantes mediante preénfasis.
+D-STAR conserva el tono seleccionado. El ajuste se comparte con DMR y se aplica al iniciar la siguiente
+transmisión. Si ya estaba activo, se usará también en M17 y D-STAR. Apágalo para volver a la ganancia manual.
+
+**English.** Enable **Settings → Talk & listen → Mic AGC** to level M17 and D-STAR transmit audio and limit peaks.
+M17 adds pre-emphasis. D-STAR keeps your selected tone. The switch is shared with DMR and takes effect
+at the next PTT. If it was already on, it now covers both modes. Turn it off to restore manual gain.
+See [audio tests and limitations](docs/voice-agc.md).
+
 ### Tono de transmisión D-STAR y tema negro/naranja
 
 En **Settings → Talk & listen → D-STAR TX tone**, **Treble (Agudos)** reduce los graves profundos y
@@ -131,7 +145,7 @@ para desactivar la ecualización. **Low cut** y **Bright** conservan su ajuste. 
 se aplica en la siguiente pulsación de PTT.
 
 Adaptación del [audio D-STAR de Jeff Gustafson (jeffgus)](https://github.com/jeffgus/DM32-nxdn-p25/releases/tag/v2026.12.13-b50da3a8).
-El preamplificador digital de D-STAR usa +30 dB con limitador de picos. **Mic gain** sigue ajustando el nivel.
+Con **Mic AGC** apagado, D-STAR usa el preamplificador de +30 dB con limitador de picos y el ajuste **Mic gain**.
 El codificador realza los armónicos de la voz cuando distingue el habla del ruido de fondo.
 La calidad de este cambio queda pendiente de escucha en un receptor físico.
 
@@ -145,7 +159,7 @@ los colores personalizados para cuando selecciones otro tema.
 
 **English.** **Settings → Talk & listen → D-STAR TX tone** defaults to **Treble**. Select **Normal**
 again after updating to bypass the tone filter. **Low cut** and **Bright** keep their previous responses.
-All four settings use the new D-STAR preamp and block peak limiter. Select **Settings → Display → Theme → Black/orange** for orange
+With **Mic AGC** off, all four settings use the fixed D-STAR preamp and block peak limiter. Select **Settings → Display → Theme → Black/orange** for orange
 text and numbers on a black background across Home and the menus.
 
 ### Copiar ajustes entre dos DM-32UV
@@ -357,7 +371,8 @@ en **Destino**, pásalo a **Sala WIRES-X**. **Destino** es el indicativo de voz 
 del nombre. Usa **Página siguiente** o **Página anterior** para recorrer los resultados. Al pulsar **OK**
 sobre una sala, el radio solicita la conexión. Espera a que aparezca **Conectado** antes de usar el PTT.
 
-**Buscar nodo** reconoce la respuesta de 127 bytes con subcódigo `1` y estado `5` como una sala enlazada.
+**Buscar nodo** admite las respuestas WIRES-X de distintos modelos y las que incluyen la posición del nodo.
+Los estados `3` y `5` requieren un ID de sala válido. Gracias a jeffgus (#547) y ea1nk (#554) por las correcciones.
 Si el nodo responde en un formato desconocido y no llega otra respuesta válida antes de que termine la espera,
 el radio muestra **Formato de respuesta no compatible**. Las listas incompletas o con suma de verificación
 incorrecta se descartan. Gracias a **9V1BF** por los cambios de compatibilidad, las capturas SDR y las pruebas
@@ -498,6 +513,8 @@ Apoyar en Ko-fi o regalar un radio es apoyar mi tiempo de desarrollo. El firmwar
 - **RadioFoundry**: The RadioFoundry Authors (MIT; avisos conservados en el parche).
 - Fila de modo con AM, recepción ampliada, DMon en P25/NXDN, AES-256 en DMR/P25/NXDN, tonos de permiso estilo Motorola y la
   serie anterior: **lyra XE1POC**.
+- **[ea1nk](https://github.com/ea1nk)**: filtro de recepción RRC de 31 coeficientes y compensación inversa sinc para mejorar la sensibilidad de NXDN48, NXDN96 y dPMR ([PR #551](https://github.com/donttellmeimcute/DM32-nxdn-p25/pull/551)); incluye mediciones de banco y simulaciones. La mejora en sensibilidad RF depende del equipo y queda pendiente de validar en la revisión integrada.
+- **[pyopower/M17Forge](https://github.com/pyopower/M17Forge)** y los autores de **RadioFoundry** aportaron el control automático de ganancia y el limitador de picos para M17 y D-STAR. Se conservan los [avisos MIT](LICENSES/M17Forge/LICENSE) y la adaptación del tono D-STAR de **Jeff Gustafson (jeffgus)**.
 - **9V1BF** ayudó a mejorar D-STAR con capturas de RF y pruebas de interoperabilidad con el IC-705.
 - **Jim Ancona (N1ADJ)** y el **M17 Project**: suite de conformidad y vectores usados en la [prueba local de CRC‑16 de M17](docs/m17-crc-conformance.md).
 

@@ -250,9 +250,7 @@ index 704ba21..4184792 100644
  	    (r >= CE_URCALL && r <= CE_RPT2) ||
  	    (r == CE_AES && (ced_is_p25(&ced_ch) || ced_is_nxdn(&ced_ch))))
  		return ced_air_changed(r);
-@@ -3648,8 +3649,8 @@ static void ced_build(void)
- 			continue;
- 		bool air_row = air && !dstar && ((!m17 && ((r == CE_CONTACT && CONFIG_DMR) || r == CE_ID)) || (r == CE_DMO && p25) ||
+@@ -3650,6 +3651,6 @@ static void ced_build(void)
  				       (r == CE_CODE && !into) || (r == CE_RATE && (nxdn || ysf) && !into) ||
 -				       (r == CE_LOW_DEV && ysf && !into) || (r == CE_DEST && (ysf || m17) && !into) || (r == CE_TRUNK && nxdn && !into));
 -		if (r == CE_CODE || r == CE_RATE || r == CE_LOW_DEV || r == CE_DEST || r == CE_TRUNK ? !air_row : air && (fm_only || (dmr_only && !air_row)))

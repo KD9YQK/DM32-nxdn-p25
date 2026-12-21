@@ -1,0 +1,149 @@
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -162,11 +162,14 @@
+ {
+ 	if (data[1] != 0x5d || data[3] != 0x5f)
+ 		return false;
+-	bool dx = data[2] == 0x51;
++	// The long status and link replies (0x52, 0x42) are the short ones (0x51, 0x41) with the node's position (12 bytes) and
++	// 6 more ahead of its ID (radiofoundry.org/docs/spec/ysf-app 5.2)
++	bool dx = data[2] == 0x51 || data[2] == 0x52;
++	bool wide = data[2] == 0x52 || data[2] == 0x42;
+ 	bool list = data[2] == 0x46;
+ 	// Byte 4 is the sender's model code, not part of the command: YSFGateway sends 0x26, Yaesu nodes their radio's
+ 	// (0x29 and '1' seen on the air)
+-	if (!dx && !list && data[2] != 0x41)
++	if (!dx && !list && !wide && data[2] != 0x41)
+ 		return false;
+ 
+ 	// ETX can itself be the checksum. Only zero or space padding may follow.
+@@ -183,10 +186,17 @@
+ 	if (list)
+ 		return read_directory(data, end, reply);
+ 	reply->command = dx ? YSF_WX_DX : YSF_WX_LINK;
++	unsigned skip = ysf_wx_state_offset(data[2]) - 35u;
++	reply->end = (uint16_t)end;
++	if (end < 36 + skip) {
++		reply->reject = YSF_WX_REJECT_LAYOUT;
++		return true;
++	}
++	uint8_t model = data[4];
++	data += skip;
+ 	// A Yaesu node says '5' when it is in a room (YSFGateway '3'), whatever its model code; the room id follows.
+ 	bool yaesu = data[35] == '5';
+-	reply->end = (uint16_t)end;
+-	if (end < 36 || (dx && data[4] != 0x26 && end != 127))
++	if (dx && !wide && model != 0x26 && end != 127)
+ 		reply->reject = YSF_WX_REJECT_LAYOUT;
+ 	else if (!yaesu && (data[35] < '0' || data[35] > '3'))
+ 		reply->reject = YSF_WX_REJECT_STATE;
+@@ -198,8 +208,8 @@
+ 		return true;
+ 	reply->status = yaesu ? YSF_WX_LINKED : (uint8_t)(data[35] - '0');
+ 	if (reply->status == YSF_WX_LINKED) {
+-		if (end < 57 || !read_id(data + 36, &reply->room)) {
+-			reply->reject = end < 57 ? YSF_WX_REJECT_LAYOUT : YSF_WX_REJECT_ROOM;
++		if (end < 57 + skip || !read_id(data + 36, &reply->room)) {
++			reply->reject = end < 57 + skip ? YSF_WX_REJECT_LAYOUT : YSF_WX_REJECT_ROOM;
+ 			return true;
+ 		}
+ 		read_text(reply->name, data + 41, sizeof(reply->name) - 1);
+--- a/core/ysf/ysf_wiresx.h
++++ b/core/ysf/ysf_wiresx.h
+@@ -3,6 +3,12 @@
+ #define YSF_WIRESX_H
+ 
+ #include "ysf_rx.h"
++
++// Position-bearing replies insert eighteen bytes before the node ID.
++static inline unsigned ysf_wx_state_offset(uint8_t opcode)
++{
++	return (opcode == 0x52 || opcode == 0x42) ? 53u : 35u;
++}
+ 
+ enum { YSF_WX_UNIT = 20, YSF_WX_ID_MAX = 99999,
+        YSF_WX_PAGE = 20, YSF_WX_QUERY = 16, YSF_WX_REQ_MAX = 60 };
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -14,3 +14,4 @@
+ #include "radio/radio_bands.h"
+ #include "ysf/ysf_engine.h"
++#include "ysf/ysf_wiresx.h"
+ #include "ysf/ysf_codeplug.h"
+@@ -388,7 +389,8 @@
+ 	const uint8_t *d = wx_rx.data;
+ 	uint32_t prefix = ((uint32_t)d[1] << 24) | ((uint32_t)d[2] << 16) |
+ 			  ((uint32_t)d[3] << 8) | d[4];
+-	uint8_t state = wx.reply.end > 35 ? d[35] : 0;
++	unsigned offset = ysf_wx_state_offset(d[2]);
++	uint8_t state = wx.reply.end > offset ? d[offset] : 0;
+ 	uint32_t detail = ((uint32_t)reason << 28) | ((uint32_t)d[0] << 20) |
+ 			  ((uint32_t)state << 12) | wx.reply.end;
+ 	__atomic_store_n(&wx_reply_prefix, prefix, __ATOMIC_RELAXED);
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -21,6 +21,7 @@
+ #endif
+ #if CONFIG_YSF
+ #include "ysf/ysf_codeplug.h"
++#include "ysf/ysf_wiresx.h"
+ #endif
+ #if CONFIG_M17
+ #include "m17/m17_codeplug.h"
+@@ -11497,7 +11498,7 @@
+ 		unsigned end = info.reply_detail & 0xfffu;
+ 		sb_hex(&b, info.reply_detail >> 20, 2);
+ 		sb_chr(&b, '/');
+-		if (end > 35)
++		if (end > ysf_wx_state_offset((uint8_t)(info.reply_prefix >> 16)))
+ 			sb_hex(&b, info.reply_detail >> 12, 2);
+ 		else
+ 			sb_str(&b, "--");
+--- a/docs/spec/ysf.md
++++ b/docs/spec/ysf.md
+@@ -238,6 +238,9 @@
+ when linked. Unknown checksum-valid DX formats leave the request open until
+ a supported reply arrives or the timeout displays "Unsupported reply format".
+ Connect and Disconnect recognize `5D 41 5F` with any fourth command byte.
++The long forms of both replies, `5D 52 5F` and `5D 42 5F`
++([ysf-app](https://radiofoundry.org/docs/spec/ysf-app) 5.2), carry the node's position and 6 more bytes
++ahead of its ID: every field after the model code sits 18 bytes later.
+ The checksum, request type and expected room or link state must still match.
+ 
+ For a checksum-valid but unusable DX or acknowledgment, the receiver records
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -826,6 +826,33 @@
+ 		CHECK(delivered == 1 && reply.reject == cases[c].reason && reply.end == end,
+ 		      "diagnose only a complete ACK, case %u", c);
+ 	}
++	// The long replies: 18 bytes (a position, then 6 more) ahead of the node's ID, "12" in no room, "15" in one
++	for (unsigned c = 0; c < 12; c++) {
++		uint8_t msg[200], air[YSF_FRAME_BYTES];
++		bool dx = c & 1, in_room = c & 2, cut = c >= 8;
++		unsigned end = cut ? 53 : 143, delivered = 0;
++		memset(msg, ' ', sizeof msg);
++		msg[0] = 1;
++		memcpy(msg + 1, dx ? "\x5d\x52\x5f\x26" : "\x5d\x42\x5f\x26", 4);
++		memcpy(msg + 5, "52R340\x1c\x20\x1c\x20\x1c\x20" "0W", 14);
++		if (c >= 4)
++			msg[4] = 0x29;
++		memcpy(msg + 23, "01234NODE-1    ", 15);
++		memcpy(msg + 52, in_room ? "15" "00014GB-HUBNET" : "12", in_room ? 16 : 2);
++		msg[end] = 3;
++		msg[end + 1] = wx_node_sum(msg, end + 1);
++		for (unsigned n = 0; wx_node_frame(msg, end + 2, n, air); n++) {
++			ysf_rx_frame_t fr = { .dch_len = 20, .dch2_valid = true };
++			CHECK(ysf_frame_decode(air, &fr.fich, fr.dch, fr.dch2, NULL), "long reply frame decodes");
++			delivered += ysf_wx_rx_frame(&rx, &fr, &reply);
++		}
++		CHECK(delivered == 1 && reply.command == (dx ? YSF_WX_DX : YSF_WX_LINK) && reply.end == end &&
++		      reply.reject == (cut ? YSF_WX_REJECT_LAYOUT : YSF_WX_REJECT_NONE), "long reply %u", c);
++		if (!cut)
++			CHECK(reply.node_id == 1234 && !strcmp(reply.node, "NODE-1") &&
++			      (reply.status == YSF_WX_LINKED) == in_room && reply.room == (in_room ? 14 : 0) &&
++			      !strcmp(reply.name, in_room ? "GB-HUBNET" : ""), "long reply %u fields", c);
++	}
+ 	payload[90] ^= 1;
+ 	for (unsigned i = 1; i <= 3; i++) {
+ 		f.fich.fn = (uint8_t)i;
