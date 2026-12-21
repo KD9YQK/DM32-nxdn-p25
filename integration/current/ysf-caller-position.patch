@@ -263,16 +263,16 @@ index 0d4ce5f9..82d72f96 100644
  	.rx_start = v_start, .rx_voice = v_voice, .rx_end = v_end, .tx_voice = v_tx,
  #if CONFIG_P25 && CONFIG_IMBE
  	.rx_vw = vw_voice, .tx_vw = vw_next,
-@@ -786,6 +889,9 @@ bool radio_ysf_poll(radio_ysf_view_t *v)
- 		strcpy(n.src, ev.rx.src);
- 	}
- 	n.wx_state = wx.view.state;
+@@ -774,6 +877,9 @@ bool radio_ysf_poll(radio_ysf_view_t *v)
+ 			wx.view.rx_kind = ev.rx_rejects != rejects_base ? RADIO_WX_RX_FILTERED : ev.rx.fich.dt + 1;
+ 		count(&ev);
+ 		memset(&n, 0, sizeof(n));
 +#if CONFIG_YSF_GPS
-+	n.pos = v->pos;		// (the caller's position: the radio core's, radio_ysf_heard)
++		n.pos = v->pos;		// (the caller's position: the radio core's, radio_ysf_heard)
 +#endif
- 	settings_view(&n);
- 	bool changed = memcmp(&n, v, sizeof(n)) != 0;
- 	*v = n;
+ 		n.flags = RADIO_YSF_ON;
+ 		if (ev.rx_active) {
+ 			n.flags |= RADIO_YSF_RX;
 diff --git a/core/radio/radio_ysf.h b/core/radio/radio_ysf.h
 index f9772c70..c0868ba8 100644
 --- a/core/radio/radio_ysf.h
@@ -285,28 +285,27 @@ index f9772c70..c0868ba8 100644
  
  // The YSF settings (RAM only, reset at start-up; ysf.md 8.2): the VFO's, and the shape of what is in force
  typedef struct {
-@@ -68,6 +69,11 @@ typedef struct {
- 	char src[YSF_CALLSIGN_LEN + 1];	// its source call sign
- 	uint8_t wx_state;	// RADIO_WX_*; node and room details publish separately
- 	char talk[YSF_CALLSIGN_LEN + 1];	// what PTT calls (the settings' destination)
+@@ -66,5 +67,10 @@ typedef struct {
+ 	uint8_t tx_dt;		// the configured data type for transmission (YSF_DT_*)
+ 	char dest[YSF_CALLSIGN_LEN + 1];	// the call heard's destination call sign
 +#if CONFIG_YSF_GPS
 +	// Where the caller heard now or last is, when its station record said (radio_ysf_heard; docs/spec/position.md
 +	// 9). The radio core fills it
 +	radio_heard_pos_t pos;
 +#endif
- } radio_ysf_view_t;
- 
- // Counters for the debug link (any task reads them; the radio task writes them while YSF runs)
+ 	char src[YSF_CALLSIGN_LEN + 1];	// its source call sign
+ 	uint8_t wx_state;	// RADIO_WX_*; node and room details publish separately
+ 	char talk[YSF_CALLSIGN_LEN + 1];	// what PTT calls (the settings' destination)
 @@ -126,6 +132,12 @@ void radio_ysf_apply(const channel_t *ch, uint16_t number);
  void radio_ysf_monitor(bool on);
- // Every tick: the view and the counters. True when the view changed
- bool radio_ysf_poll(radio_ysf_view_t *v);
 +#if CONFIG_YSF_GPS
 +// Radio task: where the call heard now or last is, from its station record (docs/spec/position.md 9), in 1e-7
 +// degree, with its speed (km/h) and course (0 to 359), RADIO_HEARD_NONE where not said. False: it has not said where
 +// it is (or said it has no position); the outputs then say not known
 +bool radio_ysf_heard(int32_t *lat, int32_t *lon, uint16_t *speed_kmh, uint16_t *course);
 +#endif
+ // Every tick: the view and the counters. True when the view changed
+ bool radio_ysf_poll(radio_ysf_view_t *v);
  
  bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms);
  bool radio_ysf_wx_transmitting(void);

@@ -1,0 +1,120 @@
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+index fb0366d..c48b3e2 100644
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -164,6 +164,8 @@ static bool read_reply(const uint8_t *data, unsigned len, ysf_wx_reply_t *reply)
+ 		return false;
+ 	bool dx = data[2] == 0x51;
+ 	bool list = data[2] == 0x46;
++	// Byte 4 is the sender's model code, not part of the command: YSFGateway sends 0x26, Yaesu nodes their radio's
++	// (0x29 and '1' seen on the air)
+ 	if (!dx && !list && data[2] != 0x41)
+ 		return false;
+ 
+@@ -181,12 +183,12 @@ static bool read_reply(const uint8_t *data, unsigned len, ysf_wx_reply_t *reply)
+ 	if (list)
+ 		return read_directory(data, end, reply);
+ 	reply->command = dx ? YSF_WX_DX : YSF_WX_LINK;
+-	// State 5 means linked only in the captured 127-byte subcode '1' layout.
+-	bool gateway = dx && end == 127 && data[4] == '1' && data[35] == '5';
++	// A Yaesu node says '5' when it is in a room (YSFGateway '3'), whatever its model code; the room id follows.
++	bool yaesu = data[35] == '5';
+ 	reply->end = (uint16_t)end;
+ 	if (end < 36 || (dx && data[4] != 0x26 && end != 127))
+ 		reply->reject = YSF_WX_REJECT_LAYOUT;
+-	else if (!gateway && (data[35] < '0' || data[35] > '3'))
++	else if (!yaesu && (data[35] < '0' || data[35] > '3'))
+ 		reply->reject = YSF_WX_REJECT_STATE;
+ 	else if (!read_id(data + 5, &reply->node_id))
+ 		reply->reject = YSF_WX_REJECT_NODE_ID;
+@@ -194,7 +196,7 @@ static bool read_reply(const uint8_t *data, unsigned len, ysf_wx_reply_t *reply)
+ 		reply->reject = YSF_WX_REJECT_CALL;
+ 	if (reply->reject)
+ 		return true;
+-	reply->status = gateway ? YSF_WX_LINKED : (uint8_t)(data[35] - '0');
++	reply->status = yaesu ? YSF_WX_LINKED : (uint8_t)(data[35] - '0');
+ 	if (reply->status == YSF_WX_LINKED) {
+ 		if (end < 57 || !read_id(data + 36, &reply->room)) {
+ 			reply->reject = end < 57 ? YSF_WX_REJECT_LAYOUT : YSF_WX_REJECT_ROOM;
+diff --git a/docs/spec/ysf.md b/docs/spec/ysf.md
+index b27c030..8eb742e 100644
+--- a/docs/spec/ysf.md
++++ b/docs/spec/ysf.md
+@@ -229,11 +229,14 @@ web editor's `mode_ysf.js` is still to be written against that format.
+ 
+ ## 9. WIRES-X reply compatibility
+ 
+-Find Node recognizes the `5D 51 5F` prefix. A 127-byte DX payload may
+-use a different subcode. Subcode `1` with state `5` in that layout means
+-linked. The node ID and call sign must be valid, as must the room ID when
+-linked. Unknown checksum-valid DX formats leave the request open until a
+-supported reply arrives or the timeout displays "Unsupported reply format".
++Find Node recognizes the `5D 51 5F` prefix. Byte 4 is the sender's model
++code, not part of the command: YSFGateway sends `26`, Yaesu nodes their
++radio's (`1` and `29` seen on the air). A DX payload other than
++YSFGateway's must be the 127-byte layout. State `5`, which Yaesu nodes send
++when in a room, means linked in any layout, a connect reply's too; the room
++ID must follow. The node ID and call sign must be valid, as must the room ID
++when linked. Unknown checksum-valid DX formats leave the request open until
++a supported reply arrives or the timeout displays "Unsupported reply format".
+ Connect and Disconnect recognize `5D 41 5F` with any fourth command byte.
+ The checksum, request type and expected room or link state must still match.
+ 
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 5719990..9ea8830 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13501,8 +13501,10 @@ static void test_ysf_wiresx(void)
+ 	run(1500);
+ 	wx_deliver_message(msg, len, '1', true);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
+-	wx_deliver_message(msg, len, '8', false);  // unsupported state/subcode
++	msg[35] = '8';
++	wx_deliver_message(msg, len, '1', false);  // a state no node is known to send
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	msg[35] = '5';
+ 	wx_deliver_message(msg, len, '1', false);
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(wx.state == RADIO_WX_LINKED && wx.room == 14 && wx.node_id == 54321 &&
+@@ -13581,6 +13583,27 @@ static void test_ysf_wiresx(void)
+ 	wx_deliver_message(msg, len, '9', false);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_LINKED);
+ 
++	// Another Yaesu node (a repeater's, recorded on the air): model code 0x29 in byte 4 and state '5' in a status,
++	// and its connect reply carries 0x29 too
++	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
++	run(1500);
++	len = wx_node_status(msg, true, '5', "43120", "Q1RPT/LINK", 5);
++	wx_deliver_message(msg, len, 0x29, false);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_LINKED && wx.room == 43120 && !strcmp(wx.name, "Q1RPT/LINK"));
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 43120, hz));
++	run(1500);
++	len = wx_node_status(msg, false, '5', "43120", "Q1RPT/LINK", 5);
++	wx_deliver_message(msg, len, 0x29, false);
++	radio_get_ysf_wx(&wx);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_LINKED && wx.room == 43120);
++	// A node held on its room refuses a change: busy, with no room
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 21636, hz));
++	run(1500);
++	len = wx_node_status(msg, false, '1', "", "", 0);
++	wx_deliver_message(msg, len, 0x29, false);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_BUSY);
++
+ 	int before = hw.tx_calls;
+ 	CHECK(ui_svc_ysf_rooms(21, NULL, hz));
+ 	run(1600);
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+index 0fcbab1..80973e6 100644
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -805,7 +805,8 @@ static void testWiresX(void)
+ 	}
+ 	static const struct { uint8_t end, pos, value, reason; } cases[] = {
+ 		{ 12, 5, '0', YSF_WX_REJECT_LAYOUT }, { 40, 5, '0', YSF_WX_REJECT_LAYOUT },
+-		{ 89, 35, '5', YSF_WX_REJECT_STATE }, { 89, 5, 'X', YSF_WX_REJECT_NODE_ID },
++		// '8': a state no node is known to send ('5' is a Yaesu node's linked, in a connect reply too)
++		{ 89, 35, '8', YSF_WX_REJECT_STATE }, { 89, 5, 'X', YSF_WX_REJECT_NODE_ID },
+ 		{ 89, 36, 'X', YSF_WX_REJECT_ROOM },
+ 	};
+ 	for (unsigned c = 0; c < sizeof cases / sizeof cases[0]; c++) {
