@@ -300,6 +300,13 @@ void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32
     _edit(
         tree,
         "core/radio/radio_sm.c",
+        "\tif (sm->standby || sm->hotspot || BENCH_HELD(sm) || sm->ptt || sm->view.scan ||",
+        "\tif (sm->standby || sm->hotspot || BENCH_HELD(sm) || sm->ptt ||\n"
+        "\t    (sm->view.scan && !(am_probe && (sm->view.scan_phase == SCAN_PH_HOLD || sm->view.scan_phase == SCAN_PH_PAUSED))) ||",
+    )
+    _edit(
+        tree,
+        "core/radio/radio_sm.c",
         """\t\tcw_tool_stop(sm, now_ms);
 \t\tif (req->type == RREQ_PTT && req->arg != 0)
 \t\t\treturn;\t// the first press exits receive/practice only""",
@@ -942,8 +949,9 @@ bool ui_home_wf_active(void)
         home_wf_on = ui_svc_setting_get(UI_SET_HOME_WF) != 0;
     }
     const radio_view_t *v = ui_view();
-    return home_wf_on && !ui_st.dual.on && v != NULL && !v->scan &&
-           (v->ch.mode == RADIO_MODE_FM || v->am) && v->state != RS_TX;
+    if (!home_wf_on || v == NULL || v->state == RS_TX) return false;
+    bool scan_ok = !v->scan || v->scan_phase == 2u || v->scan_phase == 4u; /* SCAN_PH_HOLD / SCAN_PH_PAUSED */
+    return scan_ok && (v->ch.mode == RADIO_MODE_FM || v->am);
 }
 
 void ui_home_wf_toggle(void)
