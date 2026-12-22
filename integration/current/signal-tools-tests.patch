@@ -1,0 +1,238 @@
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -280,7 +280,21 @@
+ 	}
+ 	return lost;
+ }
+-#if CONFIG_APRS_AFSK && CONFIG_APRS_DMR && CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF
++#if CONFIG_CW && !CONFIG_APRS
++static bool signal_busy, signal_refuse;
++static uint16_t signal_baud, signal_mark, signal_space;
++static bool afsk_tx_start(const uint8_t *tones, uint16_t nbits, uint16_t baud, uint16_t mark, uint16_t space, uint8_t level)
++{
++	CHECK(tones && nbits && nbits <= 1024u && level && !fm_capture && hw.keyed);
++	signal_baud = baud;
++	signal_mark = mark;
++	signal_space = space;
++	signal_busy = !signal_refuse;
++	return signal_busy;
++}
++static bool afsk_tx_busy(void) { return signal_busy; }
++static void afsk_tx_stop(void) { signal_busy = false; }
++#elif CONFIG_APRS_AFSK && CONFIG_APRS_DMR && CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF
+ static bool afsk_tx_start(const uint8_t *tones, uint16_t nbits, uint16_t baud, uint16_t mark, uint16_t space, uint8_t level)
+ {
+ 	CHECK(tones != NULL && nbits != 0);
+@@ -291,7 +305,7 @@
+ static void afsk_tx_stop(void) {}
+ #endif
+ static const hal_afsk_t fake_afsk = {
+-#if CONFIG_APRS_AFSK && CONFIG_APRS_DMR && CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF
++#if (CONFIG_CW && !CONFIG_APRS) || (CONFIG_APRS_AFSK && CONFIG_APRS_DMR && CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF)
+ 	.tx_start = afsk_tx_start, .tx_busy = afsk_tx_busy, .tx_stop = afsk_tx_stop,
+ #endif
+ 	.rx_start = afsk_rx_start, .rx_stop = afsk_rx_stop, .rx_read = afsk_rx_read, .rx_rate_hz = 8000,
+@@ -15603,6 +15617,100 @@
+     CHECK(hw.tx_calls==0 && !hw.keyed);
+ }
+ 
++static void test_signal_ptt(void)
++{
++	static const uint8_t actions[] = { CW_RX_START, CW_RX_RTTY_START, CW_RX_PSK_START, CW_RX_VIS_START,
++					  CW_RX_DTMF_START, CW_RX_AUDIO_FFT_START };
++	for (unsigned i = 0; i < sizeof actions; ++i) {
++		setup_codeplug();
++		start();
++		sm.set.talk_permit = false;
++		req(RREQ_CW_TOOL, actions[i]);
++		CHECK(sm.view.cw.active && fm_capture);
++		req(RREQ_PTT, 1);
++		CHECK(!sm.view.cw.active && !fm_capture && fm_starts == fm_stops);
++		CHECK(hw.keyed == (actions[i] == CW_RX_AUDIO_FFT_START));
++		req(RREQ_PTT, 0);
++		CHECK(!hw.keyed);
++	}
++	for (unsigned phase = SCAN_PH_LISTEN; phase <= SCAN_PH_PAUSED; ++phase) {
++		setup_codeplug();
++		start();
++		sm.view.scan = SCAN_DUAL;
++		sm.view.scan_phase = phase;
++		req(RREQ_CW_TOOL, CW_RX_DTMF_START);
++		CHECK(!fm_capture && !hw.keyed);
++		req(RREQ_CW_TOOL, CW_RX_VIS_START);
++		CHECK(!fm_capture && !hw.keyed);
++		req(RREQ_CW_TOOL, CW_RX_AUDIO_FFT_START);
++		CHECK(fm_capture == (phase == SCAN_PH_HOLD || phase == SCAN_PH_PAUSED));
++		sm.view.scan_phase = SCAN_PH_RESUME;
++		run(20);
++		CHECK(!fm_capture && !hw.keyed);
++	}
++	setup_codeplug();
++	start();
++	sm.view.ch.rx_only = true;
++	req(RREQ_CW_TOOL, CW_RX_AUDIO_FFT_START);
++	req(RREQ_PTT, 1);
++	CHECK(!hw.keyed && !fm_capture && hw.tx_calls == 0);
++	req(RREQ_PTT, 0);
++	run(1000); // Let the RX-only denial tone finish before another test keys the modem.
++}
++
++#if !CONFIG_APRS
++static void test_signal_data_tx(void)
++{
++	static const uint16_t speeds[][5] = { {45,45,45,50,100}, {31,31,63,63,125} };
++	for (unsigned mode = 1; mode <= 2; ++mode) {
++		for (unsigned i = 0; i < 5; ++i) {
++			setup_codeplug();
++			start();
++			sm.set.talk_permit = false;
++			uint32_t ctl = cw_control_arg(i, mode, CW_SEND_TEXT);
++			req(RREQ_CW_TOOL, mode == 1 ? CW_RX_RTTY_START : CW_RX_PSK_START);
++			CHECK(fm_capture && !hw.keyed);
++			radio_sm_cw_send_text(&sm, "CQ 73", 5, ctl, now);
++			CHECK(hw.keyed && sm.view.cw.rf_tx && signal_busy && !fm_capture);
++			CHECK(signal_baud == speeds[mode - 1][i] && (signal_mark == signal_space) == (mode == 2));
++			if (i == 0) {
++				req(RREQ_PTT, 1);
++				req(RREQ_PTT, 0);
++			} else if (i == 1) {
++				sm.set.tx_inhibit = true;
++				run(20);
++			} else if (i == 2) {
++				sm.view.tot_s = 1;
++				run(1050);
++			} else {
++				signal_busy = false;
++				run(20);
++			}
++			CHECK(!hw.keyed && !sm.view.cw.rf_tx && !sm.data_tx_mode && !signal_busy && hw.tx_calls == 1);
++		}
++		setup_codeplug();
++		start();
++		uint32_t ctl = cw_control_arg(0, mode, CW_SEND_TEXT);
++		sm.view.ch.rx_only = true;
++		radio_sm_cw_send_text(&sm, "CQ", 2, ctl, now);
++		CHECK(sm.view.cw.refused && hw.tx_calls == 0 && !hw.keyed);
++		sm.view.ch.rx_only = false;
++		sm.set.tx_inhibit = true;
++		radio_sm_cw_send_text(&sm, "CQ", 2, ctl, now);
++		CHECK(sm.view.cw.refused && hw.tx_calls == 0 && !hw.keyed);
++		sm.set.tx_inhibit = false;
++		sm.view.am = true;
++		radio_sm_cw_send_text(&sm, "CQ", 2, ctl, now);
++		CHECK(sm.view.cw.refused && hw.tx_calls == 0 && !hw.keyed);
++		sm.view.am = false;
++		signal_refuse = true;
++		radio_sm_cw_send_text(&sm, "CQ", 2, ctl, now);
++		CHECK(sm.view.cw.refused && hw.tx_calls == 1 && !hw.keyed && !sm.view.cw.rf_tx && !signal_busy);
++		signal_refuse = false;
++	}
++}
++#endif
++
+ static void test_cw_rf(void)
+ {
+ 	for (unsigned wide = 0; wide < 2; ++wide) {
+@@ -15737,6 +15845,10 @@
+ 	test_native_audio_tools();
+ 	test_martin_capture();
+ 	test_am_audio_probe();
++	test_signal_ptt();
++#if !CONFIG_APRS
++	test_signal_data_tx();
++#endif
+ 	test_cw_rf();
+ #endif
+ #if (CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF) || CONFIG_M17 || CONFIG_DSTAR
+diff --git a/tests/host/uiSignalToolsTest.c b/tests/host/uiSignalToolsTest.c
+--- a/tests/host/uiSignalToolsTest.c
++++ b/tests/host/uiSignalToolsTest.c
+@@ -12,6 +12,7 @@
+ #define board board_as_declared
+ #include "board.h"
+ #undef board
++#include "radio/scan.h"
+ extern board_t board;
+ 
+ static unsigned failures;
+@@ -467,6 +468,61 @@
+     puts("Signal Tools menu, capture controls and VFO tuning tested");
+ }
+ 
++static void signal_shortcut_test(const sim_geom_t *screen)
++{
++	sim_reset(screen, SIM_MAP_K);
++	CHECK(run("vfokey dlmode:fm"));
++	CHECK(!ui_home_wf_active());
++	CHECK(run("long:ctx wait:600"));
++	CHECK(ui_home_wf_active() && ui_svc_setting_get(UI_SET_HOME_WF));
++	CHECK(sim_view()->cw.active && sim_view()->cw.data_rx == 7);
++	radio_view_t *v = (radio_view_t *)sim_view();
++	v->scan = SCAN_DUAL;
++	ui_st.dual.on = true;
++	v->scan_phase = SCAN_PH_HOLD;
++	CHECK(ui_home_wf_active());
++	v->scan_phase = SCAN_PH_PAUSED;
++	CHECK(ui_home_wf_active());
++	v->scan_phase = SCAN_PH_RESUME;
++	ui_home_wf_sync(true);
++	CHECK(!ui_home_wf_active() && !v->cw.active);
++	ui_st.dual.on = false;
++	v->scan = false;
++	CHECK(run("wait:600"));
++	CHECK(v->cw.active && v->cw.data_rx == 7);
++	ui_st.dual.on = true;
++	ui_home_wf_sync(true);
++	CHECK(!ui_home_wf_active() && !v->cw.active);
++	ui_st.dual.on = false;
++	v->ch.mode = RADIO_MODE_DMR;
++	CHECK(run("wait:600"));
++	CHECK(!ui_home_wf_active() && !v->cw.active);
++	v->ch.mode = RADIO_MODE_FM;
++	CHECK(run("wait:600"));
++	CHECK(v->cw.active && v->cw.data_rx == 7);
++	CHECK(run("long:ctx wait:600"));
++	CHECK(!ui_home_wf_active() && !sim_view()->cw.active && !ui_svc_setting_get(UI_SET_HOME_WF));
++	CHECK(sim_rec.tx_count == 0);
++
++	sim_reset(screen, SIM_MAP_K);
++	CHECK(run("p25 vfokey dlmode:p25 long:0 expect:screen=tg-dial 3 3 4 ok"));
++	CHECK(sim_view()->p25.talk == 334 && sim_rec.tx_count == 0);
++	CHECK(run("long:0 9 9 9 9 9 ok"));
++	CHECK(sim_view()->p25.talk == 334 && sim_rec.tx_count == 0);
++	sim_reset(screen, SIM_MAP_K);
++	CHECK(run("nxdn vfokey dlmode:nxdn long:0 expect:screen=tg-dial 1 2 quick 3 ok"));
++	CHECK(sim_view()->nxdn.talk == 13 && sim_rec.tx_count == 0);
++
++	static const ui_scr_t screens[] = {SCR_RTTY_RX, SCR_PSK_RX, SCR_MORSE};
++	for (unsigned i = 0; i < sizeof screens / sizeof *screens; ++i) {
++		sim_reset(screen, SIM_MAP_K);
++		CHECK(run("vfokey dlmode:fm"));
++		ui_push(screens[i], 0);
++		CHECK(run("quick expect:screen=data-kb ok quick back"));
++		CHECK(ui_frame()->scr == screens[i] && sim_rec.tx_count == 0 && !sim_view()->cw.rf_tx);
++	}
++}
++
+ int main(void)
+ {
+ 	const sim_geom_t *screen = sim_geom_find("160x128");
+@@ -477,6 +533,7 @@
+ #endif
+ 	signal_tools_access_test(screen);
+ 	pc_menu_access_test(screen);
++	signal_shortcut_test(screen);
+ 	frequency_copy_test(screen);
+ 	monitor_rx_bands_test(screen);
+ 	monitor_analog_test(screen);
+@@ -488,6 +545,9 @@
+     sim_reset(screen,SIM_MAP_K);
+     if(run("vfokey dlmode:fm 1 4 5 5 ok")){
+         ui_push(SCR_MONITOR_SCAN,0);
++        ui_item_t skip = {0};
++        ui_scr[SCR_MONITOR_SCAN]->item(7, &skip);
++        CHECK(strcmp(skip.label, "Skip unknown") == 0);
+         CHECK(select_named_tool(SCR_MONITOR_SCAN,"Center on RX"));
+         const ui_scr_def_t *menu=ui_scr[SCR_MONITOR_SCAN];
+         ui_item_t lo={0},hi={0},step={0};

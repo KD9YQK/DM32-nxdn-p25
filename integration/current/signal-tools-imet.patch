@@ -1,0 +1,72 @@
+diff --git a/core/aprs/imet.h b/core/aprs/imet.h
+index cd4169d..691d77c 100644
+--- a/core/aprs/imet.h
++++ b/core/aprs/imet.h
+@@ -48,12 +48,30 @@ static inline uint16_t imet_u16(const uint8_t *p)
+ { return (uint16_t)(p[0] | (uint16_t)p[1] << 8); }
+ static inline uint32_t imet_u24(const uint8_t *p)
+ { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16; }
+-static inline float imet_float(const uint8_t *p)
++/* Exact IEEE-754 float -> scaled integer conversion without soft-float math.
++ * Returns false on NaN, Inf, or value outside [min_i, max_i] after scaling. */
++static inline bool imet_f32_scaled(const uint8_t *p, uint32_t scale, int32_t min_i, int32_t max_i, int32_t *out)
+ {
+     uint32_t x = imet_u24(p) | (uint32_t)p[3] << 24;
+-    float f;
+-    memcpy(&f, &x, sizeof f);
+-    return f;
++    bool neg = (x >> 31) != 0u;
++    int32_t exp = (int32_t)((x >> 23) & 0xffu) - 127;
++    uint32_t mant = x & 0x7fffffu;
++    if (exp == 128) return false; /* NaN or Inf */
++    if (exp == -127 && mant == 0u) { *out = 0; return true; }
++    uint64_t val = (uint64_t)(mant | 0x800000u) * (uint64_t)scale;
++    int32_t shift = 23 - exp;
++    if (shift >= 64) val = 0u;
++    else if (shift > 0) val >>= shift;
++    else if (shift < 0) {
++        if (-shift >= 40) return false;
++        uint64_t limit = (uint64_t)(max_i > 0 ? max_i : -min_i);
++        if (val > (limit >> (-shift))) return false;
++        val <<= (-shift);
++    }
++    int64_t signed_val = neg ? -(int64_t)val : (int64_t)val;
++    if (signed_val < (int64_t)min_i || signed_val > (int64_t)max_i) return false;
++    *out = (int32_t)signed_val;
++    return true;
+ }
+ static inline uint8_t imet_length(uint8_t id)
+ {
+@@ -74,24 +92,25 @@ static inline bool imet_packet(imet_decoder_t *d, const uint8_t *p, size_t n, ui
+         return false;
+     imet_view_t *v = &d->view;
+     if (p[1] == 2 || p[1] == 5) {
+-        float a = imet_float(p + 2), b = imet_float(p + 6);
++        int32_t lat_e7 = 0, lon_e7 = 0;
+         unsigned t = p[1] == 5 ? 25u : 13u;
+-        if (!(a >= -90.0f && a <= 90.0f && b >= -180.0f && b <= 180.0f) ||
++        if (!imet_f32_scaled(p + 2, 10000000u, -900000000, 900000000, &lat_e7) ||
++            !imet_f32_scaled(p + 6, 10000000u, -1800000000, 1800000000, &lon_e7) ||
+             p[t] > 23 || p[t+1] > 59 || p[t+2] > 60)
+             return false;
+         if (!v->gps_valid || d->gps_crc != crc || now - v->gps_ms >= 500u)
+             ++v->gps_packets;
+         d->gps_crc = crc;
+         v->gps_ms = now; v->gps_valid = true;
+-        v->lat_e7 = (int32_t)((double)a * 10000000.0);
+-        v->lon_e7 = (int32_t)((double)b * 10000000.0);
++        v->lat_e7 = lat_e7;
++        v->lon_e7 = lon_e7;
+         v->altitude_m = (int32_t)imet_u16(p + 10) - 5000;
+         v->satellites = p[12]; v->hour = p[t]; v->minute = p[t+1]; v->second = p[t+2];
+         v->ascent_valid = false;
+         if (p[1] == 5) {
+-            float up = imet_float(p + 21);
+-            if (up >= -300.0f && up <= 300.0f) {
+-                v->ascent_centi_ms = (int16_t)(up * 100.0f);
++            int32_t up = 0;
++            if (imet_f32_scaled(p + 21, 100u, -30000, 30000, &up)) {
++                v->ascent_centi_ms = (int16_t)up;
+                 v->ascent_valid = true;
+             }
+         }

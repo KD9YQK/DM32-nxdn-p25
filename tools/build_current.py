@@ -508,6 +508,8 @@ def main():
 		'units', 'saver', 'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'caller-details', 'networks',
 		'repeaters'),
 		help='opt-in feature for a custom image, repeatable within the same family')
+	ap.add_argument('--modem-free', '--signal-tools', action='store_true',
+	                help='DM32 Signal Tools without MMDVM hotspot, PPP or DMR IP gateway (keeps serial CPS, voice and satellite)')
 	ap.add_argument('--lto', action='store_true', help='enable link-time optimization for the firmware image')
 	ap.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
 	ap.add_argument('--variant', choices=RELEASE_VARIANTS, default='full', help='firmware preset')
@@ -549,6 +551,15 @@ def main():
 	ap.add_argument('--tetra-board', choices=('dm32', 'dm1801pro'), default='dm32',
 	                help='select the handheld for --tetra')
 	args = ap.parse_args()
+	if args.modem_free:
+		if (args.tetra or args.tetra_board != 'dm32' or args.p25_phase2 or args.dstar_tx_gmsk or
+		    args.extended_fm or args.extended_tx or args.bench_tx_1p25m or args.extension):
+			ap.error('--modem-free is a separate DM32 Signal Tools profile')
+		if args.variant != 'full' or args.without or not args.dstar or args.no_m17 or args.no_mdc1200:
+			ap.error('--modem-free requires the Full voice and application modules')
+		if args.tree and args.tree.resolve() in {
+		        (ROOT / 'build' / name).resolve() for name in ('tetra', 'tetra-dm1801pro', 'current', 'p25-phase2')}:
+			ap.error('--modem-free needs a dedicated build tree')
 	if args.tetra_board != 'dm32' and not args.tetra:
 		ap.error('--tetra-board requires --tetra')
 	if args.tetra:
@@ -572,7 +583,7 @@ def main():
 	disabled = set(args.without)
 	if not args.dstar or args.variant != 'full' or 'p25' in disabled:
 		disabled.add('dstar')
-	if 'satellite' in args.with_modules:
+	if 'satellite' in args.with_modules and not args.modem_free:
 		disabled.update(('dstar', 'm17'))
 	if args.no_m17 or args.variant != 'full' or {'p25', 'nxdn', 'ysf'} <= disabled:
 		disabled.add('m17')
@@ -586,6 +597,8 @@ def main():
 	build_tree = 'p25-phase2' if args.p25_phase2 else 'current'
 	if args.dstar_tx_gmsk:
 		build_tree += '-dstar-gmsk'
+	if args.modem_free:
+		build_tree += '-modem-free'
 	tree = (args.tree or ROOT / 'build' / build_tree).resolve()
 	# Release presets share the same prepared source tree; CONFIG_DSTAR selects what is compiled.
 	# --lang selects the catalogs to compile; English is always built. The start language is English unless
@@ -721,6 +734,11 @@ def main():
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'lossless-ui-decode.patch', cwd=tree)
+	if args.modem_free:
+		# Keep the shared iMet decoder and the stock monitor, UI and TX path intact in all other builds.
+		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-imet.patch', cwd=tree)
+		run('python3', ROOT / 'tools/integrate_signal_tools.py', tree, cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-tests.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetra:
 		patches = ['tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch']
@@ -758,7 +776,7 @@ def main():
 		version = version[:11] + '-x' + profile
 	custom = (args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options
 	          or args.p25_phase2 or args.dstar_tx_gmsk or args.lang or args.default_lang or args.lto or extra)
-	preset = 'custom' if custom else args.variant
+	preset = 'custom' if custom or args.modem_free else args.variant
 	options = {name: 'n' for key, name in OPTIONAL_MODULES.items() if key in disabled}
 	options['M17'] = 'n' if 'm17' in disabled else 'y'
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
@@ -780,8 +798,12 @@ def main():
 	                else 'n' for key, name in EXPERIMENTAL_MODULES.items()})
 	# The published Full image has a satellite store. Keep the dedicated
 	# --with satellite preset and custom/Phase 2 configurations independent.
-	if preset == 'full':
+	if preset == 'full' or args.modem_free:
 		options['SATELLITE_TLE'] = 'y'
+	if args.modem_free:
+		version += '-sig'
+		# Leave room for FFT/SSTV buffers and the voice stacks. Serial CPS stays on.
+		options.update(HOTSPOT='n', HOTSPOT_SPLIT='n', HOTSPOT_M17='n', NET_PPP='n', DMR_IP_GATEWAY='n')
 	for feature in sorted(caller):
 		options[feature.upper().replace('-', '_')] = 'y'
 	if 'units' in extra:
@@ -799,9 +821,14 @@ def main():
 		               LANG_ES='y', LANG_DEFAULT_ES='y')
 		if args.tetra_board == 'dm1801pro':
 			options.update(UI_KAWAII='n', MONITOR_SCAN='n', CW='n')
-	run('make', '-j%d' % args.jobs, 'BOARD=' + args.tetra_board, 'CROSS=' + args.cross, 'GITVERSION=' + version,
-	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *extended_options, *lto_options,
-	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)
+	make_args = ('BOARD=' + args.tetra_board, 'CROSS=' + args.cross, 'GITVERSION=' + version, 'GITDIRTY=',
+	             'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset,
+	             *variant, *bench_options, *extended_options, *lto_options,
+	             *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options)
+	run('make', '-j%d' % args.jobs, *make_args, 'all', 'stack-check', cwd=tree)
+	if args.modem_free:
+		config = out('make', '-s', *make_args, 'print-config', cwd=tree)
+		(tree / 'signal-tools-build-config.txt').write_text(config + '\n')
 
 
 if __name__ == '__main__':

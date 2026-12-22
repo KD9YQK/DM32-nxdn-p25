@@ -224,6 +224,13 @@ incluso con el squelch cerrado. **Arriba/Abajo** cambia la ventana entre 2, 5, 1
 **OK** alterna entre escala fija (−150 a −30 dBm) y automática. La escala fija conserva la referencia
 al girar una antena direccional. Los huecos indican que faltó una lectura del receptor.
 
+## Signal Tools para DM-32UV
+
+La [variante opcional Signal Tools](experiments/signal-tools/RX-FOCUS.md) de
+[mjwgeek](https://github.com/mjwgeek) añade cascada de audio, SSTV, RTTY, PSK y
+teclado en pantalla. Se compila con `python3 tools/build_current.py --signal-tools`.
+Para TETRA, conserva la imagen TETRA de tu modelo. Los perfiles usan binarios independientes.
+
 ## Frequency Scan y Morse incluidos
 
 El escaneo VFO recorre todas las bandas RX activas. Con **RX past bands**
