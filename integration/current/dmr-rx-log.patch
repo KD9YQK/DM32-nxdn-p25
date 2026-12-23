@@ -1,0 +1,1697 @@
+diff --git a/boards/dm32/config.mk b/boards/dm32/config.mk
+index 3ace6cd..48c8267 100644
+--- a/boards/dm32/config.mk
++++ b/boards/dm32/config.mk
+@@ -33,6 +33,7 @@ CONFIG_DIGITAL_RX_TRIM ?= $(CONFIG_DMR)
+ # Include the full receive table in VFO scans by default; an explicit Tools > RX past bands choice is preserved.
+ CONFIG_RX_EXT_ON ?= y
+ CONFIG_RSSI_GRAPH ?= y
++CONFIG_DMR_RXLOG ?= $(CONFIG_DMR)
+ # Frequency Scan and Morse are ordinary tools; explicit build switches can omit either.
+ CONFIG_MONITOR_SCAN ?= $(if $(and $(filter y,$(CONFIG_FM)),$(filter y,$(CONFIG_VFO))),y,n)
+ CONFIG_CW ?= $(if $(and $(filter y,$(CONFIG_FM)),$(filter y,$(CONFIG_VFO)),$(filter y,$(CONFIG_BEEP))),y,n)
+diff --git a/config/features.mk b/config/features.mk
+index e4d9019..42a0c09 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -413,6 +413,16 @@ $(error MDC1200 needs APRS_AFSK=y (the AFSK sender))
+ endif
+ endif
+ 
++# Tools > DMR log: what each received DMR burst means (slot, color code, kind, source, destination), as a DSD console.
++# About 1.2 KB of RAM for 48 entries; receive only.
++CONFIG_DMR_RXLOG ?= n
++FEATURES += DMR_RXLOG
++ifeq ($(CONFIG_DMR_RXLOG),y)
++ifneq ($(CONFIG_DMR),y)
++$(error DMR_RXLOG needs DMR=y)
++endif
++endif
++
+ # Tools > RSSI graph: a time history for the tuned receive frequency.
+ CONFIG_RSSI_GRAPH ?= n
+ FEATURES += RSSI_GRAPH UI_BUBBLES UI_BUBBLE_FONT
+diff --git a/core/config.h b/core/config.h
+index 877ba23..6d7041a 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -438,6 +438,9 @@
+ #ifndef CONFIG_GPS_UTM
+ #define CONFIG_GPS_UTM			CONFIG_GPS_SKY
+ #endif
++#ifndef CONFIG_DMR_RXLOG
++#define CONFIG_DMR_RXLOG		0
++#endif
+ #ifndef CONFIG_RSSI_GRAPH
+ #define CONFIG_RSSI_GRAPH		0
+ #endif
+diff --git a/core/dmr/call/dmr_call.c b/core/dmr/call/dmr_call.c
+index 242ce79..056f744 100644
+--- a/core/dmr/call/dmr_call.c
++++ b/core/dmr/call/dmr_call.c
+@@ -7,6 +7,9 @@
+ #include <string.h>
+ #include "dmr/call/dmr_call.h"
+ #include "config.h"
++#if CONFIG_DMR_RXLOG
++#include "dmr/call/dmr_rxlog.h"
++#endif
+ #include "dmr/fec/dmrCach.h"
+ #include "dmr/fec/dmrFec.h"
+ #if CONFIG_SFR
+@@ -1296,6 +1299,10 @@ static void rx_burst(const dmr_burst_t *b, uint32_t now, uint32_t slot)
+ 	}
+ 	s.last_any_ms = now;
+ 	s.any_seen = true;
++#if CONFIG_DMR_RXLOG
++	// Before any filter: the log shows what is on the air (every color code and slot the modem hands over)
++	dmr_rxlog_burst(b, now, ts_known(b) ? (uint8_t)b->ts : 0, cc_known(b));
++#endif
+ 
+ 	if (cc_other(b) ||
+ 	    (!sfr_both() && s.rx != RXC_NONE && s.rx_cc_known && cc_known(b) && b->crc_ok &&
+diff --git a/core/dmr/call/dmr_rxlog.c b/core/dmr/call/dmr_rxlog.c
+new file mode 100644
+index 0000000..e282754
+--- /dev/null
++++ b/core/dmr/call/dmr_rxlog.c
+@@ -0,0 +1,508 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// DMR receive log (dmr_rxlog.h). Layouts: ETSI TS 102 361-1 (LC 7.1, PI header 7.2, data header 9.3), -2 (CSBK 7.1)
++// and -4 (Tier III CSBKs); the CRC masks as in sfrDataBurstCrcOk.
++#include "config.h"
++#if CONFIG_DMR_RXLOG
++#include <string.h>
++#include "dmr/call/dmr_rxlog.h"
++#include "dmr/call/dmr_lc.h"
++
++#define MASK_CSBK	0xA5A5u
++#define MASK_MBC_HDR	0xAAAAu
++#define MASK_DATA_HDR	0xCCCCu
++#define MASK_PI		0x6969u
++
++// The slot's last entry and its call, so a repeated burst is one line and a terminator knows how long the call ran
++typedef struct {
++	bool have;		// last_* hold an entry
++	uint8_t kind, op;
++	uint32_t src, dst;
++	uint32_t last_ms;	// the last time the same event was heard (an entry or a repeat folded into it)
++	bool call;		// voice going on this slot
++	uint32_t call_src, call_dst;
++	uint32_t call_start_ms, call_voice_ms;
++} slot_t;
++
++// Periodic CSBKs (beacons) heard lately: one entry while they keep coming, whatever their payload (a Capacity Plus
++// data window announcement counts up in every one) and whichever slot they were heard on, the slot being unknown for
++// some of them
++typedef struct {
++	uint8_t op, fid;
++	uint32_t ms;		// 0: empty
++} beacon_t;
++
++static dmr_rxlog_entry_t ring[DMR_RXLOG_SIZE];
++static uint32_t head;		// the newest entry's seq
++static uint32_t bad;
++static slot_t slots[3];		// slot 0 = unknown, 1, 2
++static beacon_t beacons[4];
++
++static uint32_t id24(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
++}
++
++// The 16-bit CRC at bytes 10-11 with the data type's mask, or with none (the HR-C6000 may take it off in its RX RAM).
++// Returns 0 bad, 1 masked, 2 unmasked
++static int crc16_check(const dmr_burst_t *b, uint16_t mask)
++{
++	if (b->len < 12)
++		return b->crc_ok ? 1 : 0;	// the modem's word only
++	uint16_t got = (uint16_t)((b->payload[10] << 8) | b->payload[11]);
++	uint16_t crc = dmr_crc_ccitt(b->payload, 10);
++	if ((uint16_t)(crc ^ mask) == got)
++		return 1;
++	return crc == got ? 2 : 0;
++}
++
++// The full LC of a header or terminator from its own bits, as dmr_call's rx_header_lc (masked, then unmasked)
++static bool header_lc(const dmr_burst_t *b, uint8_t mask, uint8_t lc[DMR_LC_BYTES], uint8_t *flags)
++{
++	if (b->len >= DMR_LC_FULL_BYTES) {
++		if (dmr_lc_decode_full(b->payload, mask, lc) >= 0)
++			return true;
++		if (dmr_lc_decode_full(b->payload, 0, lc) >= 0) {
++			*flags |= RXF_UNMASKED;
++			return true;
++		}
++		return false;
++	}
++	if (b->lc_valid && b->crc_ok) {
++		memcpy(lc, b->lc, DMR_LC_BYTES);
++		return true;
++	}
++	return false;
++}
++
++static void put(const dmr_rxlog_entry_t *e)
++{
++	uint32_t n = head + 1u;
++	if (n == 0)
++		n = 1;	// 0 means "being written"
++	dmr_rxlog_entry_t *slot = &ring[n % DMR_RXLOG_SIZE];
++
++	__atomic_store_n(&slot->seq, 0, __ATOMIC_RELAXED);
++	__atomic_thread_fence(__ATOMIC_RELEASE);
++	*slot = *e;	// e->seq is 0: still "being written"
++	__atomic_thread_fence(__ATOMIC_RELEASE);
++	__atomic_store_n(&slot->seq, n, __ATOMIC_RELAXED);
++	__atomic_store_n(&head, n, __ATOMIC_RELEASE);
++}
++
++// One event on slot ts: logged, or folded into the slot's last entry when it is the same and heard again soon
++static void event(dmr_rxlog_entry_t *e, uint32_t now)
++{
++	slot_t *s = &slots[e->ts < 3 ? e->ts : 0];
++
++	if (s->have && s->kind == e->kind && s->op == e->op && s->src == e->src && s->dst == e->dst &&
++	    (uint32_t)(now - s->last_ms) < DMR_RXLOG_HOLD_MS) {
++		s->last_ms = now;
++		return;
++	}
++	s->have = true;
++	s->kind = e->kind;
++	s->op = e->op;
++	s->src = e->src;
++	s->dst = e->dst;
++	s->last_ms = now;
++	e->ms = now;
++	put(e);
++}
++
++static void lc_fields(dmr_rxlog_entry_t *e, const uint8_t lc[DMR_LC_BYTES])
++{
++	dmr_lc_t l;
++
++	dmr_lc_unpack(lc, &l);
++	e->op = l.flco;
++	e->fid = l.fid;
++	e->svc = l.svc;
++	e->src = l.src;
++	e->dst = l.dst;
++	e->flags |= RXF_ADDR;
++	if (l.flco == DMR_FLCO_GROUP_VOICE)
++		e->flags |= RXF_GROUP;
++	if (l.svc & DMR_SVC_EMERGENCY)
++		e->flags |= RXF_EMERG;
++	if (l.svc & DMR_SVC_PRIVACY)
++		e->flags |= RXF_PRIV;
++}
++
++static void call_start(slot_t *s, uint32_t src, uint32_t dst, uint32_t now)
++{
++	if (!s->call || s->call_src != src || s->call_dst != dst) {
++		s->call = true;
++		s->call_src = src;
++		s->call_dst = dst;
++		s->call_start_ms = now;
++	}
++	s->call_voice_ms = now;
++}
++
++// Standard (FID 0) CSBKs whose bytes 4-6 are the target and 7-9 the source (TS 102 361-2 7.1.2, -4 7.1.1.1)
++static bool csbk_addressed(uint8_t op, uint8_t fid)
++{
++	if (fid != 0)
++		return false;
++	switch (op) {
++	case 0x04: case 0x05: case 0x1F: case 0x20: case 0x24: case 0x26: case 0x27: case 0x38: case 0x3D:
++		return true;
++	default:
++		return op >= 48 && op <= 56;	// Tier III grants
++	}
++}
++
++static bool csbk_group(const uint8_t *p, uint8_t op)
++{
++	if (op == 0x3D)
++		return (p[2] & 0x40) != 0;	// preamble: group / individual
++	return op == 49 || op == 50 || op == 52;	// talkgroup voice, broadcast and data grants
++}
++
++// CSBKs a base station repeats on its own: Tier III Aloha and broadcasts, Capacity Plus status, neighbors, data window
++static bool csbk_beacon(uint8_t op, uint8_t fid)
++{
++	if (fid == 0)
++		return op == 25 || op == 40;
++	if (fid == 0x10)
++		return op == 41 || op == 59 || op == 62;
++	return false;
++}
++
++// True when this beacon was heard within DMR_RXLOG_BEACON_MS (then only its time is renewed)
++static bool beacon_seen(beacon_t *bc, uint8_t op, uint8_t fid, uint32_t now)
++{
++	for (unsigned i = 0; i < 4; i++) {
++		if (bc[i].ms && bc[i].op == op && bc[i].fid == fid) {
++			bool recent = (uint32_t)(now - bc[i].ms) < DMR_RXLOG_BEACON_MS;
++			bc[i].ms = now ? now : 1;
++			return recent;
++		}
++	}
++	// A new one: an empty place, else the one heard longest ago
++	unsigned pick = 0;
++	for (unsigned i = 0; i < 4; i++) {
++		if (!bc[i].ms) {
++			pick = i;
++			break;
++		}
++		if ((uint32_t)(now - bc[i].ms) > (uint32_t)(now - bc[pick].ms))
++			pick = i;
++	}
++	bc[pick].op = op;
++	bc[pick].fid = fid;
++	bc[pick].ms = now ? now : 1;
++	return false;
++}
++
++static void csbk(dmr_rxlog_entry_t *e, const dmr_burst_t *b, uint16_t mask, uint32_t now)
++{
++	int c = crc16_check(b, mask);
++	if (!c) {
++		bad++;
++		return;
++	}
++	const uint8_t *p = b->payload;
++	if (c == 2)
++		e->flags |= RXF_UNMASKED;
++	e->op = p[0] & 0x3F;
++	e->fid = p[1];
++	if (e->kind == RXL_CSBK && csbk_beacon(e->op, e->fid) &&
++	    beacon_seen(beacons, e->op, e->fid, now))
++		return;
++	e->b2 = p[2];
++	e->b3 = p[3];
++	if (csbk_addressed(e->op, e->fid)) {
++		e->dst = id24(&p[4]);
++		e->src = id24(&p[7]);
++		e->flags |= RXF_ADDR;
++		if (csbk_group(p, e->op))
++			e->flags |= RXF_GROUP;
++	} else {
++		// Unknown layout: keep the raw bytes 4-9 for the screen
++		e->dst = id24(&p[4]);
++		e->src = id24(&p[7]);
++	}
++	event(e, now);
++}
++
++static void data_header(dmr_rxlog_entry_t *e, const dmr_burst_t *b, uint32_t now)
++{
++	int c = crc16_check(b, MASK_DATA_HDR);
++	if (!c) {
++		bad++;
++		return;
++	}
++	const uint8_t *p = b->payload;
++	if (c == 2)
++		e->flags |= RXF_UNMASKED;
++	uint8_t dpf = p[0] & 0x0F;
++	e->op = dpf;
++	if (dpf == 0x0F) {
++		// Proprietary header (after a header with SAP 9): SAP in octet 0's high nibble, MFID in octet 1, octets 2-7
++		// the maker's
++		e->b2 = p[0] >> 4;
++		e->fid = p[1];
++		e->dst = id24(&p[2]);
++		e->src = id24(&p[5]);
++		event(e, now);
++		return;
++	}
++	if (p[0] & 0x80)
++		e->flags |= RXF_GROUP;
++	if (p[0] & 0x40)
++		e->flags |= RXF_CONF;	// A: response requested
++	e->dst = id24(&p[2]);
++	e->src = id24(&p[5]);
++	e->flags |= RXF_ADDR;
++	switch (dpf) {
++	case 0x01:	// response: class, type and status in byte 9
++		e->b2 = p[9];
++		e->b3 = p[8] & 0x7F;
++		break;
++	case 0x02:
++	case 0x03:
++		e->b2 = p[1] >> 4;
++		e->b3 = p[8] & 0x7F;	// blocks to follow
++		break;
++	case 0x00:
++		e->b2 = p[1] >> 4;
++		e->b3 = (uint8_t)((p[8] & 0x03) + 1u);	// UDT: appended blocks
++		break;
++	default:
++		e->b2 = p[1] >> 4;
++		e->b3 = (uint8_t)(((p[0] & 0x30) | (p[1] & 0x0F)));	// short data: appended blocks
++		break;
++	}
++	event(e, now);
++}
++
++void dmr_rxlog_burst(const dmr_burst_t *b, uint32_t now, uint8_t ts, bool cc_valid)
++{
++	if (b->kind == DMR_BURST_IDLE || b->kind == DMR_BURST_EMPTY)
++		return;
++	slot_t *s = &slots[ts < 3 ? ts : 0];
++	dmr_rxlog_entry_t e;
++	uint8_t lc[DMR_LC_BYTES];
++
++	memset(&e, 0, sizeof e);
++	e.ts = ts < 3 ? ts : 0;
++	e.cc = cc_valid && b->crc_ok ? (uint8_t)(b->cc & 0x0F) : 0xFF;
++	e.rssi = b->rssi_dbm < -128 ? -128 : b->rssi_dbm > 0 ? 0 : (int8_t)b->rssi_dbm;
++	if (b->sync == DMR_SYNC_BS)
++		e.flags |= RXF_BS;
++
++	switch (b->kind) {
++	case DMR_BURST_VOICE_LC_HEADER:
++		if (!header_lc(b, DMR_RS_MASK_VOICE_HEADER, lc, &e.flags)) {
++			bad++;
++			return;
++		}
++		e.kind = RXL_VOICE_HDR;
++		lc_fields(&e, lc);
++		call_start(s, e.src, e.dst, now);
++		event(&e, now);
++		break;
++	case DMR_BURST_TERMINATOR_LC:
++		if (!header_lc(b, DMR_RS_MASK_TERMINATOR, lc, &e.flags)) {
++			bad++;
++			return;
++		}
++		e.kind = RXL_TERM;
++		lc_fields(&e, lc);
++		if (s->call) {
++			uint32_t ds = (now - s->call_start_ms) / 100u;
++			e.dur_ds = ds > 0xFFFFu ? 0xFFFFu : (uint16_t)ds;
++		}
++		s->call = false;
++		event(&e, now);
++		break;
++	case DMR_BURST_VOICE: {
++		bool fresh = !s->call || (uint32_t)(now - s->call_voice_ms) >= DMR_RXLOG_CALL_MS;
++		if (fresh)
++			s->call = false;
++		if (b->lc_valid && dmr_lc_is_voice(b->lc)) {
++			dmr_lc_t l;
++			dmr_lc_unpack(b->lc, &l);
++			if (!s->call || s->call_src != l.src || s->call_dst != l.dst) {
++				e.kind = RXL_VOICE_LC;
++				lc_fields(&e, b->lc);
++				call_start(s, l.src, l.dst, now);
++				event(&e, now);
++				break;
++			}
++		}
++		if (!s->call) {
++			e.kind = RXL_VOICE;
++			call_start(s, 0, 0, now);
++			event(&e, now);
++		}
++		s->call_voice_ms = now;
++		break;
++	}
++	case DMR_BURST_PI_HEADER: {
++		int c = crc16_check(b, MASK_PI);
++		if (!c) {
++			bad++;
++			return;
++		}
++		e.kind = RXL_PI;
++		e.op = b->payload[0];
++		e.b2 = b->payload[b->len >= 10 ? 2 : 1];
++		if (b->len >= 10) {
++			e.dst = id24(&b->payload[7]);
++			e.flags |= RXF_ADDR;
++		}
++		e.flags |= RXF_PRIV;
++		event(&e, now);
++		break;
++	}
++	case DMR_BURST_CSBK:
++		e.kind = RXL_CSBK;
++		csbk(&e, b, MASK_CSBK, now);
++		break;
++	case DMR_BURST_MBC_HEADER:
++		e.kind = RXL_MBC;
++		csbk(&e, b, MASK_MBC_HDR, now);
++		break;
++	case DMR_BURST_DATA_HEADER:
++		e.kind = RXL_DATA_HDR;
++		data_header(&e, b, now);
++		break;
++	case DMR_BURST_USBD:
++		if (!b->crc_ok)
++			return;
++		e.kind = RXL_USBD;
++		e.op = b->payload[0];
++		event(&e, now);
++		break;
++	default:
++		break;	// data blocks, MBC continuations: their header said what they are
++	}
++}
++
++uint32_t dmr_rxlog_head(void)
++{
++	return __atomic_load_n(&head, __ATOMIC_ACQUIRE);
++}
++
++bool dmr_rxlog_get(uint32_t seq, dmr_rxlog_entry_t *out)
++{
++	if (seq == 0)
++		return false;
++	const dmr_rxlog_entry_t *e = &ring[seq % DMR_RXLOG_SIZE];
++
++	if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) != seq)
++		return false;
++	*out = *e;
++	__atomic_thread_fence(__ATOMIC_ACQUIRE);
++	return __atomic_load_n(&e->seq, __ATOMIC_RELAXED) == seq && out->seq == seq;
++}
++
++uint32_t dmr_rxlog_bad(void)
++{
++	return __atomic_load_n(&bad, __ATOMIC_RELAXED);
++}
++
++void dmr_rxlog_clear(void)
++{
++	// From the UI task: entries are dropped by marking them, the writer's next put starts over cleanly
++	for (unsigned i = 0; i < DMR_RXLOG_SIZE; i++)
++		__atomic_store_n(&ring[i].seq, 0, __ATOMIC_RELAXED);
++	memset(slots, 0, sizeof slots);
++	memset(beacons, 0, sizeof beacons);
++	__atomic_store_n(&bad, 0, __ATOMIC_RELAXED);
++}
++
++const char *dmr_rxlog_kind_name(uint8_t kind)
++{
++	static const char *const names[RXL_KIND_COUNT] = {
++		[RXL_VOICE_HDR] = "Voice hdr", [RXL_VOICE_LC] = "Voice LC", [RXL_VOICE] = "Voice",
++		[RXL_TERM] = "Term LC", [RXL_PI] = "PI hdr", [RXL_CSBK] = "CSBK", [RXL_MBC] = "MBC hdr",
++		[RXL_DATA_HDR] = "Data hdr", [RXL_USBD] = "USBD",
++	};
++	return kind < RXL_KIND_COUNT && names[kind] ? names[kind] : "?";
++}
++
++// Tier II and Tier III share some numbers (31, 32, 56): the conventional name is given
++const char *dmr_rxlog_csbk_name(uint8_t op, uint8_t fid)
++{
++	if (fid == 0x10) {
++		// Motorola (MOTOTRBO Capacity Plus), as SDRTrunk and DSD-FME name them
++		switch (op) {
++		case 31: return "Cap+ alert";
++		case 32: return "Cap+ alert ack";
++		case 41: return "Cap+ data win";
++		case 42: return "Cap+ data grnt";
++		case 59: return "Cap+ neighbors";
++		case 61: return "Cap+ preamble";
++		case 62: return "Cap+ status";
++		default: return NULL;
++		}
++	}
++	if (fid != 0)
++		return NULL;
++	switch (op) {
++	case 0x04: return "UU voice req";
++	case 0x05: return "UU answer";
++	case 0x1F: return "Call alert";
++	case 0x20: return "Ack";
++	case 0x24: return "Ext function";
++	case 0x26: return "NACK";
++	case 0x27: return "Emergency";
++	case 0x38: return "BS activate";
++	case 0x3D: return "Preamble";
++	case 25: return "Aloha";
++	case 26: return "UDT hdr DL";
++	case 27: return "UDT hdr UL";
++	case 28: return "Ahoy";
++	case 30: return "Ack vitem";
++	case 33: return "Ack U";
++	case 34: return "P ack D";
++	case 35: return "P ack U";
++	case 40: return "Bcast";
++	case 42: return "Maint";
++	case 46: return "Clear";
++	case 47: return "Protect";
++	case 48: return "PV grant";
++	case 49: return "TV grant";
++	case 50: return "BTV grant";
++	case 51: return "PD grant";
++	case 52: return "TD grant";
++	case 53: return "PV grant DX";
++	case 54: return "PD grant DX";
++	case 55: return "PD grant MI";
++	case 57: return "Move";
++	default: return NULL;
++	}
++}
++
++const char *dmr_rxlog_dpf_name(uint8_t dpf)
++{
++	switch (dpf) {
++	case 0x00: return "UDT";
++	case 0x01: return "Resp";
++	case 0x02: return "Unconf";
++	case 0x03: return "Conf";
++	case 0x0D: return "Short";
++	case 0x0E: return "Raw";
++	case 0x0F: return "Prop hdr";
++	default: return "DPF?";
++	}
++}
++
++const char *dmr_rxlog_sap_name(uint8_t sap)
++{
++	switch (sap) {
++	case 0: return "UDT";
++	case 2: return "TCP/IP";
++	case 3: return "UDP/IP";
++	case 4: return "IP";
++	case 5: return "ARP";
++	case 9: return "Prop";
++	case 10: return "Short";
++	default: return NULL;
++	}
++}
++#endif
+diff --git a/core/dmr/call/dmr_rxlog.h b/core/dmr/call/dmr_rxlog.h
+new file mode 100644
+index 0000000..935967f
+--- /dev/null
++++ b/core/dmr/call/dmr_rxlog.h
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// DMR receive log (CONFIG_DMR_RXLOG): what every received burst means, one entry per event, as a DSD console shows it.
++// Tools > DMR log draws it (core/ui/ui_rxlog.c). It records what reaches the DMR stack whatever the channel's filters
++// (before the color code, slot and talkgroup checks), so with digital monitor on it holds every color code and both
++// slots. It never transmits, answers or plays anything.
++//
++// The DMR task writes (dmr_rxlog_burst, from rx_burst); the UI task reads (dmr_rxlog_head / dmr_rxlog_get). One
++// writer; a reader copies an entry and keeps it only if its sequence number was the same before and after the copy.
++#ifndef DMR_RXLOG_H
++#define DMR_RXLOG_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "hal_dmr_modem.h"
++
++#ifndef DMR_RXLOG_SIZE
++#define DMR_RXLOG_SIZE		48	// entries kept, the oldest replaced (24 bytes each)
++#endif
++#define DMR_RXLOG_HOLD_MS	500	// the same event again on a slot within this of the last one is one entry
++#define DMR_RXLOG_CALL_MS	1000	// voice silent this long on a slot: the next voice is a new call
++#define DMR_RXLOG_BEACON_MS	5000	// a periodic CSBK (Aloha, Cap+ status...) again within this: no new entry
++
++typedef enum {
++	RXL_VOICE_HDR,		// voice LC header: op FLCO, fid, svc, src, dst
++	RXL_VOICE_LC,		// a call's addresses from the embedded LC (late entry, or a new talker without header)
++	RXL_VOICE,		// voice with no LC yet (late entry; RAS or a header missed)
++	RXL_TERM,		// terminator with LC: dur_ds the call's length
++	RXL_PI,			// privacy indicator header: op the algorithm, b2 the key ID, dst
++	RXL_CSBK,		// op CSBKO, fid, src / dst when the opcode carries them (RXF_ADDR), b2 / b3 bytes 2 and 3
++	RXL_MBC,		// multi-block CSBK header: as RXL_CSBK
++	RXL_DATA_HDR,		// data header: op DPF, b2 SAP, b3 blocks to follow (response: b2 class/type/status)
++	RXL_USBD,		// unified single block data: op the service (LB/PF/type nibble)
++	RXL_KIND_COUNT
++} dmr_rxlog_kind_t;
++
++// dmr_rxlog_entry_t.flags
++#define RXF_GROUP	0x01	// destination is a talkgroup
++#define RXF_ADDR	0x02	// src / dst hold addresses
++#define RXF_BS		0x04	// heard from a repeater (BS sync / CACH), else direct mode or unknown
++#define RXF_EMERG	0x08	// service options: emergency
++#define RXF_PRIV	0x10	// service options: privacy (encrypted voice)
++#define RXF_CONF	0x20	// data: response requested / confirmed
++#define RXF_UNMASKED	0x40	// CRC only matched without the data type's mask (the modem may strip it)
++
++typedef struct {
++	uint32_t seq;		// 1, 2, ...; 0 while being written
++	uint32_t ms;		// when heard (hal_millis)
++	uint32_t src, dst;	// 24-bit IDs (RXF_ADDR)
++	uint16_t dur_ds;	// RXL_TERM: call length, 0.1 s
++	uint8_t kind;		// dmr_rxlog_kind_t
++	uint8_t ts;		// 1, 2; 0 unknown
++	uint8_t cc;		// 0..15; 0xFF unknown
++	uint8_t op;		// FLCO, CSBKO, DPF, PI algorithm (see the kinds)
++	uint8_t fid;
++	uint8_t svc;		// LC service options
++	uint8_t b2, b3;		// kind specific (see the kinds)
++	uint8_t flags;		// RXF_*
++	int8_t rssi;		// dBm + 0 (clamped to -128), 0 unknown
++} dmr_rxlog_entry_t;
++
++// From the DMR stack: one burst as heard, before any channel filter. ts is the slot when it is known (else 0),
++// cc_valid whether b->cc can be trusted for this burst
++void dmr_rxlog_burst(const dmr_burst_t *b, uint32_t now_ms, uint8_t ts, bool cc_valid);
++// The newest entry's sequence number (0: none yet). Entries head - DMR_RXLOG_SIZE + 1 .. head may still be held
++uint32_t dmr_rxlog_head(void);
++// Entry seq into *out; false when it was replaced (or is being written)
++bool dmr_rxlog_get(uint32_t seq, dmr_rxlog_entry_t *out);
++// Bursts the log dropped for a failed CRC (headers, CSBKs), for the screen's title
++uint32_t dmr_rxlog_bad(void);
++// Forget every entry and the per-slot state (the sequence numbers keep counting)
++void dmr_rxlog_clear(void);
++
++// Short English names, for the UI and the tests
++const char *dmr_rxlog_kind_name(uint8_t kind);
++const char *dmr_rxlog_csbk_name(uint8_t op, uint8_t fid);	// NULL: no name known
++const char *dmr_rxlog_dpf_name(uint8_t dpf);
++const char *dmr_rxlog_sap_name(uint8_t sap);			// NULL: no name known
++
++#endif
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 4f6b383..5183670 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4277,6 +4277,11 @@ msgctxt "MSCAN_COPY"
+ msgid "Frequency Copy"
+ msgstr "Copiar frecuencia"
+ 
++#: core/ui/ui_menus.c core/ui/ui_rxlog.c
++msgctxt "DMRLOG_TITLE"
++msgid "DMR log"
++msgstr "Registro DMR"
++
+ #: core/ui/ui_menus.c
+ msgctxt "WORD_DUAL_WATCH"
+ msgid "Dual watch"
+@@ -6187,6 +6192,31 @@ msgctxt "RSSI_GRAPH_HINT"
+ msgid "Up/Down Time  OK Scale"
+ msgstr "Arr/Ab Tiempo  OK Escala"
+ 
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_PAUSED"
++msgid "Paused"
++msgstr "En pausa"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_EMPTY"
++msgid "Nothing heard yet"
++msgstr "Aún no se oye nada"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_NOT_DMR"
++msgid "Tune a DMR channel"
++msgstr "Sintoniza un canal DMR"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_HINT"
++msgid "Up/Dn  OK pause  # clear"
++msgstr "Arr/Ab  OK pausa  # borrar"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_CLEARED"
++msgid "Log cleared"
++msgstr "Registro borrado"
++
+ #: core/ui/ui_satellite.c
+ msgctxt "SATELLITE_TLE_STALE"
+ msgid "TLE is 14+ days old; refresh from site"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 845b2f0..bc62e84 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4277,6 +4277,11 @@ msgctxt "MSCAN_COPY"
+ msgid "Frequency Copy"
+ msgstr "Copie de fréquence"
+ 
++#: core/ui/ui_menus.c core/ui/ui_rxlog.c
++msgctxt "DMRLOG_TITLE"
++msgid "DMR log"
++msgstr "Journal DMR"
++
+ #: core/ui/ui_menus.c
+ msgctxt "WORD_DUAL_WATCH"
+ msgid "Dual watch"
+@@ -6187,6 +6192,31 @@ msgctxt "RSSI_GRAPH_HINT"
+ msgid "Up/Down Time  OK Scale"
+ msgstr "Haut/Bas Temps  OK Échelle"
+ 
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_PAUSED"
++msgid "Paused"
++msgstr "En pause"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_EMPTY"
++msgid "Nothing heard yet"
++msgstr "Rien reçu pour l'instant"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_NOT_DMR"
++msgid "Tune a DMR channel"
++msgstr "Choisir un canal DMR"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_HINT"
++msgid "Up/Dn  OK pause  # clear"
++msgstr "Haut/Bas  OK pause  # eff"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_CLEARED"
++msgid "Log cleared"
++msgstr "Journal effacé"
++
+ #: core/ui/ui_satellite.c
+ msgctxt "SATELLITE_TLE_STALE"
+ msgid "TLE is 14+ days old; refresh from site"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index e80fc22..7969eed 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4277,6 +4277,11 @@ msgctxt "MSCAN_COPY"
+ msgid "Frequency Copy"
+ msgstr "Copia frequenza"
+ 
++#: core/ui/ui_menus.c core/ui/ui_rxlog.c
++msgctxt "DMRLOG_TITLE"
++msgid "DMR log"
++msgstr "Log DMR"
++
+ #: core/ui/ui_menus.c
+ msgctxt "WORD_DUAL_WATCH"
+ msgid "Dual watch"
+@@ -6187,6 +6192,31 @@ msgctxt "RSSI_GRAPH_HINT"
+ msgid "Up/Down Time  OK Scale"
+ msgstr "Su/Giù Tempo  OK Scala"
+ 
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_PAUSED"
++msgid "Paused"
++msgstr "In pausa"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_EMPTY"
++msgid "Nothing heard yet"
++msgstr "Nessun traffico ancora"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_NOT_DMR"
++msgid "Tune a DMR channel"
++msgstr "Seleziona un canale DMR"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_HINT"
++msgid "Up/Dn  OK pause  # clear"
++msgstr "Su/Giù  OK pausa  # canc"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_CLEARED"
++msgid "Log cleared"
++msgstr "Log cancellato"
++
+ #: core/ui/ui_satellite.c
+ msgctxt "SATELLITE_TLE_STALE"
+ msgid "TLE is 14+ days old; refresh from site"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index d79572a..b4e550d 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4279,6 +4279,11 @@ msgctxt "MSCAN_COPY"
+ msgid "Frequency Copy"
+ msgstr "频率复制"
+ 
++#: core/ui/ui_menus.c core/ui/ui_rxlog.c
++msgctxt "DMRLOG_TITLE"
++msgid "DMR log"
++msgstr "DMR log"
++
+ #: core/ui/ui_menus.c
+ msgctxt "WORD_DUAL_WATCH"
+ msgid "Dual watch"
+@@ -6189,6 +6194,31 @@ msgctxt "RSSI_GRAPH_HINT"
+ msgid "Up/Down Time  OK Scale"
+ msgstr "上下 时间  OK 范围"
+ 
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_PAUSED"
++msgid "Paused"
++msgstr "Paused"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_EMPTY"
++msgid "Nothing heard yet"
++msgstr "Nothing heard yet"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_NOT_DMR"
++msgid "Tune a DMR channel"
++msgstr "Tune a DMR channel"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_HINT"
++msgid "Up/Dn  OK pause  # clear"
++msgstr "Up/Dn  OK pause  # clear"
++
++#: core/ui/ui_rxlog.c
++msgctxt "DMRLOG_CLEARED"
++msgid "Log cleared"
++msgstr "Log cleared"
++
+ #: core/ui/ui_satellite.c
+ msgctxt "SATELLITE_TLE_STALE"
+ msgid "TLE is 14+ days old; refresh from site"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index da7f0f2..a5d3a0e 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -3572,6 +3572,10 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ #if CONFIG_RSSI_GRAPH
+ 	if (ui_app_rssi_graph_open())
+ 		ui_rssi_tick(v, now_ms);
++#endif
++#if CONFIG_DMR_RXLOG
++	if (!soft_off && stack[sp].scr == SCR_DMR_LOG)
++		ui_rxlog_tick();
+ #endif
+ 	if (soft_off && view->hotspot)
+ 		soft_off_exit();	// the host started hotspot mode: wake, the receiver has to work
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 75e51a6..88e947b 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8102,7 +8102,7 @@ static bool mixed_rx_start(void)
+ // Internal tool IDs stay independent of the shortcuts assigned to visible rows.
+ enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_BATTERY, T_ZONE_OFFER,
+        T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW,
+-       T_SATELLITE, T_NXDN_CHMAP, T_FREQ_COPY, T_AIS, T_DTMF, T_COUNT };
++       T_SATELLITE, T_NXDN_CHMAP, T_FREQ_COPY, T_AIS, T_DTMF, T_DMR_LOG, T_COUNT };
+ 
+ // Defined with the generic settings groups below; appended to Tools so every existing tool keeps its number
+ #if CONFIG_SCAN && CONFIG_UI_SETTINGS
+@@ -8113,6 +8113,8 @@ static void zone_scan_open(void);
+ // input instead, is left out where the radio measures neither)
+ static bool tool_shown(uint16_t i)
+ {
++	if (i == T_DMR_LOG)
++		return CONFIG_DMR_RXLOG;
+ 	if (i == T_DTMF)
+ 		return CONFIG_DTMF_MEMORY && CONFIG_DTMF && ui_view()->ch.mode == RADIO_MODE_FM;
+ 	if (i == T_NXDN_CHMAP) {
+@@ -8216,6 +8218,9 @@ static void tools_item(uint16_t row, ui_item_t *it)
+ #endif
+ #if UI_CHMAP
+ 		[T_NXDN_CHMAP] = TRN(CHMAP_TITLE, "Trunk table"),
++#endif
++#if CONFIG_DMR_RXLOG
++		[T_DMR_LOG] = TRN(DMRLOG_TITLE, "DMR log"),
+ #endif
+ 	};
+ 	uint16_t i = tools_row(row);
+@@ -8376,6 +8381,9 @@ static void tools_select(uint16_t row, bool hold)
+ 		break;
+ #if CONFIG_RSSI_GRAPH
+ 	case T_RSSI_GRAPH: ui_push(SCR_RSSI_GRAPH, 0); break;
++#if CONFIG_DMR_RXLOG
++	case T_DMR_LOG: ui_push(SCR_DMR_LOG, 0); break;
++#endif
+ #endif
+ 	case T_HOTSPOT: ui_push(SCR_INFO, INFO_HOTSPOT); break;
+ 	case T_USB_NET: ui_push(SCR_INFO, INFO_USB_NET); break;
+@@ -11745,6 +11753,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #if CONFIG_RSSI_GRAPH
+ 	[SCR_RSSI_GRAPH] = &ui_rssi_graph_screen,
+ #endif
++#if CONFIG_DMR_RXLOG
++	[SCR_DMR_LOG] = &ui_dmr_log_screen,
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 	[SCR_MONITOR_SCAN] = &monitor_scan_screen,
+ #endif
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 21aec4d..cc7ee40 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -63,6 +63,9 @@ typedef enum {
+ #if CONFIG_RSSI_GRAPH
+ 	SCR_RSSI_GRAPH,
+ #endif
++#if CONFIG_DMR_RXLOG
++	SCR_DMR_LOG,
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 	SCR_MONITOR_SCAN,
+ #endif
+@@ -173,6 +176,10 @@ const radio_view_t *ui_view(void);
+ #if CONFIG_DSTAR
+ extern const ui_scr_def_t ui_dstar_received_screen, ui_dstar_message_screen;
+ #endif
++#if CONFIG_DMR_RXLOG
++extern const ui_scr_def_t ui_dmr_log_screen;
++void ui_rxlog_tick(void);
++#endif
+ #if CONFIG_RSSI_GRAPH
+ extern const ui_scr_def_t ui_rssi_graph_screen;
+ void ui_rssi_reset(void);
+diff --git a/core/ui/ui_rxlog.c b/core/ui/ui_rxlog.c
+new file mode 100644
+index 0000000..14d94db
+--- /dev/null
++++ b/core/ui/ui_rxlog.c
+@@ -0,0 +1,316 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Tools > DMR log (CONFIG_DMR_RXLOG): the receive log of core/dmr/call/dmr_rxlog.c, newest at the top, two lines an
++// entry. Line 1: time, slot, color code, what was heard. Line 2: its addresses and details. Up/Down (or the knob)
++// scroll to older entries; OK pauses and resumes; # clears.
++#include "config.h"
++#if CONFIG_DMR_RXLOG
++#include <string.h>
++#include "ui_nav.h"
++#include "fmt.h"
++#include "dmr/call/dmr_rxlog.h"
++
++static uint32_t seen;		// head when last drawn
++static uint32_t frozen;		// paused: the head the screen stays on (0: live)
++static uint16_t back;		// entries scrolled past, from the newest
++
++void ui_rxlog_tick(void)
++{
++	uint32_t h = dmr_rxlog_head();
++	if (!frozen && h != seen) {
++		seen = h;
++		ui_dirty();
++	}
++}
++
++static void addr(sbuf_t *b, const dmr_rxlog_entry_t *e)
++{
++	sb_str(b, e->flags & RXF_GROUP ? "TG " : "ID ");
++	sb_u32(b, e->dst, 1);
++	sb_str(b, " <- ");
++	sb_u32(b, e->src, 1);
++}
++
++// Line 1: "MM:SS S1 C1 Voice hdr"
++void ui_rxlog_line1(const dmr_rxlog_entry_t *e, char *out, size_t len)
++{
++	sbuf_t b;
++	sb_init(&b, out, len);
++	sb_mmss(&b, (e->ms / 1000u) % 3600u);
++	sb_str(&b, e->ts ? " S" : " S?");
++	if (e->ts)
++		sb_u32(&b, e->ts, 1);
++	sb_str(&b, " C");
++	if (e->cc <= 15)
++		sb_u32(&b, e->cc, 1);
++	else
++		sb_chr(&b, '?');
++	sb_chr(&b, ' ');
++	switch (e->kind) {
++	case RXL_CSBK:
++	case RXL_MBC: {
++		const char *n = dmr_rxlog_csbk_name(e->op, e->fid);
++		if (e->kind == RXL_CSBK && e->op == 0x24 && e->fid == 0) {
++			// Ext_Fnct: the function in byte 3 (bit 7 set in the answer)
++			uint8_t fn = e->b3 & 0x7F;
++			n = fn == 0x00 ? "Radio check" : fn == 0x7E ? "Inhibit" : fn == 0x7F ? "Uninhibit" : n;
++		}
++		if (e->kind == RXL_MBC)
++			sb_str(&b, "MBC ");
++		if (n) {
++			sb_str(&b, n);	// a named CSBK goes by its name alone (the line is 27 characters on a DM-32)
++		} else {
++			sb_str(&b, e->kind == RXL_MBC ? "op" : "CSBK op");
++			sb_hex(&b, e->op, 2);
++			sb_str(&b, " F");
++			sb_hex(&b, e->fid, 2);
++		}
++		break;
++	}
++	case RXL_DATA_HDR: {
++		sb_str(&b, "Data ");
++		sb_str(&b, dmr_rxlog_dpf_name(e->op));
++		const char *sap = e->op != 0x01 && e->op != 0x0F ? dmr_rxlog_sap_name(e->b2) : NULL;
++		if (sap) {
++			sb_chr(&b, ' ');
++			sb_str(&b, sap);
++		}
++		break;
++	}
++	default:
++		sb_str(&b, dmr_rxlog_kind_name(e->kind));
++		break;
++	}
++}
++
++// Line 2: the addresses and what else the entry says
++void ui_rxlog_line2(const dmr_rxlog_entry_t *e, char *out, size_t len)
++{
++	sbuf_t b;
++	sb_init(&b, out, len);
++	sb_chr(&b, ' ');
++	switch (e->kind) {
++	case RXL_VOICE_HDR:
++	case RXL_VOICE_LC:
++	case RXL_TERM:
++		addr(&b, e);
++		if (e->fid) {
++			sb_str(&b, " F");
++			sb_hex(&b, e->fid, 2);
++		}
++		if (e->flags & RXF_EMERG)
++			sb_str(&b, " EMRG");
++		if (e->flags & RXF_PRIV)
++			sb_str(&b, " ENC");
++		if (e->kind == RXL_TERM && e->dur_ds) {
++			sb_chr(&b, ' ');
++			sb_u32(&b, e->dur_ds / 10u, 1);
++			sb_chr(&b, '.');
++			sb_u32(&b, e->dur_ds % 10u, 1);
++			sb_chr(&b, 's');
++		}
++		break;
++	case RXL_VOICE:
++		sb_str(&b, "no LC yet (late entry)");
++		break;
++	case RXL_PI:
++		sb_str(&b, "Alg ");
++		sb_hex(&b, e->op, 2);
++		sb_str(&b, " Key ");
++		sb_u32(&b, e->b2, 1);
++		if (e->flags & RXF_ADDR) {
++			sb_str(&b, " -> ");
++			sb_u32(&b, e->dst, 1);
++		}
++		break;
++	case RXL_CSBK:
++	case RXL_MBC:
++		if (e->flags & RXF_ADDR) {
++			addr(&b, e);
++			if (e->op == 0x3D) {	// preamble: blocks to follow
++				sb_str(&b, " +");
++				sb_u32(&b, e->b3, 1);
++			}
++		} else {
++			// Unknown layout: bytes 2-9 in hex
++			sb_hex(&b, e->b2, 2);
++			sb_hex(&b, e->b3, 2);
++			sb_chr(&b, ' ');
++			sb_hex(&b, e->dst, 6);
++			sb_hex(&b, e->src, 6);
++		}
++		break;
++	case RXL_DATA_HDR:
++		if (e->op == 0x0F) {
++			// The maker (MFID) and its six octets
++			sb_str(&b, "MFID ");
++			sb_hex(&b, e->fid, 2);
++			sb_str(&b, e->fid == 0x10 ? " Moto " : e->fid == 0x68 || e->fid == 0x08 ? " Hyt " : " ");
++			sb_hex(&b, e->dst, 6);
++			sb_hex(&b, e->src, 6);
++			break;
++		}
++		addr(&b, e);
++		if (e->op == 0x01) {
++			// Response: class (7-6), type (5-3), status (2-0)
++			uint8_t cls = e->b2 >> 6, type = (e->b2 >> 3) & 7u;
++			sb_str(&b, cls == 0 && type == 1 ? " ACK" : cls == 1 ? " NACK" : cls == 2 ? " SACK" : " st ");
++			if (!(cls == 0 && type == 1) && cls != 1 && cls != 2)
++				sb_hex(&b, e->b2, 2);
++		} else if (e->b3) {
++			sb_chr(&b, ' ');
++			sb_u32(&b, e->b3, 1);
++			sb_str(&b, "blk");
++		}
++		if (e->flags & RXF_CONF)
++			sb_str(&b, " A");
++		break;
++	case RXL_USBD:
++		sb_str(&b, "svc ");
++		sb_hex(&b, e->op, 2);
++		break;
++	default:
++		break;
++	}
++}
++
++static color_t entry_color(const dmr_rxlog_entry_t *e)
++{
++	if (e->flags & RXF_EMERG)
++		return ui_col.warn;
++	if (e->flags & RXF_PRIV)
++		return ui_col.priv;
++	switch (e->kind) {
++	case RXL_VOICE_HDR:
++	case RXL_VOICE_LC:
++	case RXL_VOICE:
++		return ui_col.rx;
++	case RXL_TERM:
++		return ui_col.fg;
++	default:
++		return ui_col.fg;
++	}
++}
++
++// The log is dense: the 6 px font where the display is wide enough, whatever size lists use (CONFIG_FONT_BIG), so a
++// line holds 36 characters and more entries fit
++static const font_t *log_font(void)
++{
++	const font_t *f = ui_layout.tiny;
++	if (f == &font_aa_8x16)
++		return &font_aa_6x12;
++	if (f == &font_8x16)
++		return &font_6x12;
++	return f;
++}
++
++static void log_draw(void)
++{
++	const radio_view_t *v = ui_view();
++	const font_t *f = log_font();
++	uint32_t head = frozen ? frozen : dmr_rxlog_head();
++	char title[24];
++	sbuf_t t;
++
++	sb_init(&t, title, sizeof title);
++	if (frozen)
++		sb_str(&t, TR(DMRLOG_PAUSED, "Paused"));
++	else if (back)
++		sb_str(&t, "-"), sb_u32(&t, back, 1);
++	else if (v->ch.mode == RADIO_MODE_DMR && v->dmr.hear_all)
++		sb_str(&t, "DMon");
++	gfx_clear(ui_col.bg);
++	int y = ui_draw_top(v, &ui_st, TR(DMRLOG_TITLE, "DMR log"), title) + 2;
++	int bottom = ui_layout.hint_y - 1;
++	int row = 2 * f->h + 2;
++	char line[48];
++	unsigned shown = 0;
++
++	for (uint32_t seq = head > back ? head - back : 0; seq > 0 && head - seq < DMR_RXLOG_SIZE; seq--) {
++		dmr_rxlog_entry_t e;
++		if (!dmr_rxlog_get(seq, &e))
++			continue;
++		if (y + row > bottom)
++			break;
++		ui_rxlog_line1(&e, line, sizeof line);
++		gfx_text(f, 1, y, line, entry_color(&e));
++		ui_rxlog_line2(&e, line, sizeof line);
++		if (e.rssi && e.kind != RXL_VOICE) {
++			// The level at the end, room permitting
++			char lvl[8];
++			sbuf_t l;
++			sb_init(&l, lvl, sizeof lvl);
++			sb_chr(&l, ' ');
++			sb_i32(&l, e.rssi);
++			if (gfx_text_width(f, line) + gfx_text_width(f, lvl) <= gfx_width() - 2 &&
++			    strlen(line) + strlen(lvl) < sizeof line)
++				strcat(line, lvl);
++		}
++		gfx_text(f, 1, y + f->h, line, ui_col.dim);
++		y += row;
++		gfx_hline(0, y - 2, gfx_width(), ui_col.line);
++		shown++;
++	}
++	if (!shown) {
++		const char *msg = v->ch.mode == RADIO_MODE_DMR ? TR(DMRLOG_EMPTY, "Nothing heard yet") :
++			TR(DMRLOG_NOT_DMR, "Tune a DMR channel");
++		gfx_text(f, 1, y + 2, msg, ui_col.dim);
++	}
++	ui_draw_bottom(&ui_st, TR(DMRLOG_HINT, "Up/Dn  OK pause  # clear"));
++	ui_draw_banner(&ui_st);
++}
++
++static bool log_key(const input_event_t *ev)
++{
++	bool press = ev->gesture == GESTURE_PRESS || ev->gesture == GESTURE_REPEAT;
++	uint32_t head = frozen ? frozen : dmr_rxlog_head();
++
++	if (ev->action == ACT_SELECT && ev->gesture == GESTURE_PRESS) {
++		frozen = frozen ? 0 : (head ? head : 1);
++		if (!frozen)
++			back = 0;
++	} else if (ev->action == ACT_CONTEXT && ev->gesture == GESTURE_PRESS) {
++		dmr_rxlog_clear();
++		frozen = 0;
++		back = 0;
++		ui_toast(TR(DMRLOG_CLEARED, "Log cleared"));
++	} else if (press && (ev->action == ACT_NAV_UP || ev->action == ACT_NAV_DOWN)) {
++		// Up: older entries; the view stops moving while scrolled back
++		if (ev->action == ACT_NAV_UP && back + 1u < DMR_RXLOG_SIZE && back + 1u < head) {
++			if (!frozen)
++				frozen = head;
++			back++;
++		} else if (ev->action == ACT_NAV_DOWN && back) {
++			back--;
++		}
++	} else if (ev->action == ACT_ENC_STEP && ev->gesture == GESTURE_DOWN) {
++		int steps = ev->value;
++		while (steps < 0 && back + 1u < DMR_RXLOG_SIZE && back + 1u < head) {
++			if (!frozen)
++				frozen = head;
++			back++;
++			steps++;
++		}
++		while (steps > 0 && back) {
++			back--;
++			steps--;
++		}
++	} else {
++		return false;
++	}
++	ui_dirty();
++	return true;
++}
++
++static void log_enter(void)
++{
++	frozen = 0;
++	back = 0;
++	seen = dmr_rxlog_head();
++}
++
++const ui_scr_def_t ui_dmr_log_screen = {
++	.name = "dmr-log", .flags = SF_FIELD, .prefix = TRN(DMRLOG_TITLE, "DMR log"),
++	.draw = log_draw, .key = log_key, .enter = log_enter,
++};
++#endif
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 31ed66d..61a0991 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -90,6 +90,9 @@ dmrDataServiceTestNoTms: $(SVC) $(CORE)/dmr/dmrDataService.c $(CORE)/dmr/dmrData
+ 
+ # LRRP on its own: request decoding (malformed and mutated too), the answers' bounds, the distance
+ TESTS   += lrrpTest
++TESTS   += dmrRxLogTest
++dmrRxLogTest: dmrRxLogTest.c $(CORE)/dmr/call/dmr_rxlog.c $(CORE)/dmr/call/dmr_rxlog.h $(CORE)/dmr/call/dmr_lc.c $(CORE)/dmr/fec/dmrFec.c
++	$(CC) $(CFLAGS) $(CORE_HAL) -DCONFIG_DMR_RXLOG=1 -o $@ dmrRxLogTest.c $(CORE)/dmr/call/dmr_rxlog.c $(CORE)/dmr/call/dmr_lc.c $(CORE)/dmr/fec/dmrFec.c -lm
+ lrrpTest: lrrpTest.c fuzz.h $(CORE)/dmr/dmrLrrp.c $(CORE)/dmr/dmrLrrp.h $(CORE)/dmr/call/dmr_lc.c $(CORE)/dmr/fec/dmrFec.c
+ 	$(CC) $(CFLAGS) -Wshadow -o $@ lrrpTest.c $(CORE)/dmr/dmrLrrp.c $(CORE)/dmr/call/dmr_lc.c $(CORE)/dmr/fec/dmrFec.c -lm
+ 
+@@ -883,7 +886,7 @@ i18nTestDefault: i18nTest.c $(I18N) $(LANG_H) $(wildcard $(CORE)/ui/*.h $(CORE)/
+ # the long-press rules; uiSim renders screens to PNG (make ui-gallery: docs/ux/screens/, contact sheets in
+ # docs/ux/screens/sheets/). Built without the __attribute__ override above so the weak service stubs
+ # (ui_svc_stub.c) give way to the simulator's.
+-UIAPP   := $(UI) $(CORE)/ui/ui_app.c $(CORE)/ui/ui_menus.c $(CORE)/ui/ui_find.c $(CORE)/ui/ui_aprs.c $(CORE)/ui/ui_position.c $(CORE)/ui/ui_gps.c $(CORE)/ui/ui_satellite.c $(CORE)/ui/ui_rssi.c $(CORE)/ui/ui_dual.c $(CORE)/ui/ui_dstar.c $(CORE)/radio/tones.c \
++UIAPP   := $(UI) $(CORE)/ui/ui_app.c $(CORE)/ui/ui_menus.c $(CORE)/ui/ui_find.c $(CORE)/ui/ui_aprs.c $(CORE)/ui/ui_position.c $(CORE)/ui/ui_gps.c $(CORE)/ui/ui_satellite.c $(CORE)/ui/ui_rssi.c $(CORE)/ui/ui_rxlog.c $(CORE)/dmr/call/dmr_rxlog.c $(CORE)/ui/ui_dual.c $(CORE)/ui/ui_dstar.c $(CORE)/radio/tones.c \
+            $(CORE)/codeplug/codeplug_talk.c $(CORE)/codeplug/zone_edit.c $(CORE)/codeplug/zone_shift.c $(CORE)/radio/radio_am.c \
+            $(CORE)/radio/radio_bcast.c sim/ui_sim.c sim/ui_png.c
+ # The About page's data header, as the firmware build makes it (tools/gen_about.py; the STM32F4 list stands in)
+@@ -957,6 +960,9 @@ uiFlowTestNoColor: uiFlowTest.c $(UIDEPS)
+ # UI_LANG=<code> also builds that language in (CONFIG_LANG_<CODE>=1), so a gallery can render in a language that is
+ # off by default: make -B uiSim UI_LANG=fr (docs/dev/translating.md). The CJK face compiles to nothing without Chinese
+ uiFlowTest uiSim: UIFLAGS += -DCONFIG_RSSI_GRAPH=1
++# Tools > DMR log: the receive log (core/dmr/call/dmr_rxlog.c) needs the LC and CRC helpers, compiled in with it
++RXLOG_DEPS := $(CORE)/dmr/call/dmr_lc.c $(CORE)/dmr/fec/dmrFec.c
++uiFlowTest uiSim: UIFLAGS += -DCONFIG_DMR_RXLOG=1 $(RXLOG_DEPS)
+ 
+ UI_LANG_FLAG := $(if $(UI_LANG),-DCONFIG_LANG_$(shell echo '$(UI_LANG)' | tr a-z A-Z)=1)
+ # The M17 hotspot's screen state (CONFIG_HOTSPOT_M17) is in the gallery: the switch needs the air interface on, AES
+diff --git a/tests/host/dmrRxLogTest.c b/tests/host/dmrRxLogTest.c
+new file mode 100644
+index 0000000..a77078b
+--- /dev/null
++++ b/tests/host/dmrRxLogTest.c
+@@ -0,0 +1,303 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The DMR receive log (core/dmr/call/dmr_rxlog.c): synthetic bursts in, entries out
++#include <stdio.h>
++#include <string.h>
++#include "dmr/call/dmr_rxlog.h"
++#include "dmr/call/dmr_lc.h"
++
++static int failures, checks;
++#define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++static void put24(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 16);
++	p[1] = (uint8_t)(v >> 8);
++	p[2] = (uint8_t)v;
++}
++
++static dmr_burst_t lc_burst(uint8_t kind, uint8_t mask, uint8_t flco, uint8_t svc, uint32_t dst, uint32_t src)
++{
++	dmr_burst_t b;
++	dmr_lc_t l = { .flco = flco, .svc = svc, .dst = dst, .src = src };
++	uint8_t lc[DMR_LC_BYTES];
++
++	memset(&b, 0, sizeof b);
++	b.kind = kind;
++	b.sync = DMR_SYNC_BS;
++	b.cc = 1;
++	b.ts = 1;
++	b.crc_ok = true;
++	b.rssi_dbm = -87;
++	dmr_lc_pack(&l, lc);
++	dmr_lc_encode_full(lc, mask, b.payload);
++	b.len = DMR_LC_FULL_BYTES;
++	return b;
++}
++
++static dmr_burst_t csbk_burst(uint8_t op, uint8_t b2, uint8_t b3, uint32_t dst, uint32_t src, uint16_t mask)
++{
++	dmr_burst_t b;
++
++	memset(&b, 0, sizeof b);
++	b.kind = DMR_BURST_CSBK;
++	b.sync = DMR_SYNC_BS;
++	b.cc = 3;
++	b.ts = 2;
++	b.crc_ok = true;
++	b.payload[0] = 0x80 | op;
++	b.payload[2] = b2;
++	b.payload[3] = b3;
++	put24(&b.payload[4], dst);
++	put24(&b.payload[7], src);
++	dmr_crc16_append(b.payload, mask);
++	b.len = 12;
++	return b;
++}
++
++static dmr_burst_t voice(uint8_t index, uint8_t ts)
++{
++	dmr_burst_t b;
++
++	memset(&b, 0, sizeof b);
++	b.kind = DMR_BURST_VOICE;
++	b.voice_index = index;
++	b.sync = DMR_SYNC_BS;
++	b.cc = 1;
++	b.ts = ts;
++	b.crc_ok = true;
++	b.len = 27;
++	return b;
++}
++
++static uint32_t count(void)
++{
++	uint32_t n = 0, h = dmr_rxlog_head();
++	dmr_rxlog_entry_t e;
++	for (uint32_t s = h; s > 0 && h - s < DMR_RXLOG_SIZE; s--)
++		n += dmr_rxlog_get(s, &e);
++	return n;
++}
++
++static void test_voice_call(void)
++{
++	dmr_rxlog_clear();
++	uint32_t h0 = dmr_rxlog_head();
++	dmr_burst_t hdr = lc_burst(DMR_BURST_VOICE_LC_HEADER, DMR_RS_MASK_VOICE_HEADER, DMR_FLCO_GROUP_VOICE, 0, 2222, 2221234);
++	uint32_t t = 1000;
++
++	// Three headers, as radios send them: one entry
++	for (int i = 0; i < 3; i++, t += 60)
++		dmr_rxlog_burst(&hdr, t, 1, true);
++	CHECK(dmr_rxlog_head() == h0 + 1);
++	dmr_rxlog_entry_t e;
++	CHECK(dmr_rxlog_get(h0 + 1, &e));
++	CHECK(e.kind == RXL_VOICE_HDR);
++	CHECK(e.ts == 1 && e.cc == 1);
++	CHECK(e.src == 2221234 && e.dst == 2222);
++	CHECK((e.flags & (RXF_GROUP | RXF_ADDR | RXF_BS)) == (RXF_GROUP | RXF_ADDR | RXF_BS));
++	CHECK(e.rssi == -87);
++
++	// 3 s of voice: no entries
++	for (int i = 0; i < 50; i++, t += 60) {
++		dmr_burst_t v = voice((uint8_t)(i % 6), 1);
++		dmr_rxlog_burst(&v, t, 1, i % 6 != 0);
++	}
++	CHECK(dmr_rxlog_head() == h0 + 1);
++
++	dmr_burst_t term = lc_burst(DMR_BURST_TERMINATOR_LC, DMR_RS_MASK_TERMINATOR, DMR_FLCO_GROUP_VOICE, 0, 2222, 2221234);
++	dmr_rxlog_burst(&term, t, 1, true);
++	CHECK(dmr_rxlog_head() == h0 + 2);
++	CHECK(dmr_rxlog_get(h0 + 2, &e));
++	CHECK(e.kind == RXL_TERM);
++	CHECK(e.dur_ds >= 30 && e.dur_ds <= 32);
++}
++
++static void test_late_entry_and_private(void)
++{
++	dmr_rxlog_clear();
++	uint32_t h0 = dmr_rxlog_head();
++	uint32_t t = 50000;
++	dmr_rxlog_entry_t e;
++
++	// Voice with no header on slot 2: one "Voice" entry, then the embedded LC names it once
++	for (int i = 0; i < 12; i++, t += 60) {
++		dmr_burst_t v = voice((uint8_t)(i % 6), 2);
++		if (i % 6 == 5) {
++			dmr_lc_t l = { .flco = DMR_FLCO_UNIT_VOICE, .svc = DMR_SVC_PRIVACY, .dst = 3100001, .src = 3100002 };
++			dmr_lc_pack(&l, v.lc);
++			v.lc_valid = true;
++		}
++		dmr_rxlog_burst(&v, t, 2, i % 6 != 0);
++	}
++	CHECK(dmr_rxlog_head() == h0 + 2);
++	CHECK(dmr_rxlog_get(h0 + 1, &e) && e.kind == RXL_VOICE && e.ts == 2 && !(e.flags & RXF_ADDR));
++	CHECK(dmr_rxlog_get(h0 + 2, &e) && e.kind == RXL_VOICE_LC);
++	CHECK(e.src == 3100002 && e.dst == 3100001);
++	CHECK(!(e.flags & RXF_GROUP) && (e.flags & RXF_PRIV));
++
++	// After 1 s of silence the same voice is a new call
++	t += 1500;
++	dmr_burst_t v = voice(1, 2);
++	dmr_rxlog_burst(&v, t, 2, true);
++	CHECK(dmr_rxlog_head() == h0 + 3);
++}
++
++static void test_csbk_and_data(void)
++{
++	dmr_rxlog_clear();
++	uint32_t h0 = dmr_rxlog_head();
++	uint32_t t = 90000;
++	dmr_rxlog_entry_t e;
++
++	// Ten preambles in a row: one entry
++	for (int i = 0; i < 10; i++, t += 60) {
++		dmr_burst_t p = csbk_burst(0x3D, 0x80, (uint8_t)(10 - i), 2229999, 2221234, 0xA5A5);
++		dmr_rxlog_burst(&p, t, 2, true);
++	}
++	CHECK(dmr_rxlog_head() == h0 + 1);
++	CHECK(dmr_rxlog_get(h0 + 1, &e) && e.kind == RXL_CSBK && e.op == 0x3D);
++	CHECK(e.dst == 2229999 && e.src == 2221234 && e.cc == 3 && e.ts == 2);
++	CHECK(strcmp(dmr_rxlog_csbk_name(e.op, e.fid), "Preamble") == 0);
++
++	// A confirmed individual data header: DPF 3, SAP 4 (IP), 2 blocks
++	dmr_burst_t d;
++	memset(&d, 0, sizeof d);
++	d.kind = DMR_BURST_DATA_HEADER;
++	d.ts = 2;
++	d.cc = 3;
++	d.crc_ok = true;
++	d.payload[0] = 0x40 | 0x03;
++	d.payload[1] = 0x40;
++	put24(&d.payload[2], 2229999);
++	put24(&d.payload[5], 2221234);
++	d.payload[8] = 0x80 | 2;
++	dmr_crc16_append(d.payload, 0xCCCC);
++	d.len = 12;
++	dmr_rxlog_burst(&d, t, 2, true);
++	CHECK(dmr_rxlog_head() == h0 + 2);
++	CHECK(dmr_rxlog_get(h0 + 2, &e) && e.kind == RXL_DATA_HDR && e.op == 3 && e.b2 == 4 && e.b3 == 2);
++	CHECK((e.flags & RXF_CONF) && !(e.flags & RXF_GROUP));
++	CHECK(strcmp(dmr_rxlog_sap_name(e.b2), "IP") == 0);
++
++	// A proprietary header (after a header with SAP 9): SAP in octet 0's high nibble, MFID in octet 1
++	dmr_burst_t ph;
++	memset(&ph, 0, sizeof ph);
++	ph.kind = DMR_BURST_DATA_HEADER;
++	ph.ts = 1;
++	ph.cc = 15;
++	ph.crc_ok = true;
++	ph.payload[0] = 0x90 | 0x0F;
++	ph.payload[1] = 0x10;
++	ph.payload[2] = 0x02;
++	dmr_crc16_append(ph.payload, 0xCCCC);
++	ph.len = 12;
++	dmr_rxlog_burst(&ph, t + 50, 1, true);
++	CHECK(dmr_rxlog_get(dmr_rxlog_head(), &e) && e.op == 0x0F && e.fid == 0x10 && e.b2 == 9);
++	CHECK(!(e.flags & (RXF_ADDR | RXF_GROUP | RXF_CONF)));
++	CHECK(e.dst == 0x020000);
++
++	// A CSBK with a bad CRC is counted, not logged
++	uint32_t bad = dmr_rxlog_bad();
++	dmr_burst_t x = csbk_burst(0x04, 0, 0, 1, 2, 0xA5A5);
++	x.payload[5] ^= 0x10;
++	dmr_rxlog_burst(&x, t + 100, 2, true);
++	CHECK(dmr_rxlog_head() == h0 + 3);
++	CHECK(dmr_rxlog_bad() == bad + 1);
++
++	// The modem may hand the CRC over without its mask
++	dmr_burst_t u = csbk_burst(25, 0, 0, 0, 0, 0);
++	dmr_rxlog_burst(&u, t + 200, 1, true);
++	CHECK(dmr_rxlog_get(dmr_rxlog_head(), &e) && e.op == 25 && (e.flags & RXF_UNMASKED));
++	CHECK(strcmp(dmr_rxlog_csbk_name(25, 0), "Aloha") == 0);
++	CHECK(!(e.flags & RXF_ADDR));
++
++	// Idle bursts never make an entry
++	dmr_burst_t idle;
++	memset(&idle, 0, sizeof idle);
++	idle.kind = DMR_BURST_IDLE;
++	uint32_t h = dmr_rxlog_head();
++	dmr_rxlog_burst(&idle, t + 300, 1, true);
++	CHECK(dmr_rxlog_head() == h);
++}
++
++// A Capacity Plus data window announcement, as heard on a DM-32 (2026-12-20): its byte 5 counts up in every one.
++// While it keeps coming it is one entry; after a 5 s gap, a new one
++static void test_capplus_beacon(void)
++{
++	dmr_rxlog_clear();
++	uint32_t h0 = dmr_rxlog_head();
++	uint32_t t = 300000;
++	dmr_rxlog_entry_t e;
++
++	for (unsigned i = 0; i < 20; i++, t += 700) {
++		dmr_burst_t c = csbk_burst(41, 0, 0, 0x000000u | (0x23u + i), 0x01FC00u, 0xA5A5);
++		c.payload[1] = 0x10;
++		c.payload[4] = 0x00;
++		dmr_crc16_append(c.payload, 0xA5A5);
++		dmr_rxlog_burst(&c, t, 2, true);
++	}
++	CHECK(dmr_rxlog_head() == h0 + 1);
++	CHECK(dmr_rxlog_get(h0 + 1, &e) && e.op == 41 && e.fid == 0x10);
++	CHECK(strcmp(dmr_rxlog_csbk_name(41, 0x10), "Cap+ data win") == 0);
++	CHECK(strcmp(dmr_rxlog_csbk_name(62, 0x10), "Cap+ status") == 0);
++
++	// Interleaved with the channel status: one entry each
++	for (unsigned i = 0; i < 10; i++, t += 300) {
++		dmr_burst_t c = csbk_burst((uint8_t)(i & 1 ? 62 : 41), (uint8_t)i, 0, i, i, 0xA5A5);
++		c.payload[1] = 0x10;
++		dmr_crc16_append(c.payload, 0xA5A5);
++		dmr_rxlog_burst(&c, t, 2, true);
++	}
++	CHECK(dmr_rxlog_head() == h0 + 2);
++
++	// The same beacon with its slot unknown is still the same beacon
++	{
++		dmr_burst_t c = csbk_burst(41, 0, 0, 0x77, 0x06FC00u, 0xA5A5);
++		c.payload[1] = 0x10;
++		dmr_crc16_append(c.payload, 0xA5A5);
++		dmr_rxlog_burst(&c, t, 0, true);
++		t += 300;
++	}
++	CHECK(dmr_rxlog_head() == h0 + 2);
++
++	// After a gap longer than DMR_RXLOG_BEACON_MS it is listed again
++	t += DMR_RXLOG_BEACON_MS + 100;
++	dmr_burst_t c = csbk_burst(41, 0, 0, 0x99, 0x01FC00u, 0xA5A5);
++	c.payload[1] = 0x10;
++	dmr_crc16_append(c.payload, 0xA5A5);
++	dmr_rxlog_burst(&c, t, 2, true);
++	CHECK(dmr_rxlog_head() == h0 + 3);
++
++	// A voice call between beacons still shows
++	dmr_burst_t hdr = lc_burst(DMR_BURST_VOICE_LC_HEADER, DMR_RS_MASK_VOICE_HEADER, DMR_FLCO_GROUP_VOICE, 0, 1, 2);
++	dmr_rxlog_burst(&hdr, t + 100, 2, true);
++	CHECK(dmr_rxlog_head() == h0 + 4);
++}
++
++static void test_ring_wraps(void)
++{
++	dmr_rxlog_clear();
++	uint32_t t = 200000;
++	for (unsigned i = 0; i < DMR_RXLOG_SIZE * 2 + 5; i++, t += 1000) {
++		dmr_burst_t p = csbk_burst(0x04, 0, 0, i + 1, 99, 0xA5A5);
++		dmr_rxlog_burst(&p, t, 1, true);
++	}
++	CHECK(count() == DMR_RXLOG_SIZE);
++	dmr_rxlog_entry_t e;
++	CHECK(!dmr_rxlog_get(dmr_rxlog_head() - DMR_RXLOG_SIZE, &e));
++	CHECK(dmr_rxlog_get(dmr_rxlog_head(), &e) && e.dst == DMR_RXLOG_SIZE * 2 + 5);
++	dmr_rxlog_clear();
++	CHECK(count() == 0);
++}
++
++int main(void)
++{
++	test_voice_call();
++	test_late_entry_and_private();
++	test_csbk_and_data();
++	test_capplus_beacon();
++	test_ring_wraps();
++	printf("dmrRxLogTest: %d checks, %d failures\n", checks, failures);
++	return failures != 0;
++}
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index fb7cc1d..f201e89 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -33,10 +33,19 @@
+ #define ADV_BELOW_DIAG_N	0
+ #endif
+ 
++#ifndef CONFIG_DMR_RXLOG
++#define CONFIG_DMR_RXLOG 0
++#endif
++// Tools > DMR log is the last row: from the top, Up reaches it first and the row before it with one more Up
++#if CONFIG_DMR_RXLOG
++#define TOOLS_RXLOG_UP " up"
++#else
++#define TOOLS_RXLOG_UP ""
++#endif
+ #if CONFIG_RSSI_GRAPH
+-#define TOOLS_LAST_EXISTING "ok 6 up up"
++#define TOOLS_LAST_EXISTING "ok 6 up up" TOOLS_RXLOG_UP
+ #else
+-#define TOOLS_LAST_EXISTING "ok 6 up"
++#define TOOLS_LAST_EXISTING "ok 6 up" TOOLS_RXLOG_UP
+ #endif
+ 
+ static int fails, flows_run;
+@@ -350,11 +359,18 @@ static const flow_t flows[] = {
+ 	{ "Tools omits Hotspot, USB network and Single-freq repeater", "", "ok 6",
+ 	  "screen=tools hides=Hotspot hides=USB_network hides=Single-freq_repeater", 2, false },
+ #if CONFIG_RSSI_GRAPH
+-	{ "RSSI graph from Tools", "", "ok 6 up ok rssi:-113 expect:screen=rssi-graph expect:shows=-113 up ok rssi:-72",
+-	  "screen=rssi-graph shows=-72 shows=10_s shows=Auto", 6, false },
+-	{ "RSSI graph shows a gap for unavailable measurements", "ok 6 up ok rssi:-113", "rssi:0",
++	{ "RSSI graph from Tools", "", "ok 6 up" TOOLS_RXLOG_UP " ok rssi:-113 expect:screen=rssi-graph expect:shows=-113 up ok rssi:-72",
++	  "screen=rssi-graph shows=-72 shows=10_s shows=Auto", 6 + CONFIG_DMR_RXLOG, false },
++	{ "RSSI graph shows a gap for unavailable measurements", "ok 6 up" TOOLS_RXLOG_UP " ok rssi:-113", "rssi:0",
+ 	  "screen=rssi-graph shows=--_dBm", 0, false },
+-	{ "RSSI graph exits with Back", "ok 6 up ok", "back", "screen=tools", 1, false },
++	{ "RSSI graph exits with Back", "ok 6 up" TOOLS_RXLOG_UP " ok", "back", "screen=tools", 1, false },
++#endif
++#if CONFIG_DMR_RXLOG
++	{ "DMR log from Tools", "", "ok 6 up ok", "screen=dmr-log", 4, false },
++	{ "DMR log pauses with OK", "ok 6 up ok", "ok", "screen=dmr-log shows=Paused", 1, false },
++	{ "DMR log resumes with OK", "ok 6 up ok ok", "ok", "screen=dmr-log hides=Paused", 1, false },
++	{ "DMR log clears with #", "ok 6 up ok", "ctx", "screen=dmr-log toast=Log_cleared", 1, false },
++	{ "DMR log exits with Back", "ok 6 up ok", "back", "screen=tools", 1, false },
+ #endif
+ 	{ "Tools shortcut 3 opens Roaming", "ok 6", "3", "screen=roaming", 1, false },
+ 	{ "Tools shortcut opens APRS", "ok 6", SIM_TOOLS_APRS, "screen=aprs", 1, false },
+@@ -413,7 +429,7 @@ static const flow_t flows[] = {
+ 	{ "DMR encrypted RX without a usable cipher warns", "cipher:ready", "rx:9991234,201,e", "nomarkbefore=Joe shows=Encrypted:", 0, false },
+ 	{ "DMR clear RX ignores the transmit key", "cipher:ready", "rx:9991234,201,g", "nomarkbefore=Joe hides=Encrypted:", 0, false },
+ #if CONFIG_TONE_SCAN
+-	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS", 4 + CONFIG_RSSI_GRAPH, false },
++	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS", 4 + CONFIG_RSSI_GRAPH + CONFIG_DMR_RXLOG, false },
+ 	{ "11 tone search shows the detected DCS code", "down tone-search " TOOLS_LAST_EXISTING " ok", "down ok",
+ 	  "screen=tonescan shows=D023I", 2, false },
+ #endif
+@@ -1303,12 +1319,12 @@ static const flow_t flows[] = {
+ 	{ "S VFO DMR: Up past AES-128 reaches Enhanced", "vfokey quick 4 back", "quick 5 up up up up ok", "vfoaes=777", 7,
+ 	  false },
+ 	// Tools, Trunk table on an NXDN VFO: a voice channel number and its RX frequency, typed without the point
+-	{ "S NXDN trunk table: add a voice channel", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok",
+-	  "screen=trunk-table shows=748 shows=464.678125 toast=Saved", 19, false },
+-	{ "S NXDN trunk table: # deletes a row", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok ctx",
+-	  "screen=trunk-table hides=748 toast=Deleted", 20, false },
+-	{ "S NXDN trunk table: a short frequency is refused", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 9 ok 1 2 ok",
+-	  "screen=trunk-table hides=Ch_9 toast=Type_MHz_and_decimals,_no_point", 10, false },
++	{ "S NXDN trunk table: add a voice channel", "nxdn vfokey quick 4 4 4 back", "ok 6 up" TOOLS_RXLOG_UP " ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok",
++	  "screen=trunk-table shows=748 shows=464.678125 toast=Saved", 19 + CONFIG_DMR_RXLOG, false },
++	{ "S NXDN trunk table: # deletes a row", "nxdn vfokey quick 4 4 4 back", "ok 6 up" TOOLS_RXLOG_UP " ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok ctx",
++	  "screen=trunk-table hides=748 toast=Deleted", 20 + CONFIG_DMR_RXLOG, false },
++	{ "S NXDN trunk table: a short frequency is refused", "nxdn vfokey quick 4 4 4 back", "ok 6 up" TOOLS_RXLOG_UP " ok ok 9 ok 1 2 ok",
++	  "screen=trunk-table hides=Ch_9 toast=Type_MHz_and_decimals,_no_point", 10 + CONFIG_DMR_RXLOG, false },
+ 	{ "S NXDN trunk table: hidden off NXDN", "", "ok 6", "screen=tools hides=Trunk_table", 2, false },
+ 	{ "S VFO NXDN: digits type an AES ID", "nxdn vfokey quick 4 4 4 back", "quick 3 0 ok", "vfoaes=0", 4, false },
+ #if CONFIG_NXDN_SCRAMBLER

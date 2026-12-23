@@ -1,0 +1,15 @@
+--- a/core/ui/ui_satellite.c
++++ b/core/ui/ui_satellite.c
+@@ -546,6 +546,12 @@
+ 	radio_satellite_pass_t pass;
+ 	if (!ui_svc_satellite_pass((uint8_t)(row_index - 1u), &pass))
+ 		return;
++#if CONFIG_DUAL_WATCH
++	if (ui_st.dual.on) {
++		ui_toast(TR(SATELLITE_EXIT_DUAL, "Stop dual watch first"));
++		return;
++	}
++#endif
+ 	if (!ui_svc_satellite_track(true, pass.record_index)) {
+ 		ui_toast(TR(SATELLITE_UNAVAILABLE_4, "Satellite unavailable"));
+ 		return;

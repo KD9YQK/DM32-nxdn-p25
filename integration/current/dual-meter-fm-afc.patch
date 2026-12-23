@@ -108,9 +108,9 @@
  	test_scan_dmr_kept_timing();
  	test_scan_dmr_noise_deaf();
  	test_scan_dmr_high_floor();
-+	test_dual_level();
  	test_dual_watch();
  #if CONFIG_DUAL_WATCH
++	test_dual_level();
  	test_dual_wait();
 --- a/drivers/rf/fd6818/fd6818.c
 +++ b/drivers/rf/fd6818/fd6818.c

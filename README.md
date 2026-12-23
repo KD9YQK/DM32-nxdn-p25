@@ -532,6 +532,12 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 
 ## English summary
 
+**Optional DMR log.** Build the standard DM-32 profile with
+`python3 tools/build_current.py --dmr-log`. Open **Tools → DMR log** to inspect
+recent receive events, including slot, color code, source and destination.
+The log is held in RAM. It is omitted from default and specialized builds.
+This adapts the community contribution in [issue 569](../../issues/569).
+
 **P25T talkgroup hold.** On Home, hold **9** during a group call. **HOLD TG** and the group ID appear.
 The radio pauses zone scanning and follows replies even when the system assigns another voice frequency.
 Hold **9** again to release the group and resume an active scan. This also works between calls.

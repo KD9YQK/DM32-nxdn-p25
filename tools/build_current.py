@@ -536,6 +536,7 @@ def main():
 	                help='include the Mic AGC option for M17 and D-STAR (default on DM32 when either mode is built)')
 	ap.add_argument('--dstar-tx-gmsk', action='store_true',
 	                help='use the experimental Gaussian D-STAR transmitter through the modem FM sample RAM')
+	ap.add_argument('--dmr-log', action='store_true', help='include the receive-only DMR event log in a normal DM32 build')
 	ap.add_argument('--no-m17', action='store_true', help='build with CONFIG_M17=n (M17 voice; Codec 2 real time on the MCU unverified)')
 	ap.add_argument('--no-mdc1200', action='store_true', help='build with CONFIG_MDC1200=n (MDC-1200 ID on FM channels)')
 	ap.add_argument('--weak-uhf-rx', action=argparse.BooleanOptionalAction, default=True,
@@ -557,6 +558,8 @@ def main():
 	ap.add_argument('--tetra-board', choices=('dm32', 'dm1801pro'), default='dm32',
 	                help='select the handheld for --tetra')
 	args = ap.parse_args()
+	if args.dmr_log and (args.tetra or args.p25_phase2 or args.modem_free or args.p25_phase2_calibration):
+		ap.error('--dmr-log is for the standard DM32 profile')
 	if args.modem_free:
 		if (args.tetra or args.tetra_board != 'dm32' or args.p25_phase2 or args.dstar_tx_gmsk or
 		    args.extended_fm or args.extended_tx or args.bench_tx_1p25m or args.extension):
@@ -754,6 +757,9 @@ def main():
 	else:
 		run('git', 'apply', '--binary', PATCH_DIR / 'broadcast-station-display.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'auto-receive-jobs.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'satellite-dual-warning.patch', cwd=tree)
+	if args.dmr_log:
+		run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dmr-rx-log.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
