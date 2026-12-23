@@ -735,6 +735,8 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'capplus-registration.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-identity-stack.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dual-meter-fm-afc.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'home-rx-talk.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'broadcast-station-display.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)

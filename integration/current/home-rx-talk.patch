@@ -1,0 +1,65 @@
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -2062,7 +2062,12 @@
+ 		}
+ #endif
+ 	} else if (v->ch.rx_only) {
+-		sb_str(&b, TR(WORD_RX_ONLY, "RX only"));
++		show_rx = true;
++		sb_str(&b, TEXT_ALT_OPEN);
++		sb_freq(&b, v->ch.rx_hz);
++		sb_str(&b, " RX" TEXT_ALT_NEXT);
++		sb_freq(&b, v->ch.rx_hz);
++		sb_str(&b, TEXT_ALT_CLOSE);
+ 		c = ui_col.warn;
+ 	} else if (v->ch.tx_hz == 0) {
+ 		sb_str(&b, TR(HOME_STATE_NO_TX_FREQ, "No TX frequency"));
+@@ -2424,7 +2429,9 @@
+ 		sb_str(&b, TR(CHIP_NO_TONE, "No tone"));
+ 	} else {
+ 		if (v->ch.tx_tone.type != TONE_NONE) {
+-			if (v->ch.tx_tone.type == TONE_CTCSS)
++			if (v->ch.tx_tone.type == v->ch.rx_tone.type && v->ch.tx_tone.value == v->ch.rx_tone.value)
++				sb_str(&b, "TR");
++			else
+ 				sb_chr(&b, 'T');
+ 			sb_tone(&b, &v->ch.tx_tone);
+ 		}
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -562,6 +562,35 @@
+ 	static char msg[48];
+ 	char name[32];
+ 	ui_sb_target(name, sizeof name, t);
++#if CONFIG_NXDN || CONFIG_YSF
++	// Use the same destination paths as Quick 8, never the DMR override.
++	if ((CONFIG_NXDN && view->ch.mode == RADIO_MODE_NXDN) ||
++	    (CONFIG_YSF && view->ch.mode == RADIO_MODE_YSF)) {
++		bool ok = false;
++		if (t->group && t->id) {
++			if (view->ch.mode == RADIO_MODE_NXDN) {
++				ok = ui_svc_air_target(t->id);
++			} else {
++				char dest[12];
++				sbuf_t number;
++				sb_init(&number, dest, sizeof dest);
++				sb_u32(&number, t->id, 1);
++				ok = ui_svc_ysf_destination(dest);
++			}
++		}
++		if (!ok) {
++			ui_toast(TR(TALK_TOAST_WHY_UNAVAILABLE, "Target unavailable"));
++			return;
++		}
++		ui_go_home();
++		sbuf_t notice;
++		sb_init(&notice, msg, sizeof msg);
++		sb_str(&notice, TR(TALK_TOAST_TALKING_TO, "Talking to "));
++		sb_str(&notice, name);
++		ui_toast(msg);
++		return;
++	}
++#endif
+ 	if (permanent && !ui_svc_talk_to(t->id, !t->group, UI_TALK_PERMANENT)) {
+ 		// No codeplug writer yet: use it for now and say so
+ 		if (ui_svc_talk_to(t->id, !t->group, UI_TALK_TEMPORARY)) {

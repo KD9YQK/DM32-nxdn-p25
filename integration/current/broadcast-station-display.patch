@@ -1,0 +1,116 @@
+--- a/drivers/bcast/rda5807m/rda5807m.h
++++ b/drivers/bcast/rda5807m/rda5807m.h
+@@ -94,7 +94,7 @@
+ 
+ typedef struct {
+ 	struct {
+-		uint16_t pi;
++		uint16_t pi, candidate;
+ 		uint8_t ps_mask, format;
+ 		char ps[9], text[65];
+ 	} rds;
+--- a/drivers/bcast/rda5807m/rda5807m.c
++++ b/drivers/bcast/rda5807m/rda5807m.c
+@@ -141,6 +141,19 @@
+ // the UI, including its in-band formatting commands. CR terminates RadioText.
+ static char display_char(uint8_t c)
+ {
++	// RDS G0 to the UI's Latin-1, approximating unsupported glyphs.
++	static const uint8_t upper[128] = {
++		0xe1, 0xe0, 0xe9, 0xe8, 0xed, 0xec, 0xf3, 0xf2, 0xfa, 0xf9, 0xd1, 0xc7, 0x53, 0xdf, 0xa1, 0x49,
++		0xe2, 0xe4, 0xea, 0xeb, 0xee, 0xef, 0xf4, 0xf6, 0xfb, 0xfc, 0xf1, 0xe7, 0x73, 0x67, 0x69, 0x69,
++		0xaa, 0x61, 0xa9, 0x25, 0x47, 0x65, 0x6e, 0x6f, 0x70, 0x45, 0xa3, 0x24, 0x3c, 0x5e, 0x3e, 0x76,
++		0xba, 0xb9, 0xb2, 0xb3, 0xb1, 0x49, 0x6e, 0x75, 0xb5, 0xbf, 0xf7, 0xb0, 0xbc, 0xbd, 0xbe, 0xa7,
++		0xc1, 0xc0, 0xc9, 0xc8, 0xcd, 0xcc, 0xd3, 0xd2, 0xda, 0xd9, 0x52, 0x43, 0x53, 0x5a, 0xd0, 0x4c,
++		0xc2, 0xc4, 0xca, 0xcb, 0xce, 0xcf, 0xd4, 0xd6, 0xdb, 0xdc, 0x72, 0x63, 0x73, 0x7a, 0x64, 0x6c,
++		0xc3, 0xc5, 0xc6, 0x4f, 0x57, 0xdd, 0xd5, 0xd8, 0xde, 0xd0, 0x52, 0x43, 0x53, 0x5a, 0x54, 0xf0,
++		0xe3, 0xe5, 0xe6, 0x6f, 0x77, 0xfd, 0xf5, 0xf8, 0xfe, 0xf0, 0x72, 0x63, 0x73, 0x7a, 0x74, 0x20,
++	};
++	if (c >= 128)
++		return (char)upper[c - 128];
+ 	return c >= 32 && c <= 126 ? (char)c : ' ';
+ }
+ 
+@@ -152,6 +165,12 @@
+ 			return;
+ 	if (!g[0])
+ 		return;
++	// A single damaged block A must not discard the station name and text.
++	if (g[0] != dev->rds.pi && g[0] != dev->rds.candidate) {
++		dev->rds.candidate = g[0];
++		return;
++	}
++	dev->rds.candidate = 0;
+ 	if (g[0] != dev->rds.pi) {
+ 		memset(&dev->rds, 0, sizeof dev->rds);
+ 		dev->rds.pi = g[0];
+--- a/tests/host/rda5807mTest.c
++++ b/tests/host/rda5807mTest.c
+@@ -576,6 +576,7 @@
+ 	poll_done(&d, &st);
+ 	chip.reg[10] = RDA5807M_RDS_READY;
+ 	chip.reg[12] = 0x1234;
++	CHECK(rda5807m_status(&d, &st) && !d.rds.pi);
+ 	for (int i = 3; i >= 0; i--) {
+ 		chip.reg[13] = (uint16_t)i;
+ 		chip.reg[15] = (uint16_t)(0x4142 + i * 0x202);
+@@ -593,6 +594,12 @@
+ 	chip.reg[11] = 3;
+ 	CHECK(rda5807m_status(&d, &st) && d.rds.pi == 0x1234);
+ 	chip.reg[11] = 0;
++	CHECK(rda5807m_status(&d, &st) && d.rds.pi == 0x1234 && !strcmp(d.rds.text, "OK"));
++	chip.reg[12] = 0x1234;
++	chip.reg[15] = 0x869a;
++	CHECK(rda5807m_status(&d, &st) && (uint8_t)d.rds.text[0] == 0xf3 && (uint8_t)d.rds.text[1] == 0xf1);
++	chip.reg[12] = 0x4321;
++	CHECK(rda5807m_status(&d, &st) && d.rds.pi == 0x1234 && d.rds.ps_mask == 15);
+ 	CHECK(rda5807m_status(&d, &st) && d.rds.pi == 0x4321 && !d.rds.ps_mask);
+ 	CHECK(rda5807m_tune(&d, 99900) && !d.rds.pi && !d.rds.text[0]);
+ }
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -3531,15 +3531,40 @@
+ 		sb_hex(&b, v->rds_pi, 4);
+ 		sb_str(&b, "  ");
+ 		sb_str(&b, v->rds_ps);
+-		gfx_text_fit(sm, buf, w, fit, sizeof fit);
++		int meter = w >= 200 ? w / 4 : 0;
++		gfx_text_fit(sm, buf, meter ? w - meter - sm->w : w, fit, sizeof fit);
+ 		gfx_text(sm, 0, y, fit, ui_col.fg);
++		if (meter)
++			draw_meter(w - meter, y + sm->h / 4, meter, sm->h / 2, v->rssi_dbm);
+ 		if (v->rds_text[0] && L->activity_h >= 2 * sm->h) {
+ 			unsigned chars = (unsigned)(w / sm->w);
+ 			if (chars > sizeof fit - 1) chars = sizeof fit - 1;
+ 			if (chars) {
+-				unsigned pages = (unsigned)(strlen(v->rds_text) + chars - 1) / chars;
+-				unsigned off = (s->now_ms / 3000u % pages) * chars;
+-				gfx_text_fit(sm, v->rds_text + off, w, fit, sizeof fit);
++				unsigned len = strlen(v->rds_text), page = 0;
++				for (unsigned pass = 0; pass < 2; ++pass) {
++					unsigned count = 0;
++					for (unsigned off = 0; off < len; ) {
++						unsigned end = off + chars < len ? off + chars : len;
++						if (end < len) {
++							unsigned cut = end;
++							while (cut > off && v->rds_text[cut] != ' ')
++								--cut;
++							if (cut > off)
++								end = cut;
++						}
++						if (pass && count == page) {
++							memcpy(fit, v->rds_text + off, end - off);
++							fit[end - off] = 0;
++							break;
++						}
++						++count;
++						off = end;
++						while (off < len && v->rds_text[off] == ' ')
++							++off;
++					}
++					if (!pass)
++						page = s->now_ms / 3000u % count;
++				}
+ 				gfx_text(sm, 0, y + sm->h, fit, ui_col.dim);
+ 			}
+ 		}
