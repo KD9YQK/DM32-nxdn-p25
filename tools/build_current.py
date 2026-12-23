@@ -282,6 +282,8 @@ def prepare(tree, dstar=False, data_rx=False):
 	shutil.copyfile(ROOT / 'experimental/sonde/imet.h', tree / 'core/aprs/imet.h')
 	if data_rx:
 		shutil.copyfile(ROOT / 'experimental/data-rx/data_rx.h', tree / 'core/radio/data_rx.h')
+	else:
+		shutil.copyfile(ROOT / 'experimental/ais/ais_rx.h', tree / 'core/radio/ais_rx.h')
 	run('git', 'apply', '--binary', PATCH_DIR / 'imet-sonde-rx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue127-131-139-dmr.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue125-pin-migration.patch', cwd=tree)
@@ -747,7 +749,6 @@ def main():
 	# The Full profile has the standard capture path. Keep the dedicated
 	# TETRA, Phase 2 and Signal Tools workspaces independent.
 	if not (args.tetra or args.p25_phase2 or args.modem_free):
-		shutil.copyfile(ROOT / 'experimental/ais/ais_rx.h', tree / 'core/radio/ais_rx.h')
 		for patch in ('ais-rx.patch', 'rds-alerts.patch', 'rds-af.patch'):
 			run('git', 'apply', '--binary', '-C1', PATCH_DIR / patch, cwd=tree)
 	else:
