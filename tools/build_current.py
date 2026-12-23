@@ -737,6 +737,7 @@ def main():
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dual-meter-fm-afc.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'home-rx-talk.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'broadcast-station-display.patch', cwd=tree)
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'auto-receive-jobs.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
@@ -748,7 +749,7 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-tests.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetra:
-		patches = ['tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch']
+		patches = ['tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch', 'tetra-sim-kv.patch']
 		if args.tetra_board == 'dm1801pro':
 			patches.append('tetra-dm1801pro.patch')
 		for patch in patches:

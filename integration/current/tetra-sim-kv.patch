@@ -1,0 +1,23 @@
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -4831,6 +4831,20 @@
+ 	return true;
+ }
+ 
++bool codeplug_kv_write(const codeplug_kv_op_t *ops, uint8_t n)
++{
++	for (unsigned i = 0; i < n; ++i)
++		if (ops[i].len != CODEPLUG_KV_REMOVE && ops[i].len > sizeof sim_kv[0].rec)
++			return false;
++	for (unsigned i = 0; i < n; ++i) {
++		if (ops[i].len == CODEPLUG_KV_REMOVE)
++			codeplug_kv_remove(ops[i].key);
++		else
++			codeplug_kv_set(ops[i].key, ops[i].value, ops[i].len);
++	}
++	return true;
++}
++
+ bool storage_job_busy(void) { return false; }
+ bool storage_job_post(storage_job_fn fn, void *ctx)
+ {

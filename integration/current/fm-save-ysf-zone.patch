@@ -62,11 +62,11 @@
 +	if (!v->vfo && v->ch.mode == RADIO_MODE_YSF && name == v->zone_name &&
 +	    !prefix && v->zone_size && !factory_ui_enabled() && !centered_home()) {
 +		char pos[16], fit[48];
-+		sbuf_t b;
-+		sb_init(&b, pos, sizeof pos);
-+		sb_u32(&b, v->zone_pos + 1u, 1);
-+		sb_chr(&b, '/');
-+		sb_u32(&b, v->zone_size, 1);
++		sbuf_t position;
++		sb_init(&position, pos, sizeof pos);
++		sb_u32(&position, v->zone_pos + 1u, 1);
++		sb_chr(&position, '/');
++		sb_u32(&position, v->zone_size, 1);
 +		int right = w - gfx_text_width(f, pos);
 +		if (right > f->w) {
 +			gfx_text_fit(f, name, right - f->w, fit, sizeof fit);

@@ -1,0 +1,153 @@
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -238,6 +238,12 @@
+ } radio_req_type_t;
+ 
+ #if CONFIG_MONITOR_SCAN
++static inline bool radio_auto_alert(radio_req_type_t type)
++{
++	return type == RREQ_BEEP || type == RREQ_VIBRATE || type == RREQ_VOLUME ||
++	       type == RREQ_VOLUME_OVERRIDE || type == RREQ_VOLUME_HOLD;
++}
++
+ static inline bool radio_auto_navigation(radio_req_type_t type)
+ {
+ 	switch (type) {
+@@ -255,7 +261,7 @@
+ // for AUTO, navigation. A TX producer waits for Stop instead of keying the restored channel
+ static inline bool radio_monitor_gate_passes(radio_req_type_t type, bool auto_navigation)
+ {
+-	return (auto_navigation && radio_auto_navigation(type)) || type == RREQ_MONITOR_SCAN || type == RREQ_MONITOR ||
++	return (auto_navigation && (radio_auto_navigation(type) || radio_auto_alert(type))) || type == RREQ_MONITOR_SCAN || type == RREQ_MONITOR ||
+ 	       type == RREQ_SETTINGS || type == RREQ_POWER_OFF || type == RREQ_STANDBY;
+ }
+ #endif
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -1521,6 +1521,10 @@
+ // simplex
+ static void vfo_set_hz(radio_sm_t *sm, uint32_t hz)
+ {
++#if CONFIG_MONITOR_SCAN
++	if (hz != sm->vfo_ch.rx_hz)
++		sm->auto_suspended = false;
++#endif
+ #if CONFIG_KEY_ASSIGN && CONFIG_BCAST_FM && CONFIG_VFO_FM
+ 	if (sm->bcast_key.active && sm->bcast_key.idx == sm->vfo_idx && !radio_bcast_band(hz)) {
+ 		// A deliberate tune outside broadcast ends the shortcut and starts from the original VFO.
+@@ -11928,7 +11932,7 @@
+ 		monitor_command(sm, req->arg, now_ms);
+ 		return;
+ 	}
+-	if (sm->monitor_session.owns_rx) {
++	if (sm->monitor_session.owns_rx && !(sm->view.monitor_scan.auto_digital && radio_auto_alert(req->type))) {
+ 		if (req->type == RREQ_MONITOR) {
+ 			monitor_listen_key(sm, req->arg == 1, now_ms);
+ 			return;
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -638,7 +638,7 @@
+ #endif
+ 	if (v->am_unavailable)
+ 		return "AM";
+-	if (v->ch.kind != CODEPLUG_KIND_NONE) {
++	if (v->ch.kind != CODEPLUG_KIND_NONE && v->ch.kind != CODEPLUG_KIND_AUTO) {
+ 		return codeplug_kind_name(v->ch.kind);
+ 	}
+ 	#if CONFIG_MONITOR_SCAN
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -3600,6 +3600,8 @@
+ 			c->rx_only = ced_orig.rx_only;
+ 			return;
+ 		}
++		if (now == CM_AUTO && m != CM_AUTO)
++			c->rx_only = ced_orig.rx_only;
+ 		ced_cm_set(c, m);
+ 		return;
+ 	}
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1043,7 +1043,26 @@
+ #if CONFIG_KEY_ASSIGN
+ static void key_write_job(void *ctx);
+ #endif
++#if CONFIG_MONITOR_SCAN
++static void auto_map_job(void *ctx)
++{
++	(void)ctx;
++	auto_channel_t ch = job.auto_map_work.entries[0];
++	uint32_t control = job.auto_map_work.control;
++	if (!auto_map_write(&job.auto_map_work, control, ch.protocol, ch.channel, ch.hz)) {
++		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
++		return;
++	}
++	radio_get_view(&ui_svc_view);
++	if (ui_svc_view.monitor_scan.auto_digital && ui_svc_view.monitor_scan.missing == ch.channel &&
++	    ui_svc_view.ch.rx_hz == control)
++		radio_req_monitor_scan(RADIO_MONITOR_SKIP);
++}
++#endif
+ static void (*const cp_jobs[])(void *ctx) = {
++#if CONFIG_MONITOR_SCAN
++	auto_map_job,
++#endif
+ 	save_channel_job, write_channel_job, name_job,
+ #if CONFIG_NXDN || CONFIG_P25
+ 	mode_id_job,
+@@ -1067,13 +1086,15 @@
+ 	return storage_job_busy() || job.held != 0;
+ }
+ #if CONFIG_MONITOR_SCAN
++static bool cp_post(void (*fn)(void *ctx));
+ bool ui_svc_auto_map_store(uint32_t control, uint8_t protocol, uint16_t channel, uint32_t hz)
+ {
+ 	// Only the UI submits work. Preserve any pending write, including a held foreign-codeplug decision.
+ 	if (job_busy() || !board_in_band(hz, false)) return false;
+-	bool saved = auto_map_write(&job.auto_map_work, control, protocol, channel, hz);
+-	memset(&job, 0, sizeof job);
+-	return saved;
++	if (!control || protocol < AUTO_MAP_DMR || protocol > AUTO_MAP_NXDN) return false;
++	job.auto_map_work.control = control;
++	job.auto_map_work.entries[0] = (auto_channel_t){ .hz = hz, .channel = channel, .protocol = protocol };
++	return cp_post(auto_map_job);
+ }
+ #endif
+ 
+--- a/core/ui/auto_site.inc
++++ b/core/ui/auto_site.inc
+@@ -68,8 +68,7 @@
+ 		return true;
+ 	}
+ 	auto_editing = false;
+-	ui_toast("RX mapping saved");
+-	AUTO_MAP_RESELECT();
++	ui_toast("RX mapping queued");
+ 	return true;
+ }
+ 
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -14835,6 +14835,10 @@
+ 	req(RREQ_MODE, RADIO_MODE_AUTO);
+ 	run(130);
+ 	CHECK(sm.monitor_session.owns_rx && sm.view.monitor_scan.auto_digital && scan_hw_rx_only);
++	CHECK(radio_monitor_gate_passes(RREQ_BEEP, true) && radio_monitor_gate_passes(RREQ_VIBRATE, true));
++	CHECK(radio_monitor_gate_passes(RREQ_VOLUME, true) && !radio_monitor_gate_passes(RREQ_PTT, true));
++	req(RREQ_VOLUME, 3);
++	CHECK(sm.monitor_session.owns_rx && sm.view.monitor_scan.auto_digital);
+ 	t3_noisy_control = true;
+ 	t3_site_run(120);
+ 	t3_noisy_control = false;
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -4630,6 +4630,9 @@
+ void radio_get_settings(radio_settings_t *s) { *s = sm.set; }
+ void radio_set_settings(const radio_settings_t *s) { radio_sm_set_settings(&sm, s, now); }
+ void radio_req_monitor(bool down) { req(RREQ_MONITOR, down); }
++#if CONFIG_MONITOR_SCAN
++void radio_req_monitor_scan(uint8_t cmd) { req(RREQ_MONITOR_SCAN, cmd); }
++#endif
+ bool radio_req_monitor_toggle(bool from_hold) { req(RREQ_MONITOR_TOGGLE, from_hold); return true; }
+ void radio_req_reload(void) { req(RREQ_RELOAD, 0); }
+ void radio_req_volume(uint8_t step) { req(RREQ_VOLUME, step); }
