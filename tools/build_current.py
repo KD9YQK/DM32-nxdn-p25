@@ -739,6 +739,7 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'capplus-registration.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-identity-stack.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dual-meter-fm-afc.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-voice-led.patch', cwd=tree)
 	# RadioFoundry-compatible integer GPS and iMet conversions (contribution #510).
 	run('git', 'apply', '--binary', PATCH_DIR / 'gps-integer-math.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'div64.patch', cwd=tree)
