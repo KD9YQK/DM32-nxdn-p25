@@ -68,7 +68,7 @@ typedef struct {
 
 typedef struct {
 	dr_clock_t clocks[3];
-	uint32_t ric_plus_one; // zero accepts every capcode, including RIC 0
+	uint32_t ric_plus_one; // bits 0..21 RIC + 1 or 0 for all, bits 22..23 rate index or 0 for auto
 	int32_t dc;
 	uint8_t lock, slot, bits, value, used, width;
 	bool inverted, last, addressed;
@@ -130,7 +130,7 @@ static void dr_page_word(dr_pocsag_t *p, uint32_t w, unsigned rate, data_text_t 
 		if (p->addressed)
 			dr_publish(out, t);
 		uint32_t ric = (w >> 13) * 8 + slot / 2;
-		p->addressed = w != 0x7a89c197u && (!p->ric_plus_one || p->ric_plus_one == ric + 1);
+		p->addressed = w != 0x7a89c197u && (!(p->ric_plus_one & 0x3fffffu) || (p->ric_plus_one & 0x3fffffu) == ric + 1);
 		if (!p->addressed)
 			return;
 		unsigned fn = (w >> 11) & 3;
@@ -162,6 +162,9 @@ static void dr_page_sample(dr_pocsag_t *p, int x, data_text_t *t, data_text_t *o
 	p->dc += x - (p->dc >> 9);
 	bool high = x > (p->dc >> 9);
 	for (unsigned i = 0; i < 3; ++i) {
+		unsigned fixed = p->ric_plus_one >> 22;
+		if (fixed && fixed != i + 1)
+			continue;
 		dr_clock_t *c = &p->clocks[i];
 		int rate = baud[i];
 		if (high != p->last) {

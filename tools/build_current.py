@@ -303,8 +303,6 @@ def prepare(tree, dstar=False, data_rx=False):
 		run('git', 'apply', '--binary', PATCH_DIR / 'issue159-dstar-integration-tests.patch', cwd=tree)
 	# Digital RX level "Auto": a gain for quiet decoded voice (DMR, NXDN, YSF, P25, M17, D-STAR)
 	run('git', 'apply', '--binary', PATCH_DIR / 'digital-rx-auto-level.patch', cwd=tree)
-	run('git', 'apply', '--binary', PATCH_DIR / 'fm-save-ysf-zone.patch', cwd=tree)
-	run('git', 'apply', '--binary', PATCH_DIR / 'capplus-registration.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'apply', '--binary', '--unidiff-zero', PATCH_DIR / 'issue159-chinese-translations.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx.patch', cwd=tree)
@@ -732,6 +730,10 @@ def main():
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'pocsag-ric.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'pocsag-rate-alert.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'fm-save-ysf-zone.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'capplus-registration.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-identity-stack.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)

@@ -1,0 +1,93 @@
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -550,7 +550,7 @@
+ 		uint16_t pitch_hz;
+ 		int16_t rssi_dbm;
+ 		uint8_t wpm, tx_deny;
+-		uint8_t data_mode, data_page, data_pages;
++		uint8_t data_mode, data_page, data_pages, page_event;
+ 		bool active, preview, evidence, refused, key_armed, rf_tx, rf_envelope;
+ 	} cw;
+ #endif
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -11842,8 +11842,11 @@
+ 			data_rx_t *r = sm->data_rx;
+ 			uint8_t sequence = r->last.sequence;
+ 			data_feed(r, samples, n);
+-			if (r->last.sequence != sequence)
++			if (r->last.sequence != sequence) {
++				if (r->mode == DATA_POCSAG)
++					++sm->view.cw.page_event;
+ 				data_page(sm, 0);
++			}
+ 			continue;
+ 		}
+ 		for (uint16_t i = 0; i < n; i++) {
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -3562,6 +3562,14 @@
+ {
+ 	static uint32_t serial_seen;
+ 	static uint8_t battery_seen;
++#if CONFIG_CW
++	static uint8_t last_page_event;
++	if (last_page_event != v->cw.page_event) {
++		last_page_event = v->cw.page_event;
++		if (v->cw.data_mode && v->cw.data_pages && ui_st.message_tone)
++			ui_svc_beep(UI_BEEP_MESSAGE);
++	}
++#endif
+ #if CONFIG_DUAL_WATCH
+ 	view = ui_dual_view(v);	// in dual watch, the selected channel's settings wherever the receiver is
+ #else
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9149,9 +9149,9 @@
+ 
+ static void morse_leave(void) { radio_req_cw(CW_CANCEL, morse_speed, morse_pitch); }
+ 
+-// The two CW parameter fields carry a 24-bit RIC + 1 for POCSAG only.
++// The two CW parameter fields carry a 22-bit RIC + 1 and two rate bits for POCSAG only.
+ static uint32_t page_ric;
+-static uint8_t page_digits;
++static uint8_t page_digits, page_rate;
+ static bool data_key(const input_event_t *ev)
+ {
+ 	if (ui_view()->cw.data_mode || ui_frame()->focus != 2 || ev->gesture != GESTURE_PRESS)
+@@ -9174,7 +9174,7 @@
+ 	return true;
+ }
+ 
+-static uint16_t data_count(void) { return ui_view()->cw.data_mode ? 4 : 3; }
++static uint16_t data_count(void) { return 4; }
+ 
+ static const char *data_body(void)
+ {
+@@ -9193,6 +9193,12 @@
+ 	const radio_view_t *v = ui_view();
+ 	if (!v->cw.data_mode) {
+ 		static const char *const names[] = {"ACARS", "VDL2 (beta)", "POCSAG"};
++		if (i == 3) {
++			static const char *const rates[] = {"Auto", "512", "1200", "2400"};
++			str_copy(it->label, sizeof it->label, "POCSAG baud");
++			str_copy(it->value, sizeof it->value, rates[page_rate]);
++			return;
++		}
+ 		if (i >= 3)
+ 			return;
+ 		str_copy(it->label, sizeof it->label, names[i]);
+@@ -9229,8 +9235,11 @@
+ 	(void)hold;
+ 	if (ui_view()->cw.data_mode)
+ 		radio_req_cw(i == 3 ? CW_RX_STOP : CW_DATA_NEXT, 0, 0);
+-	else if (i == 2 && page_digits) {
+-		uint32_t filter = page_ric + 1;
++	else if (i == 3) {
++		page_rate = (page_rate + 1u) & 3u;
++		ui_dirty();
++	} else if (i == 2) {
++		uint32_t filter = ((uint32_t)page_rate << 22) | (page_digits ? page_ric + 1 : 0);
+ 		radio_req_cw(CW_RX_POCSAG, (uint8_t)filter, (uint16_t)(filter >> 8));
+ 	} else if (i < 3)
+ 		radio_req_cw(CW_RX_ACARS + i, 0, 0);

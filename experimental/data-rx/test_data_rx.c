@@ -34,11 +34,11 @@ static unsigned codeword(unsigned w)
 	return (data | r) + __builtin_parity(data | r);
 }
 
-static uint32_t filter;
+static uint32_t filter, fixed_rate;
 static void page(unsigned rate, int sign, unsigned offset, bool numeric, unsigned flip)
 {
 	start(DATA_POCSAG);
-	rx.d.page.ric_plus_one = filter;
+	rx.d.page.ric_plus_one = filter | (fixed_rate << 22);
 	for (unsigned i = 0; i < 576; ++i) bit(i);
 	msb(0x7cd215d8);
 	for (unsigned i = 0; i < 4; ++i) msb(0x7a89c197);
@@ -59,7 +59,7 @@ static void page(unsigned rate, int sign, unsigned offset, bool numeric, unsigne
 	msb(0x7a89c197);
 	for (unsigned k = offset; k / 8000 < size; k += rate)
 		sample(sign * (stream[k / 8000] ? 8000 : -8000) + 920);
-	if (flip == 7 || (filter && filter != 98763)) {
+	if ((fixed_rate && rate != (unsigned[]){0,512,1200,2400}[fixed_rate]) || flip == 7 || (filter && filter != 98763)) {
 		assert(!rx.last.sequence);
 		return;
 	}
@@ -226,6 +226,9 @@ int main(void)
 	page(1200,1,0,false,7);
 	for (unsigned j = 0; j < 3; ++j) {
 		filter = 98763;
+		for (fixed_rate = 1; fixed_rate <= 3; ++fixed_rate)
+			page(rates[j], 1, 0, false, 0);
+		fixed_rate = 0;
 		page(rates[j], 1, 0, false, 0);
 		filter = 98762;
 		page(rates[j], -1, 0, true, 0);
