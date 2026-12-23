@@ -497,6 +497,10 @@ def check_monitor_cw():
 		    '-Wall', '-Wextra', '-Werror', '-pedantic', '-Os',
 		    ROOT / 'experimental/data-rx/test_data_rx.c', '-lm', '-o', binary)
 		run(binary)
+		binary = Path(tmp) / 'ais-rx-test'
+		run(*shlex.split(os.environ.get('HOSTCC', 'cc')), '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-O2',
+		    ROOT / 'experimental/ais/test_ais_rx.c', '-lm', '-o', binary)
+		run(binary)
 
 
 def main():
@@ -735,8 +739,18 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'capplus-registration.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-identity-stack.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dual-meter-fm-afc.patch', cwd=tree)
+	# RadioFoundry-compatible integer GPS and iMet conversions (contribution #510).
+	run('git', 'apply', '--binary', PATCH_DIR / 'gps-integer-math.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'div64.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'home-rx-talk.patch', cwd=tree)
-	run('git', 'apply', '--binary', PATCH_DIR / 'broadcast-station-display.patch', cwd=tree)
+	# The Full profile has the standard capture path. Keep the dedicated
+	# TETRA, Phase 2 and Signal Tools workspaces independent.
+	if not (args.tetra or args.p25_phase2 or args.modem_free):
+		shutil.copyfile(ROOT / 'experimental/ais/ais_rx.h', tree / 'core/radio/ais_rx.h')
+		for patch in ('ais-rx.patch', 'rds-alerts.patch', 'rds-af.patch'):
+			run('git', 'apply', '--binary', '-C1', PATCH_DIR / patch, cwd=tree)
+	else:
+		run('git', 'apply', '--binary', PATCH_DIR / 'broadcast-station-display.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'auto-receive-jobs.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
@@ -749,7 +763,7 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-tests.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetra:
-		patches = ['tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch', 'tetra-sim-kv.patch']
+		patches = ['tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch', 'tetra-sim-kv.patch', 'tetra-aach-rm.patch', 'tetra-scan-raster.patch']
 		if args.tetra_board == 'dm1801pro':
 			patches.append('tetra-dm1801pro.patch')
 		for patch in patches:

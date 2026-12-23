@@ -197,9 +197,12 @@ static void dr_page_sample(dr_pocsag_t *p, int x, data_text_t *t, data_text_t *o
 	p->last = high;
 }
 
-// VHF ACARS. Approximate quadrature by a centered difference near Fs/4.
-// Lag three at 8 kHz spans 162 or 324 degrees. The sign of the dot
-// product distinguishes a change of data bit from a repeated bit.
+// VHF ACARS. Seven taps of a raised cosine at 1800 Hz give the audio in
+// quadrature; a second set is a third of a sample late. Three samples on,
+// that one is a whole bit (10/3 samples) behind, where a repeated bit
+// (2400 Hz) has turned 360 degrees and a changed one (1200 Hz) 180. The sign
+// of the dot product tells them apart. A difference of samples for the
+// quadrature leaves too little margin for the receiver's audio filters.
 typedef struct {
 	uint32_t shift, quality;
 	int phase;
@@ -207,10 +210,10 @@ typedef struct {
 
 typedef struct {
 	dr_msk_t lane[5];
-	int16_t xi[3], xq[3];
-	int prev, older, pos, soft;
+	int16_t x[7], xi[3], xq[3];
+	int pos, soft;
 	uint16_t crc;
-	uint8_t lock, bits, bytes, bcs;
+	uint8_t lock, bits, bytes, bcs, at;
 } dr_acars_t;
 
 static void dr_acars_byte(dr_acars_t *a, uint8_t b, data_text_t *t, data_text_t *out)
@@ -243,15 +246,26 @@ static void dr_acars_byte(dr_acars_t *a, uint8_t b, data_text_t *t, data_text_t 
 
 static void dr_acars_sample(dr_acars_t *a, int x, data_text_t *t, data_text_t *out)
 {
-	x >>= 4;
-	int q = (x - a->older) / 2;
+	static const int16_t tap[4][7] = {
+		{ -6, -95, 33, 256, 33, -95, -6 },
+		{ 11, -31, -205, 0, 205, 31, -11 },
+		{ 0, -63, -54, 223, 137, -97, -28 },
+		{ 1, 10, -166, -114, 189, 97, -20 },
+	};
+	int v[4];
+	a->x[a->at] = x;
+	for (unsigned f = 0; f < 4; ++f) {
+		int32_t sum = 0;
+		for (unsigned k = 0; k < 7; ++k)
+			sum += a->x[(a->at + 7 - k) % 7] * tap[f][k];
+		v[f] = sum >> 12;
+	}
+	a->at = (a->at + 1) % 7;
 	int k = a->pos;
-	int dot = a->prev * a->xi[k] + q * a->xq[k];
-	a->xi[k] = a->prev;
-	a->xq[k] = q;
+	int dot = (v[0] * a->xi[k] >> 3) + (v[1] * a->xq[k] >> 3);
+	a->xi[k] = v[2];
+	a->xq[k] = v[3];
 	a->pos = (k + 1) % 3;
-	a->older = a->prev;
-	a->prev = x;
 	for (unsigned i = 0; i < 5; ++i) {
 		dr_msk_t *m = &a->lane[i];
 		// The five phases are staggered by 2/10 of a bit.

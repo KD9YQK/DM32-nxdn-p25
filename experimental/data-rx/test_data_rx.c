@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The RadioFoundry Authors
 // Deterministic baseband fixtures. No transmitter or hardware access.
 #include "data_rx.h"
+#include "acars_dm32_audio.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -110,6 +111,15 @@ static int acars(int offset, int phase, int corrupt, bool gap)
 	if (!rx.last.sequence) return 0;
 	assert(!strcmp(rx.last.s,".N1234A H1 TEST MESSAGE"));
 	return 1;
+}
+
+// What the radio's receiver and its audio filters make of a block
+static void acars_radio(const int16_t *audio)
+{
+	start(DATA_ACARS);
+	for (unsigned i = 0; i < 10 * 1024; ++i)
+		sample(audio[i % 1024]);
+	assert(rx.last.sequence >= 8 && !strcmp(rx.last.s, ".EC-TST Q0 "));
 }
 
 static void avlc_byte(unsigned char c, unsigned *ones)
@@ -243,6 +253,9 @@ int main(void)
 	printf("ACARS %d / 120\n", hits);
 	acars(1,3,1,false);
 	acars(1,3,0,true);
+	acars_radio(dm32_audio);
+	acars_radio(dm32_audio_strong);
+	puts("ACARS from a DM-32UV OK");
 	for (int shaped = 0; shaped < 2; ++shaped) {
 		for (int j = 0; j < 21; ++j)
 			for (int sign = -1; sign <= 1; sign += 2)

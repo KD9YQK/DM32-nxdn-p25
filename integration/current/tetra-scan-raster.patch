@@ -1,0 +1,78 @@
+diff --git a/core/tetra/tetra_scan.h b/core/tetra/tetra_scan.h
+index 586975d..df92b6c 100644
+--- a/core/tetra/tetra_scan.h
++++ b/core/tetra/tetra_scan.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Copyright (c) 2026 M17Forge contributors
++// Copyright (c) 2026 EA1NK (the search every 12.5 kHz, for carriers off the 25 kHz raster, and its test)
+ // Searches and scans with the TETRA receiver, as portapack-tetra's (docs/spec/tetra.md "Searching"). For networks: the
+ // cells used before, then the level of every channel of a band, and the strong ones tried, the strongest first. It stays
+ // on the first cell, which the receiver then follows to its neighbors, or lists them all. For direct mode: a list of
+@@ -10,8 +11,11 @@
+ 
+ #include "tetra_rx.h"
+ 
+-#define TETRA_SCAN_CHANS	401	// 10 MHz every 25 kHz
+-#define TETRA_SCAN_STEP_HZ	25000u
++// Every 12.5 kHz: a carrier is on the 25 kHz raster or 12.5 kHz above it (EN 300 392-2 6.2: offsets 0, +-6.25 and +12.5
++// kHz), and many networks use +12.5. Measured every 25 kHz, such a carrier showed the same level on its two neighbors and
++// was tried 12.5 kHz off its center, past what the receiver pulls in (+-2.25 kHz): it was never found
++#define TETRA_SCAN_CHANS	801	// 10 MHz every 12.5 kHz
++#define TETRA_SCAN_STEP_HZ	12500u
+ #define TETRA_SCAN_FOUND	12
+ #define TETRA_SCAN_LIST		16
+ #define TETRA_SCAN_KNOWN	6
+diff --git a/tests/host/tetraScanTest.c b/tests/host/tetraScanTest.c
+index 95e826b..e683512 100644
+--- a/tests/host/tetraScanTest.c
++++ b/tests/host/tetraScanTest.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 EA1NK (the offset carrier and the skirt in the search test)
+ // TETRA scans and memories (core/tetra/tetra_scan.c, tetra_mem.c) against a made-up band
+ #include <stdio.h>
+ #include <string.h>
+@@ -25,6 +26,7 @@ static void tune(void *ctx, uint32_t hz)
+ static const struct { uint32_t hz; int dbm; uint32_t main; uint16_t mnc; } air[] = {
+ 	{ 390525000, -57, 390725000, 112 }, { 390725000, -63, 390725000, 112 }, { 392100000, -80, 392100000, 112 },
+ 	{ 393000000, -50, 0, 0 }, { 394000000, -108, 394000000, 7 },
++	{ 393162500, -70, 393162500, 112 },	// 12.5 kHz above the 25 kHz raster, as many networks are
+ };
+ 
+ static int level(void)
+@@ -32,6 +34,10 @@ static int level(void)
+ 	for (unsigned i = 0; i < sizeof air / sizeof *air; i++)
+ 		if (air[i].hz == tuned && (on || !air[i].main))
+ 			return air[i].dbm;
++	// A carrier's skirt through the 12.5 kHz filter, a channel either side of it
++	for (unsigned i = 0; i < sizeof air / sizeof *air; i++)
++		if ((air[i].hz == tuned + 12500u || air[i].hz + 12500u == tuned) && (on || !air[i].main))
++			return air[i].dbm - 6;
+ 	return -112 + (int)(tuned / 25000u % 5u);
+ }
+ 
+@@ -69,10 +75,11 @@ static void test_cells(void)
+ 	tetra_scan_cells(&s, &m, now);
+ 	ms = run(120000, TETRA_SCAN_DONE);
+ 	CHECK(s.phase == TETRA_SCAN_DONE && s.percent == 100, "done: %u %u%%", s.phase, s.percent);
+-	CHECK(s.found_n == 2, "cells: %u", s.found_n);
++	CHECK(s.found_n == 3, "cells: %u", s.found_n);
+ 	CHECK(s.found[0].hz == 390725000 && s.found[0].mcc == 213 && s.found[0].mnc == 112, "by its main carrier, once");
+-	CHECK(s.found[0].dbm == -57 && s.found[1].hz == 392100000, "the strongest first");
+-	CHECK(ms < 25000, "%u ms", ms);
++	CHECK(s.found[0].dbm == -57 && s.found[1].hz == 393162500 && s.found[2].hz == 392100000, "the strongest first");
++	CHECK(s.found[1].dbm == -70, "the offset cell by its center, not its skirt: %d", s.found[1].dbm);
++	CHECK(ms < 45000, "%u ms", ms);
+ 	CHECK(!tetra_scan_set_band(&s, 390000000, 400025000) && s.lo == 0, "too wide");
+ 	CHECK(tetra_scan_set_band(&s, 390000000, 400000000), "10 MHz fits");
+ 	CHECK(tetra_scan_set_band(&s, 391000000, 391500000), "an empty one");
+@@ -167,7 +174,7 @@ static void test_direct(void)
+ 	CHECK(visits == 0 && tuned == hz[0], "isn't tuned again and again");
+ 	// A band: a network's carrier is left out, a call is found
+ 	CHECK(tetra_scan_set_band(&s, 392000000, 394000000) && tetra_scan_direct(&s, &m, NULL, 0, now), "a band");
+-	for (ms = 0; ms < 60000 && s.level[(392100000 - 392000000) / 25000] != -128; ms += 20) {
++	for (ms = 0; ms < 60000 && s.level[(392100000 - 392000000) / TETRA_SCAN_STEP_HZ] != -128; ms += 20) {
+ 		if (s.tried && tuned == 392100000)
+ 			m.d.dmo.networks++;
+ 		run(20, -1);

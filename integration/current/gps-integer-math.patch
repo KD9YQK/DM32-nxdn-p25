@@ -1,0 +1,290 @@
+diff --git a/core/ui/ui_gps.c b/core/ui/ui_gps.c
+index 42f1887..7d523d5 100644
+--- a/core/ui/ui_gps.c
++++ b/core/ui/ui_gps.c
+@@ -10,7 +10,7 @@
+ #if CONFIG_GPS_SKY
+ #include <string.h>
+ #if CONFIG_GPS_UTM
+-#include <math.h>
++#include "utm.h"
+ #endif
+ #include "ui_nav.h"
+ #include "fmt.h"
+@@ -176,52 +176,6 @@ static bool row(int *y, const char *label, const char *value, color_t vc)
+ }
+ 
+ #if CONFIG_GPS_UTM
+-typedef struct {
+-	uint8_t zone;
+-	uint32_t east, north;
+-	uint32_t mgrs_east, mgrs_north;	// truncated: an MGRS reference names the square that holds the point
+-} gps_utm_t;
+-
+-// WGS 84. Snyder, USGS PP 1395, equations (8-9), (8-10), (3-21).
+-static bool project_utm(int32_t lat_e7, int32_t lon_e7, gps_utm_t *utm)
+-{
+-	if (lat_e7 < -800000000 || lat_e7 > 840000000 || lon_e7 < -1800000000 || lon_e7 > 1800000000)
+-		return false;
+-	unsigned zone = lon_e7 == 1800000000 ? 60u : (uint32_t)(lon_e7 + 1800000000LL) / 60000000u + 1u;
+-	if (lat_e7 >= 560000000 && lat_e7 < 640000000 && lon_e7 >= 30000000 && lon_e7 < 120000000)
+-		zone = 32;
+-	if (lat_e7 >= 720000000 && lon_e7 >= 0 && lon_e7 < 420000000)
+-		zone = lon_e7 < 90000000 ? 31 : lon_e7 < 210000000 ? 33 : lon_e7 < 330000000 ? 35 : 37;
+-	const double rad = 0.017453292519943295;
+-	const double a = 6378137.0, k = 0.9996;
+-	const double e2 = 0.0066943799901413165, e4 = e2 * e2, e6 = e4 * e2;
+-	const double ep2 = e2 / (1.0 - e2);
+-	double phi = lat_e7 * (1e-7 * rad);
+-	double dlambda = (lon_e7 * 1e-7 - ((int)zone * 6 - 183)) * rad;
+-	double s = sin(phi), c = cos(phi), s2 = s * s, c2 = c * c;
+-	double t = s2 / c2, ecc = ep2 * c2;
+-	double v = a / sqrt(1.0 - e2 * s2);
+-	double d = dlambda * c, d2 = d * d, d4 = d2 * d2;
+-	// sin(2 phi), sin(4 phi), and sin(6 phi) from the same sine and cosine.
+-	double s2p = 2.0 * s * c, s4p = 2.0 * s2p * (c2 - s2);
+-	double s6p = s2p * (3.0 - 4.0 * s2p * s2p);
+-	double m = a * ((1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0) * phi
+-		 - (3.0 * e2 / 8.0 + 3.0 * e4 / 32.0 + 45.0 * e6 / 1024.0) * s2p
+-		 + (15.0 * e4 / 256.0 + 45.0 * e6 / 1024.0) * s4p - (35.0 * e6 / 3072.0) * s6p);
+-	double east = 500000.0 + k * v * d * (1.0 + (1.0 - t + ecc) * d2 / 6.0
+-		 + (5.0 - 18.0 * t + t * t + 72.0 * ecc - 58.0 * ep2) * d4 / 120.0);
+-	double north = k * (m + v * (s / c) * d2 * (0.5 + (5.0 - t + 9.0 * ecc + 4.0 * ecc * ecc) * d2 / 24.0
+-		 + (61.0 - 58.0 * t + t * t + 600.0 * ecc - 330.0 * ep2) * d4 / 720.0));
+-	if (lat_e7 < 0)
+-		north += 10000000.0;
+-	utm->zone = (uint8_t)zone;
+-	utm->east = (uint32_t)(east + 0.5);
+-	utm->north = (uint32_t)(north + 0.5);
+-	utm->mgrs_east = (uint32_t)east;
+-	utm->mgrs_north = (uint32_t)north;
+-	return true;
+-}
+-
+ // The position's projection, NULL outside UTM (south of 80 S, north of 84 N). The last one is kept: every draw asks
+ static const gps_utm_t *utm_of(const ui_position_t *p)
+ {
+diff --git a/core/ui/utm.h b/core/ui/utm.h
+new file mode 100644
+index 0000000..d036045
+--- /dev/null
++++ b/core/ui/utm.h
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// WGS 84 to UTM in integers (Tools > Position, core/ui/ui_gps.c). No double and no libm: this was the only thing that
++// linked them, about 8 KB. tests/host/utmTest.c compares it with the same equations in double over the whole grid
++#ifndef UTM_H
++#define UTM_H
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef struct {
++	uint8_t zone;
++	uint32_t east, north;
++	uint32_t mgrs_east, mgrs_north;	// truncated: an MGRS reference names the square that holds the point
++} gps_utm_t;
++
++// A constant as Q60 (+-8), worked out by the compiler
++#define UTM_Q(x)	((int64_t)((x) * 1152921504606846976.0))
++
++// a x b / 2^60, for a Q60 result or, with b in Q32, a Q32 one
++static int64_t utm_mul(int64_t a, int64_t b)
++{
++	bool neg = (a < 0) != (b < 0);
++	uint64_t x = a < 0 ? 0u - (uint64_t)a : (uint64_t)a, y = b < 0 ? 0u - (uint64_t)b : (uint64_t)b;
++	uint32_t xh = (uint32_t)(x >> 32), xl = (uint32_t)x, yh = (uint32_t)(y >> 32), yl = (uint32_t)y;
++	uint64_t r = (((uint64_t)xh * yh) << 4) + (((uint64_t)xh * yl) >> 28) + (((uint64_t)xl * yh) >> 28) +
++		((((uint64_t)xl * yl) >> 32) >> 28);
++	return neg ? -(int64_t)r : (int64_t)r;
++}
++
++// The Taylor series of sin (n = 1, term = x) or cos (n = 0, term = 1) for |x| < pi / 2
++static int64_t utm_series(int64_t term, int n, int64_t x2)
++{
++	int64_t sum = term;
++	while (term != 0) {
++		term = -utm_mul(term, x2) / ((n + 1) * (n + 2));
++		sum += term;
++		n += 2;
++	}
++	return sum;
++}
++
++// Snyder, USGS PP 1395, equations (8-9), (8-10), (3-21). The powers of tan phi are multiplied into those of cos phi
++// they come with, so every value stays below 8. False outside UTM (south of 80 S, north of 84 N)
++static bool project_utm(int32_t lat_e7, int32_t lon_e7, gps_utm_t *utm)
++{
++	if (lat_e7 < -800000000 || lat_e7 > 840000000 || lon_e7 < -1800000000 || lon_e7 > 1800000000)
++		return false;
++	unsigned zone = lon_e7 == 1800000000 ? 60u : (uint32_t)(lon_e7 + 1800000000LL) / 60000000u + 1u;
++	if (lat_e7 >= 560000000 && lat_e7 < 640000000 && lon_e7 >= 30000000 && lon_e7 < 120000000)
++		zone = 32;
++	if (lat_e7 >= 720000000 && lon_e7 >= 0 && lon_e7 < 420000000)
++		zone = lon_e7 < 90000000 ? 31 : lon_e7 < 210000000 ? 33 : lon_e7 < 330000000 ? 35 : 37;
++#define E2	0.0066943799901413165
++#define EP2	(E2 / (1.0 - E2))
++	const int64_t one = UTM_Q(1.0);
++	const int64_t rad = UTM_Q(1.7453292519943295 * 1.073741824);	// 1e-7 degree in radians x 2^30
++	const int64_t ka = (int64_t)(0.9996 * 6378137.0 * 4294967296.0);	// Q32 meters
++	int64_t phi = utm_mul((int64_t)lat_e7 * (1 << 30), rad);
++	int64_t l = utm_mul((int64_t)(lon_e7 - ((int32_t)zone * 6 - 183) * 10000000) * (1 << 30), rad);
++	int64_t p2 = utm_mul(phi, phi);
++	int64_t s = utm_series(phi, 1, p2), c = utm_series(one, 0, p2);
++	int64_t s2 = utm_mul(s, s), c2 = utm_mul(c, c), sc = utm_mul(s, c), l2 = utm_mul(l, l);
++	int64_t c4 = utm_mul(c2, c2), s2c2 = utm_mul(s2, c2), ec2 = utm_mul(UTM_Q(EP2), c2);	// ec2: e'^2 cos^2
++	// 1 / sqrt(1 - e^2 sin^2)
++	int64_t z = utm_mul(UTM_Q(E2), s2);
++	int64_t v = one + utm_mul(z, UTM_Q(0.5) + utm_mul(z, UTM_Q(0.375) + utm_mul(z, UTM_Q(0.3125) + z / 128 * 35)));
++	// sin(2 phi), sin(4 phi), and sin(6 phi) from the same sine and cosine
++	int64_t s2p = 2 * sc, s4p = 2 * utm_mul(s2p, c2 - s2);
++	int64_t s6p = utm_mul(s2p, 3 * one - 4 * utm_mul(s2p, s2p));
++	int64_t m = utm_mul(UTM_Q(1.0 - E2 / 4.0 - 3.0 * E2 * E2 / 64.0 - 5.0 * E2 * E2 * E2 / 256.0), phi)
++		- utm_mul(UTM_Q(3.0 * E2 / 8.0 + 3.0 * E2 * E2 / 32.0 + 45.0 * E2 * E2 * E2 / 1024.0), s2p)
++		+ utm_mul(UTM_Q(15.0 * E2 * E2 / 256.0 + 45.0 * E2 * E2 * E2 / 1024.0), s4p)
++		- utm_mul(UTM_Q(35.0 * E2 * E2 * E2 / 3072.0), s6p);
++	// East: the 1, l^2 / 6 and l^4 / 120 terms. The last ones are taken in sixteenths: 61 and 58 would not fit
++	int64_t e1 = c2 - s2 + utm_mul(ec2, c2);
++	int64_t e2 = 5 * (c4 / 16) - 18 * (s2c2 / 16) + utm_mul(s2, s2) / 16 + utm_mul(72 * (ec2 / 16) - UTM_Q(58.0 * EP2 / 16.0), c4);
++	int64_t east = utm_mul(utm_mul(v, utm_mul(l, c)),
++		one + utm_mul(l2, e1 / 6 + utm_mul(l2, e2 / 15 * 2)));
++	// North: the 1 / 2, l^2 / 24 and l^4 / 720 terms
++	int64_t n1 = 5 * (c2 / 8) - s2 / 8 + utm_mul(9 * (ec2 / 8) + utm_mul(ec2, ec2) / 2, c2);
++	int64_t n2 = 61 * (c4 / 64) - 58 * (s2c2 / 64) + utm_mul(s2, s2) / 64 + utm_mul(600 * (ec2 / 64) - UTM_Q(330.0 * EP2 / 64.0), c4);
++	int64_t north = m + utm_mul(utm_mul(v, utm_mul(sc, l2)),
++		one / 2 + utm_mul(l2, n1 / 3 + utm_mul(l2, n2 / 45 * 4)));
++#undef E2
++#undef EP2
++	east = utm_mul(east, ka) + (500000LL << 32);
++	north = utm_mul(north, ka) + (lat_e7 < 0 ? 10000000LL << 32 : 0);
++	utm->zone = (uint8_t)zone;
++	utm->east = (uint32_t)((east + (1LL << 31)) >> 32);
++	utm->north = (uint32_t)((north + (1LL << 31)) >> 32);
++	utm->mgrs_east = (uint32_t)(east >> 32);
++	utm->mgrs_north = (uint32_t)(north >> 32);
++	return true;
++}
++#endif
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 3abe656..daf5279 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -895,6 +895,15 @@ UIDEPS  := $(UIAPP) $(ABOUT_H) $(LANG_H) $(wildcard $(CORE)/ui/*.h $(CORE)/ui/fo
+ uiFlowTest: UIFLAGS += -DCONFIG_M17=1
+ TESTS   += uiFlowTest uiFlowTestNoColor uiFlowTestNxdnScrambler uiSim
+ 
++# The integer UTM projection and the iMet coordinates against the same in double
++TESTS   += utmTest
++utmTest: utmTest.c $(CORE)/ui/utm.h $(CORE)/aprs/imet.h
++	$(CC) $(CFLAGS) -I$(CORE) -o $@ utmTest.c -lm
++run: run-utm
++run-utm: utmTest
++	./utmTest
++.PHONY: run-utm
++
+ # Explicit target: built after the optional radio API patches are loaded, without RF hardware.
+ uiSignalToolsTest: UIFLAGS += -DCONFIG_DTMF_MEMORY=1
+ uiSignalToolsTest: uiSignalToolsTest.c $(UIDEPS)
+diff --git a/tests/host/utmTest.c b/tests/host/utmTest.c
+new file mode 100644
+index 0000000..9203eb0
+--- /dev/null
++++ b/tests/host/utmTest.c
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// core/ui/utm.h (integers) against the same equations in double, over the whole UTM grid, and core/aprs/imet.h's
++// float to 1e-7 degree conversion against the double product
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "ui/utm.h"
++#include "aprs/imet.h"
++
++static void ref_utm(int32_t lat_e7, int32_t lon_e7, unsigned zone, double *e, double *n)
++{
++	const double rad = 0.017453292519943295, a = 6378137.0, k = 0.9996;
++	const double e2 = 0.0066943799901413165, e4 = e2 * e2, e6 = e4 * e2, ep2 = e2 / (1.0 - e2);
++	double phi = lat_e7 * (1e-7 * rad), dl = (lon_e7 * 1e-7 - ((int)zone * 6 - 183)) * rad;
++	double s = sin(phi), c = cos(phi), t = s * s / (c * c), ecc = ep2 * c * c, v = a / sqrt(1.0 - e2 * s * s);
++	double d = dl * c, d2 = d * d, d4 = d2 * d2;
++	double m = a * ((1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0) * phi
++		- (3.0 * e2 / 8.0 + 3.0 * e4 / 32.0 + 45.0 * e6 / 1024.0) * sin(2.0 * phi)
++		+ (15.0 * e4 / 256.0 + 45.0 * e6 / 1024.0) * sin(4.0 * phi) - (35.0 * e6 / 3072.0) * sin(6.0 * phi));
++	*e = 500000.0 + k * v * d * (1.0 + (1.0 - t + ecc) * d2 / 6.0
++		+ (5.0 - 18.0 * t + t * t + 72.0 * ecc - 58.0 * ep2) * d4 / 120.0);
++	*n = k * (m + v * (s / c) * d2 * (0.5 + (5.0 - t + 9.0 * ecc + 4.0 * ecc * ecc) * d2 / 24.0
++		+ (61.0 - 58.0 * t + t * t + 600.0 * ecc - 330.0 * ep2) * d4 / 720.0));
++	if (lat_e7 < 0)
++		*n += 10000000.0;
++}
++
++static unsigned long points, bad, edge;
++
++// The integer result must be the double one rounded and truncated; at most 1e-5 m from a step it may be on either side
++static void one(uint32_t got, double ref, double bias, int32_t lat, int32_t lon)
++{
++	double r = floor(ref + bias);
++	if ((double)got == r)
++		return;
++	if (floor(ref + bias - 1e-5) == (double)got || floor(ref + bias + 1e-5) == (double)got) {
++		edge++;
++		return;
++	}
++	if (bad++ < 10)
++		printf("FAIL %d %d: %u, double %.6f\n", (int)lat, (int)lon, (unsigned)got, ref);
++}
++
++static void point(int32_t lat, int32_t lon)
++{
++	gps_utm_t u;
++	double e, n;
++	if (!project_utm(lat, lon, &u)) {
++		bad++;
++		printf("FAIL %d %d refused\n", (int)lat, (int)lon);
++		return;
++	}
++	points++;
++	ref_utm(lat, lon, u.zone, &e, &n);
++	one(u.east, e, 0.5, lat, lon);
++	one(u.north, n, 0.5, lat, lon);
++	one(u.mgrs_east, e, 0.0, lat, lon);
++	one(u.mgrs_north, n, 0.0, lat, lon);
++}
++
++int main(void)
++{
++	gps_utm_t u;
++	uint32_t r = 1;
++	// Every half degree with both sides of it: the zone and band edges, Norway's and Svalbard's, the equator, the limits
++	for (int la = -160; la <= 168; la++)
++		for (int lo = -360; lo <= 360; lo++)
++			for (int k = -1; k <= 1; k++) {
++				int32_t lat = la * 5000000 + k, lon = lo * 5000000 + k;
++				if (lat >= -800000000 && lat <= 840000000 && lon >= -1800000000 && lon <= 1800000000)
++					point(lat, lon);
++			}
++	for (int i = 0; i < 1000000; i++) {
++		r = r * 1664525u + 1013904223u;
++		int32_t lat = (int32_t)((uint64_t)r * 1640000001u >> 32) - 800000000;
++		r = r * 1664525u + 1013904223u;
++		point(lat, (int32_t)((int64_t)((uint64_t)r * 3600000001u >> 32) - 1800000000));
++	}
++	if (project_utm(-800000001, 0, &u) || project_utm(840000001, 0, &u))
++		bad++, printf("FAIL past the limits\n");
++
++	unsigned long floats = 0;
++	for (uint32_t x = 0; x <= 0x43340000u; x += 997u, floats++)	// 0 to 180.0f
++		for (uint32_t sign = 0; sign < 2; sign++) {
++			uint32_t w = x | sign << 31;
++			uint8_t p[4] = { (uint8_t)w, (uint8_t)(w >> 8), (uint8_t)(w >> 16), (uint8_t)(w >> 24) };
++			float f;
++			memcpy(&f, &w, sizeof f);
++			if (imet_e7(p) != (int32_t)((double)f * 10000000.0) && bad++ < 10)
++				printf("FAIL imet %08x: %d\n", (unsigned)w, (int)imet_e7(p));
++		}
++	printf("%s: UTM %lu points (%lu values within 1e-5 m of a step), iMet %lu floats, %lu wrong\n", bad ? "FAIL" : "PASS",
++		points, edge, floats, bad);
++	return bad != 0;
++}

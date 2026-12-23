@@ -1,0 +1,2797 @@
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index c319e40b..24d5d862 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -152,6 +152,8 @@ typedef struct {
+ 	// AM air band (CONFIG_AM_RX): the VFO's automatic step in 108-137 MHz, RADIO_AIRBAND_STEP_25K or _833
+ 	uint8_t airband_step;
+ 	uint8_t rds_alerts;	// traffic news and alarms heard in RDS: RADIO_RDS_* (radio_rds.h)
++	bool rds_af;		// follow a weak station to another of its frequencies (RDS AF)
++	uint8_t rds_pty;	// the names of the program types: RADIO_PTY_*
+ } radio_settings_t;
+ 
+ // radio_settings_t.airband_step: 25 kHz channels (the default), or the 8.33 kHz grid of ICAO regions that use it, only in
+@@ -167,6 +169,8 @@ typedef struct {
+ // radio_settings_t.rds_alerts: traffic news and alarms in a broadcast station's RDS are ignored, shown with a tone (the
+ // default), or shown and, when another network of the same broadcaster has them, gone to until they end (radio_rds.h)
+ enum { RADIO_RDS_OFF, RADIO_RDS_NOTIFY, RADIO_RDS_SWITCH, RADIO_RDS_COUNT };
++// radio_settings_t.rds_pty: the codes mean other things in North America (RBDS), and nothing sent says which
++enum { RADIO_PTY_RDS, RADIO_PTY_OFF, RADIO_PTY_RBDS, RADIO_PTY_COUNT };
+ // radio_view_t.rds_alert: traffic news on the station heard; on another one, not heard; an alarm on the one heard
+ enum { RDS_ALERT_NONE, RDS_ALERT_TRAFFIC, RDS_ALERT_OTHER, RDS_ALERT_ALARM };
+ 
+@@ -595,6 +599,9 @@ typedef struct {
+ 	bool rds_tp, rds_eon, rds_tmc;	// what else the station sends (hal_bcast.h bcast_rds_t)
+ 	uint8_t rds_alert;		// RDS_ALERT_* (radio_rds.h), on rds_alert_khz (0 = the station tuned)
+ 	uint32_t rds_alert_khz;
++	char rds_alert_ps[9];		// RDS_ALERT_OTHER: that station's name, "" unknown
++	uint32_t rds_af_khz;		// AF: where the station is heard, 0 = on the frequency tuned
++	uint8_t rds_pty_names;		// RADIO_PTY_*
+ #endif
+ 	uint32_t bcast_khz;		// what the receiver reports it is tuned to, for the debug link (0 = not playing)
+ #if CONFIG_DMR
+diff --git a/core/radio/radio_rds.c b/core/radio/radio_rds.c
+index ab0de020..5dcc2d8e 100644
+--- a/core/radio/radio_rds.c
++++ b/core/radio/radio_rds.c
+@@ -5,20 +5,42 @@
+ #if CONFIG_BCAST_FM
+ #include <string.h>
+ 
+-void radio_rds_reset(radio_rds_t *r)
++static void end_visit(radio_rds_t *r)
+ {
+ 	r->khz = r->alert_khz = 0;
+ 	r->heard = false;
+ 	r->alert = RDS_ALERT_NONE;
+ }
+ 
++void radio_rds_reset(radio_rds_t *r)
++{
++	end_visit(r);
++	r->af_khz = r->look_khz = 0;
++	r->af_phase = RADIO_AF_OFF;
++	r->af_first = 0;
++	r->af_weak = r->af_waiting = r->look_back = false;
++}
++
++// Our station: where the user tuned, or where AF followed it to
++static uint32_t ours(const radio_rds_t *r, uint32_t home_khz)
++{
++	return r->af_khz != 0 ? r->af_khz : home_khz;
++}
++
++uint32_t radio_rds_khz(const radio_rds_t *r, uint32_t home_khz)
++{
++	return r->khz != 0 ? r->khz :
++		r->af_phase == RADIO_AF_LOOK || r->af_phase == RADIO_AF_TRY ? bcast_af_khz(r->af[r->af_at]) :
++		ours(r, home_khz);
++}
++
+ static uint32_t go_home(radio_rds_t *r, uint32_t home_khz, uint32_t now_ms, uint32_t skip_for_ms)
+ {
+ 	r->skip_pi = r->pi;
+ 	r->skip_ms = now_ms;
+ 	r->skip_for_ms = skip_for_ms;
+ 	r->skip_shown = !r->heard && skip_for_ms == RADIO_RDS_SKIP_MS;
+-	radio_rds_reset(r);
++	end_visit(r);
+ 	return home_khz;
+ }
+ 
+@@ -27,7 +49,7 @@ uint32_t radio_rds_leave(radio_rds_t *r, uint32_t home_khz, uint32_t now_ms)
+ 	if (r->khz == 0) {
+ 		return 0;
+ 	}
+-	uint32_t khz = go_home(r, home_khz, now_ms, RADIO_RDS_SKIP_MS);
++	uint32_t khz = go_home(r, ours(r, home_khz), now_ms, RADIO_RDS_SKIP_MS);
+ 	r->skip_shown = false;	// the user has seen it
+ 	return khz;
+ }
+@@ -45,6 +67,157 @@ static uint32_t try_next(radio_rds_t *r, uint32_t home_khz, uint32_t now_ms)
+ 	return r->khz;
+ }
+ 
++static void af_end(radio_rds_t *r, uint32_t now_ms)
++{
++	r->af_phase = RADIO_AF_OFF;
++	r->af_weak = false;
++	r->af_waiting = true;
++	r->af_wait_ms = now_ms;
++}
++
++static void af_look(radio_rds_t *r, uint32_t now_ms)
++{
++	r->af_phase = RADIO_AF_LOOK;
++	r->af_reading = 0;
++	r->af_ms = now_ms;
++	r->look_khz = bcast_af_khz(r->af[r->af_at]);
++}
++
++// The strongest alternative left of this round, tuned for good, or back to our station when none is worth it
++static uint32_t af_try(radio_rds_t *r, uint32_t home_khz, uint32_t now_ms, bool away)
++{
++	uint8_t best = 0;
++	for (uint8_t i = 0; i < r->af_count; i++) {
++		if (r->af_level[i] > r->af_level[best]) {
++			best = i;
++		}
++	}
++	if (r->af_tries >= RADIO_AF_TRIES || r->af_level[best] < r->af_ours + RADIO_AF_BETTER) {
++		af_end(r, now_ms);
++		return away ? ours(r, home_khz) : 0;
++	}
++	r->af_tries++;
++	r->af_at = best;
++	r->af_level[best] = 0;
++	r->af_phase = RADIO_AF_TRY;
++	r->af_ms = now_ms;
++	return bcast_af_khz(r->af[best]);
++}
++
++static uint32_t af_step(radio_rds_t *r, const radio_rds_in_t *in, const bcast_rds_t *d, uint32_t now_ms)
++{
++	uint32_t home = ours(r, in->home_khz);
++	switch (r->af_phase) {
++	case RADIO_AF_LOOK:
++		if (in->khz != bcast_af_khz(r->af[r->af_at])) {
++			if (now_ms - r->af_ms < RADIO_AF_LOOK_MS) {
++				return 0;
++			}
++		} else if (r->af_reading == 0) {
++			r->af_reading = 1;
++			r->af_ms = now_ms;
++			return 0;
++		} else if (r->af_reading == 1) {
++			if (now_ms - r->af_ms >= RADIO_AF_FIRST_MS) {
++				r->af_reading = 2;
++				r->af_first_level = in->level;
++				r->af_ms = now_ms;
++			}
++			return 0;
++		} else if (now_ms - r->af_ms < RADIO_AF_SECOND_MS) {
++			return 0;
++		} else {
++			unsigned level = in->level;
++			if (level > r->af_first_level) {
++				level = r->af_first_level + (level - r->af_first_level) * RADIO_AF_CLIMB_NUM / RADIO_AF_CLIMB_DEN;
++			}
++			r->af_level[r->af_at] = (uint8_t)(level < 127u ? level : 127u);
++		}
++		r->af_phase = RADIO_AF_BACK;
++		r->af_ms = now_ms;
++		r->look_back = true;
++		return 0;
++	case RADIO_AF_BACK:
++		if (in->khz != home) {
++			if (now_ms - r->af_ms < 2u * RADIO_AF_LOOK_MS) {
++				return 0;
++			}
++			af_end(r, now_ms);	// the receiver lost its way: tune it
++			return home;
++		}
++		r->af_phase = RADIO_AF_GAP;
++		r->af_ms = now_ms;
++		return 0;
++	case RADIO_AF_GAP:
++		if (now_ms - r->af_ms < RADIO_AF_GAP_MS) {
++			return 0;
++		}
++		if (!in->af || !in->may_switch || in->level >= RADIO_AF_WEAK + RADIO_AF_BETTER) {
++			af_end(r, now_ms);	// good again
++			return 0;
++		}
++		if (++r->af_at < r->af_count) {
++			af_look(r, now_ms);
++			return 0;
++		}
++		r->af_ours = in->level;
++		return af_try(r, in->home_khz, now_ms, false);
++	case RADIO_AF_TRY:
++		if (in->pi == r->af_pi && in->khz != 0) {
++			r->af_khz = in->khz == in->home_khz ? 0 : in->khz;
++			af_end(r, now_ms);
++			return 0;
++		}
++		if (!in->may_switch || !in->af) {
++			af_end(r, now_ms);
++			return home;
++		}
++		if (now_ms - r->af_ms >= ((in->pi != 0) ? RADIO_RDS_SETTLE_MS : RADIO_AF_FIND_MS)) {
++			return af_try(r, in->home_khz, now_ms, true);
++		}
++		return 0;
++	default:
++		break;
++	}
++	if (in->khz == 0) {
++		return 0;
++	}
++	bool weak = in->level < RADIO_AF_WEAK;
++	if (weak && !r->af_weak) {
++		r->af_weak_ms = now_ms;
++	}
++	r->af_weak = weak;
++	if (r->af_waiting && now_ms - r->af_wait_ms >= RADIO_AF_AGAIN_MS) {
++		r->af_waiting = false;
++	}
++	if (!in->af || !in->may_switch || !weak || r->af_waiting || now_ms - r->af_weak_ms < RADIO_AF_WEAK_MS ||
++	    in->pi == 0 || (d->af_count == 0 && r->af_khz == 0)) {
++		return 0;
++	}
++	// A round: the user's own frequency first when we aren't on it, then the station's list, going on where the last
++	// round stopped
++	r->af_count = 0;
++	uint8_t home_code = (uint8_t)((in->home_khz - 87500u) / 100u);
++	if (r->af_khz != 0 && in->home_khz == bcast_af_khz(home_code)) {
++		r->af[r->af_count++] = home_code;
++	}
++	for (uint8_t i = 0; i < d->af_count && r->af_count < RADIO_AF_LOOKS; i++) {
++		uint8_t c = d->af[(r->af_first + i) % d->af_count];
++		if (bcast_af_khz(c) != home && (r->af_count == 0 || c != r->af[0])) {
++			r->af[r->af_count++] = c;
++		}
++	}
++	if (r->af_count == 0) {
++		return 0;
++	}
++	r->af_first = d->af_count > RADIO_AF_LOOKS ? (uint8_t)((r->af_first + RADIO_AF_LOOKS) % d->af_count) : 0;
++	memset(r->af_level, 0, sizeof r->af_level);
++	r->af_pi = in->pi;
++	r->af_at = r->af_tries = 0;
++	af_look(r, now_ms);
++	return 0;
++}
++
+ uint32_t radio_rds_step(radio_rds_t *r, const radio_rds_in_t *in, uint32_t now_ms)
+ {
+ 	static const bcast_rds_t none;
+@@ -52,28 +225,35 @@ uint32_t radio_rds_step(radio_rds_t *r, const radio_rds_in_t *in, uint32_t now_m
+ 	bool alarm = in->pi != 0 && d->pty == BCAST_PTY_ALARM;
+ 	bool traffic = in->pi != 0 && d->tp && d->ta;
+ 
++	uint32_t home = ours(r, in->home_khz);
++	if (r->khz == 0 && r->af_phase != RADIO_AF_OFF && r->af_phase != RADIO_AF_GAP) {
++		return af_step(r, in, d, now_ms);	// between two frequencies: nothing else now
++	}
++
+ 	if (r->khz != 0) {
+ 		if (in->mode != RADIO_RDS_SWITCH || !in->may_switch) {
+-			return go_home(r, in->home_khz, now_ms, RADIO_RDS_AGAIN_MS);
++			return go_home(r, home, now_ms, RADIO_RDS_AGAIN_MS);
+ 		}
+-		bool there = in->pi == r->pi;
++		// The regional variants of a program differ in the second digit only, and the notice may come with another one
++		// than the station's
++		bool there = in->pi != 0 && ((in->pi ^ r->pi) & 0xF0FFu) == 0;
+ 		if (!r->heard) {
+ 			if (there && (alarm || traffic)) {
+ 				r->heard = true;
+ 				r->start_ms = r->seen_ms = now_ms;
+ 			} else if ((in->pi != 0 && !there && now_ms - r->start_ms >= RADIO_RDS_SETTLE_MS) ||
+ 				   now_ms - r->start_ms >= (there ? RADIO_RDS_CONFIRM_MS : RADIO_RDS_FIND_MS)) {
+-				return try_next(r, in->home_khz, now_ms);
++				return try_next(r, home, now_ms);
+ 			}
+ 		} else if (there && (alarm || traffic)) {
+ 			r->seen_ms = now_ms;
+ 			if (now_ms - r->start_ms >= RADIO_RDS_MAX_MS) {
+-				return go_home(r, in->home_khz, now_ms, RADIO_RDS_SKIP_MS);
++				return go_home(r, home, now_ms, RADIO_RDS_SKIP_MS);
+ 			}
+ 		} else if (there) {
+-			return go_home(r, in->home_khz, now_ms, RADIO_RDS_AGAIN_MS);
++			return go_home(r, home, now_ms, RADIO_RDS_AGAIN_MS);
+ 		} else if (now_ms - r->seen_ms >= RADIO_RDS_LOST_MS) {
+-			return go_home(r, in->home_khz, now_ms, RADIO_RDS_SKIP_MS);
++			return go_home(r, home, now_ms, RADIO_RDS_SKIP_MS);
+ 		}
+ 		r->alert = r->heard && alarm ? RDS_ALERT_ALARM : RDS_ALERT_TRAFFIC;
+ 		r->alert_khz = r->khz;
+@@ -83,24 +263,28 @@ uint32_t radio_rds_step(radio_rds_t *r, const radio_rds_in_t *in, uint32_t now_m
+ 	r->alert = in->mode == RADIO_RDS_OFF ? RDS_ALERT_NONE : alarm ? RDS_ALERT_ALARM :
+ 		traffic ? RDS_ALERT_TRAFFIC : RDS_ALERT_NONE;
+ 	r->alert_khz = 0;
+-	if (in->mode == RADIO_RDS_OFF || r->alert != RDS_ALERT_NONE || in->pi == 0 || d->on_pi == 0 || d->on_count == 0) {
+-		return 0;
++	if (r->alert != RDS_ALERT_NONE) {
++		return 0;	// heard to its end here
++	}
++	if (in->mode == RADIO_RDS_OFF || in->pi == 0 || d->on_pi == 0 || d->on_count == 0) {
++		return af_step(r, in, d, now_ms);
+ 	}
+ 	bool skip = d->on_pi == r->skip_pi && now_ms - r->skip_ms < r->skip_for_ms;
+ 	if (skip && !r->skip_shown) {
+-		return 0;
++		return af_step(r, in, d, now_ms);
+ 	}
+ 	if (skip || in->mode == RADIO_RDS_NOTIFY || !in->may_switch) {
+ 		r->alert = RDS_ALERT_OTHER;
+ 		r->alert_khz = d->on_khz[0];
+-		return 0;
++		return af_step(r, in, d, now_ms);
+ 	}
++	r->af_phase = RADIO_AF_OFF;
+ 	r->pi = d->on_pi;
+ 	r->count = d->on_count;
+ 	memcpy(r->try_khz, d->on_khz, sizeof r->try_khz);
+ 	r->next = 0;
+ 	r->heard = false;
+-	uint32_t khz = try_next(r, in->home_khz, now_ms);
++	uint32_t khz = try_next(r, home, now_ms);
+ 	return r->khz != 0 ? khz : 0;	// nowhere but here
+ }
+ #endif
+diff --git a/core/radio/radio_rds.h b/core/radio/radio_rds.h
+index a5688e19..0f4e2c46 100644
+--- a/core/radio/radio_rds.h
++++ b/core/radio/radio_rds.h
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+-// Traffic news and alarms on broadcast FM (docs/spec/airband-and-broadcast.md 4.5): what RDS announces on the station
+-// heard, and a visit to another station of the same broadcaster while its traffic news lasts. Pure: the radio core
+-// gives the receiver's state and tunes where this says
++// What broadcast FM does with RDS (docs/spec/airband-and-broadcast.md 4.5): traffic news and alarms on the station
++// heard, a visit to another station of the same broadcaster while its traffic news lasts, and the same program on
++// another frequency when its signal gets weak (AF). Pure: the radio core gives the receiver's state and tunes where
++// this says
+ #ifndef RADIO_RDS_H
+ #define RADIO_RDS_H
+ #include <stdbool.h>
+@@ -20,6 +21,26 @@
+ #define RADIO_RDS_AGAIN_MS	15000u
+ #define RADIO_RDS_SKIP_MS	600000u
+ 
++// AF. Signal levels are the receiver's (about dBuV: noise reads 20 to 37, RDS needs about 45). Below AF_WEAK for
++// AF_WEAK_MS the alternatives are looked at one by one, each a short muted gap, and the strongest is tried if it is
++// AF_BETTER above ours. It is kept only with the same PI
++#define RADIO_AF_WEAK		40u
++#define RADIO_AF_WEAK_MS	3000u
++#define RADIO_AF_BETTER		8u
++#define RADIO_AF_LOOKS		10u	// frequencies looked at in a round, the next ones in the next round
++#define RADIO_AF_LOOK_MS	300u	// the receiver doesn't settle there: taken as no signal
++// The RDA5807M's level climbs to its value after a tune by 18 % of what is left every 25 ms (measured on a DM-32UV,
++// 2026-12-17: 400 ms to be within 2 dB). Two readings 100 ms apart, the first 25 ms after the tune, tell where it ends:
++// the difference is 55 % of what was left at the first
++#define RADIO_AF_FIRST_MS	25u
++#define RADIO_AF_SECOND_MS	100u
++#define RADIO_AF_CLIMB_NUM	20u
++#define RADIO_AF_CLIMB_DEN	11u
++#define RADIO_AF_GAP_MS		450u	// of our station between two looks: its level climbs back too
++#define RADIO_AF_FIND_MS	2500u	// to hear the PI on the one tried
++#define RADIO_AF_TRIES		2u	// of a round
++#define RADIO_AF_AGAIN_MS	20000u	// to the next round, after one that found nothing or a change
++
+ typedef struct {
+ 	uint32_t khz;		// the station we are visiting, 0 = at home
+ 	bool heard;		// its announcement was found: the audio plays
+@@ -32,20 +53,46 @@ typedef struct {
+ 	bool skip_shown;	// it wasn't found there: shown, as without going
+ 	uint8_t alert;		// RDS_ALERT_*
+ 	uint32_t alert_khz;	// where the traffic news is when it isn't at home, else 0
++	// AF: our station's frequency now when it isn't the one the user tuned (0), and the search for a better one
++	uint32_t af_khz;
++	uint8_t af_phase;	// RADIO_AF_*
++	uint8_t af_count, af_at, af_first;	// the round's alternatives, the one looked at, where the round began
++	uint8_t af[BCAST_AF_MAX + 1u], af_level[BCAST_AF_MAX + 1u];	// AF codes
++	uint8_t af_ours, af_tries;
++	uint8_t af_reading;	// of the one looked at: 0 not there yet, 1 there, 2 the first level read
++	uint8_t af_first_level;
++	uint16_t af_pi;
++	uint32_t af_ms, af_wait_ms, af_weak_ms;
++	bool af_weak, af_waiting;
++	uint32_t look_khz;	// a look to start now, or 0 with look_back to end it: the caller takes it and clears it
++	bool look_back;
+ } radio_rds_t;
+ 
++enum { RADIO_AF_OFF, RADIO_AF_LOOK, RADIO_AF_BACK, RADIO_AF_GAP, RADIO_AF_TRY };
++
+ typedef struct {
+ 	uint8_t mode;		// RADIO_RDS_*
+ 	bool may_switch;	// nothing else needs the receiver to stay (a scan)
+ 	uint32_t home_khz;
+ 	uint16_t pi;		// of the station tuned now, 0 = not heard
+ 	const bcast_rds_t *rds;	// NULL = none
++	bool af;		// follow our station to another frequency
++	uint32_t khz;		// where the receiver is, settled; 0 = tuning
++	uint8_t level;		// the signal there
+ } radio_rds_in_t;
+ 
+ // One poll. The frequency to tune the receiver to, 0 = stay
+ uint32_t radio_rds_step(radio_rds_t *r, const radio_rds_in_t *in, uint32_t now_ms);
+ // End a visit and don't come back to that network for a while. The frequency to tune to, 0 = it was at home
+ uint32_t radio_rds_leave(radio_rds_t *r, uint32_t home_khz, uint32_t now_ms);
++// Where the receiver should be now, home_khz being the user's frequency
++uint32_t radio_rds_khz(const radio_rds_t *r, uint32_t home_khz);
++// A look at another frequency is under way: the station's RDS and level are the ones from before
++static inline bool radio_rds_looking(const radio_rds_t *r) { return r->af_phase == RADIO_AF_LOOK || r->af_phase == RADIO_AF_BACK; }
++// The receiver's level isn't our station's yet
++static inline bool radio_rds_level_held(const radio_rds_t *r) { return radio_rds_looking(r) || r->af_phase == RADIO_AF_GAP; }
++// Nothing to hear yet where the receiver is
++static inline bool radio_rds_quiet(const radio_rds_t *r) { return (r->khz != 0 && !r->heard) || r->af_phase == RADIO_AF_TRY; }
+ // The user tuned somewhere: at home there
+ void radio_rds_reset(radio_rds_t *r);
+ 
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 1d185a0b..e3c7146c 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -910,8 +910,8 @@ static void outputs(radio_sm_t *sm)
+ #if CONFIG_BCAST_FM
+ 	bcast = sm->view.bcast;
+ 	bool bcast_play = bcast && !tx && bcast_listening(sm);
+-	if (sm->rds.khz != 0 && !sm->rds.heard)
+-		bcast_play = open = false;	// looking for another station's traffic news: silent until it is found
++	if (radio_rds_quiet(&sm->rds))
++		bcast_play = open = false;	// another station's traffic news, or ours elsewhere: silent until it is found
+ 	if (sm->bcast_on && sm->bcast_audio_out != (int8_t)((open || bcast_play) && bcast)) {
+ 		sm->bcast_audio_out = (int8_t)((open || bcast_play) && bcast);
+ 		board.bcast->audio((open || bcast_play) && bcast);
+@@ -1011,7 +1011,7 @@ static void bcast_tune(radio_sm_t *sm)
+ {
+ 	radio_rds_reset(&sm->rds);
+ 	sm->view.rds_alert = RDS_ALERT_NONE;
+-	sm->view.rds_alert_khz = 0;
++	sm->view.rds_alert_khz = sm->view.rds_af_khz = 0;
+ 	bool oirt = sm->view.vfo && (sm->oirt_mask & (1u << sm->view.vfo_index)) &&
+ 		    radio_oirt_available(&board, sm->view.ch.rx_hz) && sm->view.ch.mode == RADIO_MODE_FM;
+ 	sm->view.bcast = !sm->view.am && !sm->hotspot && (oirt || radio_bcast_channel(&sm->view.ch));
+@@ -1034,7 +1034,9 @@ static void bcast_rds(radio_sm_t *sm, const bcast_status_t *bs, uint32_t now_ms)
+ 	static const bcast_rds_t none;
+ 	uint32_t home = radio_bcast_khz(sm->view.ch.rx_hz);
+ 	radio_rds_in_t in = { .mode = sm->set.rds_alerts, .may_switch = bcast_listening(sm) && !sm->ptt, .home_khz = home,
+-		.pi = bs != NULL ? bs->pi : 0, .rds = bs != NULL ? bs->rds : NULL };
++		.pi = bs != NULL ? bs->pi : 0, .rds = bs != NULL ? bs->rds : NULL,
++		.af = sm->set.rds_af && board.bcast->peek != NULL, .khz = bs != NULL ? bs->khz : 0,
++		.level = bs != NULL ? bs->rssi : 0 };
+ 	uint32_t khz = radio_rds_step(&sm->rds, &in, now_ms);
+ 	if (khz != 0 && !board.bcast->tune(khz)) {
+ 		khz = radio_rds_leave(&sm->rds, home, now_ms);
+@@ -1042,9 +1044,19 @@ static void bcast_rds(radio_sm_t *sm, const bcast_status_t *bs, uint32_t now_ms)
+ 			board.bcast->tune(khz);
+ 		}
+ 	}
++	if (sm->rds.look_khz != 0 || sm->rds.look_back) {
++		(void)board.bcast->peek(sm->rds.look_khz);	// refused: radio_rds.c's time-outs end the look
++		sm->rds.look_khz = 0;
++		sm->rds.look_back = false;
++	}
++	if (radio_rds_looking(&sm->rds)) {
++		return;		// what is known of our station stays on the screen
++	}
+ 	const bcast_rds_t *d = in.pi != 0 && in.rds != NULL ? in.rds : &none;
+ 	radio_view_t *v = &sm->view;
+-	if (v->rds_alert == sm->rds.alert && v->rds_alert_khz == sm->rds.alert_khz && v->rds_pty == d->pty &&
++	const char *on_ps = sm->rds.alert == RDS_ALERT_OTHER ? d->on_ps : "";
++	if (v->rds_af_khz == sm->rds.af_khz && v->rds_pty_names == sm->set.rds_pty && !strcmp(v->rds_alert_ps, on_ps) &&
++	    v->rds_alert == sm->rds.alert && v->rds_alert_khz == sm->rds.alert_khz && v->rds_pty == d->pty &&
+ 	    v->rds_tp == d->tp && v->rds_eon == d->eon && v->rds_tmc == d->tmc) {
+ 		return;
+ 	}
+@@ -1061,6 +1073,9 @@ static void bcast_rds(radio_sm_t *sm, const bcast_status_t *bs, uint32_t now_ms)
+ 	v->rds_tp = d->tp;
+ 	v->rds_eon = d->eon;
+ 	v->rds_tmc = d->tmc;
++	memcpy(v->rds_alert_ps, on_ps, strlen(on_ps) + 1);
++	v->rds_af_khz = sm->rds.af_khz;
++	v->rds_pty_names = sm->set.rds_pty;
+ 	changed(sm);
+ }
+ 
+@@ -1069,9 +1084,14 @@ static void bcast_status(radio_sm_t *sm, radio_status_t *st, uint32_t now_ms)
+ {
+ 	bcast_status_t bs = { 0 };
+ 	bool got = sm->bcast_on && board.bcast->status(&bs) && !bs.tuning &&
+-		   bs.khz == (sm->rds.khz != 0 ? sm->rds.khz : radio_bcast_khz(sm->view.ch.rx_hz));
++		   bs.khz == radio_rds_khz(&sm->rds, radio_bcast_khz(sm->view.ch.rx_hz));
+ 	uint8_t rssi = got ? bs.rssi : 0;
+-	sm->view.bcast_khz = got ? bs.khz : 0;
++	if (!radio_rds_looking(&sm->rds))
++		sm->view.bcast_khz = got ? bs.khz : 0;
++	if (radio_rds_level_held(&sm->rds))
++		rssi = sm->rds_level;	// our station's, not the other frequency's
++	else
++		sm->rds_level = rssi;
+ 	if (got && !bs.pi && sm->view.rds_pi) {
+ 		sm->view.rds_pi = 0;
+ 		sm->view.rds_ps[0] = sm->view.rds_text[0] = 0;
+@@ -1813,7 +1833,7 @@ static void vfo_step(radio_sm_t *sm, int dir, uint32_t now_ms)
+ #endif
+ #if CONFIG_BCAST_FM
+ 	if (sm->view.bcast) {
+-		hz = radio_bcast_step(sm->view.ch.rx_hz, dir, sm->set.bcast_step);	// 200 kHz lands on the odd tenths
++		hz = radio_bcast_step(sm->rds.af_khz != 0 ? sm->rds.af_khz * 1000u : sm->view.ch.rx_hz, dir, sm->set.bcast_step);	// 200 kHz lands on the odd tenths
+ 	}
+ #endif
+ 	uint32_t next;
+@@ -9578,6 +9598,9 @@ static void clamp_settings(radio_settings_t *s)
+ 	if (s->bcast_step > RADIO_BCAST_STEP_100) {
+ 		s->bcast_step = RADIO_BCAST_STEP_200_ODD;
+ 	}
++	if (s->rds_pty >= RADIO_PTY_COUNT) {
++		s->rds_pty = RADIO_PTY_RDS;
++	}
+ 	if (s->rds_alerts >= RADIO_RDS_COUNT) {
+ 		s->rds_alerts = RADIO_RDS_NOTIFY;
+ 	}
+@@ -9657,10 +9680,13 @@ static void settings_to_radio(const settings_t *st, radio_settings_t *s)
+ 		s->bcast_step = (uint8_t)((st->rs_bcast_step & 3u) - 1u);
+ 		clamp_settings(s);
+ 	}
+-	if (st->rs_bcast_step >> 2 != 0) {
+-		s->rds_alerts = (uint8_t)((st->rs_bcast_step >> 2) - 1u);
++	if ((st->rs_bcast_step >> 2 & 7u) != 0) {
++		s->rds_alerts = (uint8_t)((st->rs_bcast_step >> 2 & 7u) - 1u);
+ 		clamp_settings(s);
+ 	}
++	s->rds_af = (st->rs_bcast_step & 0x20u) != 0;
++	s->rds_pty = st->rs_bcast_step >> 6;
++	clamp_settings(s);
+ 	if (st->rs_airband_step != 0) {
+ 		s->airband_step = (uint8_t)(st->rs_airband_step - 1u);
+ 		clamp_settings(s);
+@@ -9745,7 +9771,8 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
+ 	st->rs_backlight_off_s = s->backlight_off_s;
+ 	st->rs_reply_s = s->reply_s;
+ 	st->rs_dual_delay = (uint8_t)(s->dual_delay_ms / 100u + 1u);
+-	st->rs_bcast_step = (uint8_t)((s->bcast_step + 1u) | (s->rds_alerts + 1u) << 2);
++	st->rs_bcast_step = (uint8_t)((s->bcast_step + 1u) | (s->rds_alerts + 1u) << 2 | (s->rds_af ? 0x20u : 0u) |
++				      (unsigned)s->rds_pty << 6);
+ 	st->rs_airband_step = (uint8_t)(s->airband_step + 1u);
+ 	settings_set_tones_off(st, s->tones_off);
+ 	st->rs_stored = 1;
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index e1e879ae..0af115b7 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -459,6 +459,7 @@ typedef struct {
+ 	bool bcast_on;			// the broadcast receiver is powered (radio_bcast.h)
+ 	radio_rds_t rds;		// traffic news and alarms, a visit to another station
+ 	uint32_t rds_beep_ms;		// the last alert's tone
++	uint8_t rds_level;		// our station's signal, kept through a look at another frequency
+ 	int8_t bcast_audio_out;		// last board.bcast audio / volume sent, -1 = not yet
+ 	int8_t bcast_volume_out;
+ #endif
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 9311e925..4f0ff7f7 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -5272,6 +5272,16 @@ msgctxt "SET_LABEL_RDS_ALERTS"
+ msgid "RDS alerts"
+ msgstr "Avisos RDS"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_RDS_AF"
++msgid "Follow station (AF)"
++msgstr "Seguir emisora (AF)"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_RDS_PTY"
++msgid "Program type"
++msgstr "Tipo de programa"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_CHANNEL_KEY"
+ msgid "This channel's key"
+@@ -6667,6 +6677,151 @@ msgctxt "CALL_HINT_MON_DMON"
+ msgid "MON: digital monitor"
+ msgstr "MON: monitor digital"
+ 
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_NEWS"
++msgid "News"
++msgstr "Noticias"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_AFFAIRS"
++msgid "Affairs"
++msgstr "Actualidad"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_INFO"
++msgid "Information"
++msgstr "Información"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SPORT"
++msgid "Sport"
++msgstr "Deportes"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_EDUCATION"
++msgid "Education"
++msgstr "Educación"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_DRAMA"
++msgid "Drama"
++msgstr "Ficción"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CULTURE"
++msgid "Culture"
++msgstr "Cultura"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SCIENCE"
++msgid "Science"
++msgstr "Ciencia"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_VARIED"
++msgid "Varied"
++msgstr "Variado"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_POP"
++msgid "Pop"
++msgstr "Pop"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_ROCK"
++msgid "Rock"
++msgstr "Rock"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_EASY"
++msgid "Easy music"
++msgstr "Melódica"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_LIGHT"
++msgid "Light class."
++msgstr "Clás. suave"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CLASSICS"
++msgid "Classical"
++msgstr "Clásica"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_OTHER"
++msgid "Other music"
++msgstr "Otra música"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_WEATHER"
++msgid "Weather"
++msgstr "El tiempo"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_FINANCE"
++msgid "Finance"
++msgstr "Economía"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CHILDREN"
++msgid "Children"
++msgstr "Infantil"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SOCIAL"
++msgid "Social"
++msgstr "Sociedad"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_RELIGION"
++msgid "Religion"
++msgstr "Religión"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_PHONE_IN"
++msgid "Phone-in"
++msgstr "Llamadas"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_TRAVEL"
++msgid "Travel"
++msgstr "Viajes"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_LEISURE"
++msgid "Leisure"
++msgstr "Ocio"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_JAZZ"
++msgid "Jazz"
++msgstr "Jazz"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_COUNTRY"
++msgid "Country"
++msgstr "Country"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_NATIONAL"
++msgid "National"
++msgstr "Nacional"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_OLDIES"
++msgid "Oldies"
++msgstr "Éxitos ayer"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_FOLK"
++msgid "Folk"
++msgstr "Folk"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_DOCUMENTARY"
++msgid "Documentary"
++msgstr "Documental"
++
+ #: core/ui/ui_screens.c
+ msgctxt "HOME_RDS_ALARM"
+ msgid "ALARM"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 90d3a968..a50b496b 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -5272,6 +5272,16 @@ msgctxt "SET_LABEL_RDS_ALERTS"
+ msgid "RDS alerts"
+ msgstr "Alertes RDS"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_RDS_AF"
++msgid "Follow station (AF)"
++msgstr "Suivre station (AF)"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_RDS_PTY"
++msgid "Program type"
++msgstr "Type de programme"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_CHANNEL_KEY"
+ msgid "This channel's key"
+@@ -6667,6 +6677,151 @@ msgctxt "CALL_HINT_MON_DMON"
+ msgid "MON: digital monitor"
+ msgstr "MON: moniteur num."
+ 
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_NEWS"
++msgid "News"
++msgstr "Infos"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_AFFAIRS"
++msgid "Affairs"
++msgstr "Magazine"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_INFO"
++msgid "Information"
++msgstr "Services"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SPORT"
++msgid "Sport"
++msgstr "Sport"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_EDUCATION"
++msgid "Education"
++msgstr "Éducation"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_DRAMA"
++msgid "Drama"
++msgstr "Fiction"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CULTURE"
++msgid "Culture"
++msgstr "Culture"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SCIENCE"
++msgid "Science"
++msgstr "Sciences"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_VARIED"
++msgid "Varied"
++msgstr "Divers"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_POP"
++msgid "Pop"
++msgstr "Pop"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_ROCK"
++msgid "Rock"
++msgstr "Rock"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_EASY"
++msgid "Easy music"
++msgstr "Chansons"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_LIGHT"
++msgid "Light class."
++msgstr "Class. léger"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CLASSICS"
++msgid "Classical"
++msgstr "Classique"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_OTHER"
++msgid "Other music"
++msgstr "Autre mus."
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_WEATHER"
++msgid "Weather"
++msgstr "Météo"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_FINANCE"
++msgid "Finance"
++msgstr "Économie"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CHILDREN"
++msgid "Children"
++msgstr "Enfants"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SOCIAL"
++msgid "Social"
++msgstr "Société"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_RELIGION"
++msgid "Religion"
++msgstr "Religion"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_PHONE_IN"
++msgid "Phone-in"
++msgstr "Forum"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_TRAVEL"
++msgid "Travel"
++msgstr "Voyages"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_LEISURE"
++msgid "Leisure"
++msgstr "Loisirs"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_JAZZ"
++msgid "Jazz"
++msgstr "Jazz"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_COUNTRY"
++msgid "Country"
++msgstr "Country"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_NATIONAL"
++msgid "National"
++msgstr "Nationale"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_OLDIES"
++msgid "Oldies"
++msgstr "Rétro"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_FOLK"
++msgid "Folk"
++msgstr "Folklore"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_DOCUMENTARY"
++msgid "Documentary"
++msgstr "Document"
++
+ #: core/ui/ui_screens.c
+ msgctxt "HOME_RDS_ALARM"
+ msgid "ALARM"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index b1bb97b1..676be806 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -5272,6 +5272,16 @@ msgctxt "SET_LABEL_RDS_ALERTS"
+ msgid "RDS alerts"
+ msgstr "Avvisi RDS"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_RDS_AF"
++msgid "Follow station (AF)"
++msgstr "Segui stazione (AF)"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_RDS_PTY"
++msgid "Program type"
++msgstr "Tipo di programma"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_CHANNEL_KEY"
+ msgid "This channel's key"
+@@ -6667,6 +6677,151 @@ msgctxt "CALL_HINT_MON_DMON"
+ msgid "MON: digital monitor"
+ msgstr "MON: monitor digitale"
+ 
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_NEWS"
++msgid "News"
++msgstr "Notizie"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_AFFAIRS"
++msgid "Affairs"
++msgstr "Attualità"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_INFO"
++msgid "Information"
++msgstr "Informaz."
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SPORT"
++msgid "Sport"
++msgstr "Sport"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_EDUCATION"
++msgid "Education"
++msgstr "Educazione"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_DRAMA"
++msgid "Drama"
++msgstr "Teatro"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CULTURE"
++msgid "Culture"
++msgstr "Cultura"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SCIENCE"
++msgid "Science"
++msgstr "Scienza"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_VARIED"
++msgid "Varied"
++msgstr "Varie"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_POP"
++msgid "Pop"
++msgstr "Pop"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_ROCK"
++msgid "Rock"
++msgstr "Rock"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_EASY"
++msgid "Easy music"
++msgstr "Leggera"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_LIGHT"
++msgid "Light class."
++msgstr "Class. legg."
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CLASSICS"
++msgid "Classical"
++msgstr "Classica"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_OTHER"
++msgid "Other music"
++msgstr "Altra mus."
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_WEATHER"
++msgid "Weather"
++msgstr "Meteo"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_FINANCE"
++msgid "Finance"
++msgstr "Economia"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CHILDREN"
++msgid "Children"
++msgstr "Ragazzi"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SOCIAL"
++msgid "Social"
++msgstr "Società"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_RELIGION"
++msgid "Religion"
++msgstr "Religione"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_PHONE_IN"
++msgid "Phone-in"
++msgstr "Telefonate"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_TRAVEL"
++msgid "Travel"
++msgstr "Viaggi"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_LEISURE"
++msgid "Leisure"
++msgstr "Tempo lib."
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_JAZZ"
++msgid "Jazz"
++msgstr "Jazz"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_COUNTRY"
++msgid "Country"
++msgstr "Country"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_NATIONAL"
++msgid "National"
++msgstr "Nazionale"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_OLDIES"
++msgid "Oldies"
++msgstr "Revival"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_FOLK"
++msgid "Folk"
++msgstr "Folk"
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_DOCUMENTARY"
++msgid "Documentary"
++msgstr "Documenti"
++
+ #: core/ui/ui_screens.c
+ msgctxt "HOME_RDS_ALARM"
+ msgid "ALARM"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index b2db2fc8..db43cb50 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -5274,6 +5274,16 @@ msgctxt "SET_LABEL_RDS_ALERTS"
+ msgid "RDS alerts"
+ msgstr ""
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_RDS_AF"
++msgid "Follow station (AF)"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_RDS_PTY"
++msgid "Program type"
++msgstr ""
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_CHANNEL_KEY"
+ msgid "This channel's key"
+@@ -6669,6 +6679,151 @@ msgctxt "CALL_HINT_MON_DMON"
+ msgid "MON: digital monitor"
+ msgstr "MON：数字监听"
+ 
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_NEWS"
++msgid "News"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_AFFAIRS"
++msgid "Affairs"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_INFO"
++msgid "Information"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SPORT"
++msgid "Sport"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_EDUCATION"
++msgid "Education"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_DRAMA"
++msgid "Drama"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CULTURE"
++msgid "Culture"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SCIENCE"
++msgid "Science"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_VARIED"
++msgid "Varied"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_POP"
++msgid "Pop"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_ROCK"
++msgid "Rock"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_EASY"
++msgid "Easy music"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_LIGHT"
++msgid "Light class."
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CLASSICS"
++msgid "Classical"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_OTHER"
++msgid "Other music"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_WEATHER"
++msgid "Weather"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_FINANCE"
++msgid "Finance"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_CHILDREN"
++msgid "Children"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_SOCIAL"
++msgid "Social"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_RELIGION"
++msgid "Religion"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_PHONE_IN"
++msgid "Phone-in"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_TRAVEL"
++msgid "Travel"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_LEISURE"
++msgid "Leisure"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_JAZZ"
++msgid "Jazz"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_COUNTRY"
++msgid "Country"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_NATIONAL"
++msgid "National"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_OLDIES"
++msgid "Oldies"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_FOLK"
++msgid "Folk"
++msgstr ""
++
++#: core/ui/ui_screens.c
++msgctxt "RDS_PTY_DOCUMENTARY"
++msgid "Documentary"
++msgstr ""
++
+ #: core/ui/ui_screens.c
+ msgctxt "HOME_RDS_ALARM"
+ msgid "ALARM"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 11426554..3a4f262b 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9654,6 +9654,8 @@ static const tr_id_t n_ta[] = { TRX(TA_ASCII, "ASCII 7-bit"), TRX(TA_ISO8, "ISO
+ static const int16_t v_rds[] = { RADIO_RDS_OFF, RADIO_RDS_NOTIFY, RADIO_RDS_SWITCH };
+ static const tr_id_t n_rds[] = { TRN(VALUE_OFF, "Off"), TRN(SET_VALUE_RDS_NOTIFY, "Notify"),
+ 	TRN(SET_VALUE_RDS_SWITCH, "Go and return") };
++static const int16_t v_rds_pty[] = { RADIO_PTY_OFF, RADIO_PTY_RDS, RADIO_PTY_RBDS };
++static const tr_id_t n_rds_pty[] = { TRN(VALUE_OFF, "Off"), TRX(VALUE_RDS, "RDS"), TRX(VALUE_RBDS, "RBDS") };
+ #endif
+ static const set_item_t s_talk[] = {
+ 	NUMBER(TRN(SET_LABEL_REPLY_WINDOW, "Reply window"), NULL, UI_SET_REPLY_S, 0, 30, 1, " s"),
+@@ -9707,6 +9709,8 @@ static const set_item_t s_talk[] = {
+ #if CONFIG_BCAST_FM
+ 	LIST(TRN(SET_LABEL_RDS_ALERTS, "RDS alerts"), "traffic alarm TA TP EON news announcement alert emergency broadcast station",
+ 		UI_SET_RDS_ALERTS, v_rds, n_rds),
++	TOGGLE(TRN(SET_LABEL_RDS_AF, "Follow station (AF)"), "RDS alternative frequency weak signal broadcast FM", UI_SET_RDS_AF),
++	LIST(TRN(SET_LABEL_RDS_PTY, "Program type"), "RDS PTY RBDS broadcast FM genre America", UI_SET_RDS_PTY, v_rds_pty, n_rds_pty),
+ #endif
+ };
+ static const set_item_t s_privacy[] = {
+@@ -9955,7 +9959,8 @@ static bool set_hidden(const set_item_t *s)
+ 		return !(feats() & UI_FEAT_VOLUME);	// a knob sets the volume on the other radios
+ 	if (s->type != ST_ACTION && s->id == UI_SET_KNOB_WHEN_LOCKED)
+ 		return !(feats() & UI_FEAT_VOLUME_KNOB);	// only where the MCU reads the knob
+-	if (s->type != ST_ACTION && (s->id == UI_SET_BCAST_STEP || s->id == UI_SET_RDS_ALERTS))
++	if (s->type != ST_ACTION && (s->id == UI_SET_BCAST_STEP || s->id == UI_SET_RDS_ALERTS || s->id == UI_SET_RDS_AF ||
++				      s->id == UI_SET_RDS_PTY))
+ 		return !(feats() & UI_FEAT_BCAST);
+ #if CONFIG_AM_RX
+ 	if (s->type != ST_ACTION && s->id == UI_SET_AIRBAND_STEP)
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 354e0e59..ef6ea02a 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -1225,6 +1225,12 @@ void ui_draw_title(const font_t *f, int x, int y, int max_w, const char *prefix,
+ }
+ 
+ static const char *wrap_line(const font_t *f, const char *t, int max_w, char *line, size_t cap);
++#if CONFIG_BCAST_FM
++static bool rds_name(const char *ps, char out[9]);
++static void draw_meter(int x, int y, int w, int h, int16_t dbm);
++static const char *rds_pty_name(const radio_view_t *v);
++static void sb_mhz1(sbuf_t *b, uint32_t khz);
++#endif
+ static int wrap_lines(const font_t *f, const char *t, int max_w, int max, char lines[][64], bool preview);
+ 
+ // An overlay's top edge (banner, two-line toast) moved up to a gap between lines of what is under it, so it never
+@@ -1759,9 +1765,10 @@ static bool factory_scroll_needed;
+ bool ui_factory_scroll_active(void) { return factory_scroll_needed; }
+ void ui_factory_scroll_begin(void) { factory_scroll_needed = false; }
+ 
+-static void factory_scroll(const font_t *f, int x, int y, int width,
+-                           const char *s, color_t color, uint32_t now,
+-                           unsigned slot, bool center)
++// px: how far it moves every 250 ms
++static void factory_scroll_by(const font_t *f, int x, int y, int width,
++                              const char *s, color_t color, uint32_t now,
++                              unsigned slot, bool center, unsigned px)
+ {
+     if (slot >= 12 || y + f->h > ui_layout.hint_y) return;
+     if (width <= 0) { factory_scroll_rows[slot].key = 0; return; }
+@@ -1780,15 +1787,22 @@ static void factory_scroll(const font_t *f, int x, int y, int width,
+         factory_scroll_rows[slot].start = now;
+     }
+     int overflow = tw - width;
+-    uint32_t move = (uint32_t)(overflow + 3) / 4u;
++    uint32_t move = ((uint32_t)overflow + px - 1u) / px;
+     uint32_t t = ((now - factory_scroll_rows[slot].start) / 250u) % (12u + move);
+-    int shift = t < 6u ? 0 : (int)((t - 6u) * 4u);
++    int shift = t < 6u ? 0 : (int)((t - 6u) * px);
+     if (shift > overflow) shift = overflow;
+     factory_scroll_needed = true;
+     gfx_clip(x, y, width, f->h);
+     gfx_text(f, x - shift, y, s, color);
+     gfx_clip_off();
+ }
++
++static void factory_scroll(const font_t *f, int x, int y, int width,
++                           const char *s, color_t color, uint32_t now,
++                           unsigned slot, bool center)
++{
++    factory_scroll_by(f, x, y, width, s, color, now, slot, center, 4u);
++}
+ #ifdef GFX_FIT_TRACE
+ /* Test the production scrolling helper, not a duplicate implementation. */
+ int ui_factory_scroll_test(void)
+@@ -1913,6 +1927,10 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ 	// A trunked memory can still name the primary while the follower is on another channel.
+ 	if (v->ch.mode == RADIO_MODE_P25 && v->p25.trunk != RADIO_P25_TRUNK_OFF && v->p25.control_hz)
+ 		rx_hz = v->p25.voice_hz ? v->p25.voice_hz : v->p25.control_hz;
++#endif
++#if CONFIG_BCAST_FM
++	if (v->bcast && v->rds_af_khz != 0)
++		rx_hz = v->rds_af_khz * 1000u;	// what is heard: AF followed the station there
+ #endif
+ 	char buf[40], fit[40];
+ 	sbuf_t b;
+@@ -2105,8 +2123,34 @@ static void sb_nxdn_talk(sbuf_t *b, const radio_view_t *v)
+ }
+ #endif
+ 
++#if CONFIG_BCAST_FM
++// A station has its signal between Home's two large lines, where the layout leaves the room
++static bool bcast_meter_up(const radio_view_t *v)
++{
++	const ui_layout_t *L = &ui_layout;
++	return v->bcast && v->state <= RS_RX && !centered_home() && L->activity_h >= 2 * L->medium->h + 3 * L->small->h &&
++		L->talk_y - L->channel_y >= 34 + L->small->h;
++}
++
++static void draw_bcast_meter(const font_t *f, int y, int16_t dbm)
++{
++	char buf[12];
++	sbuf_t b;
++	sb_init(&b, buf, sizeof buf);
++	sb_i32(&b, dbm);
++	sb_str(&b, " dBm");
++	int w = gfx_width(), tw = gfx_text_width(f, buf);
++	gfx_text(f, w - tw, y, buf, ui_col.fg);
++	draw_meter(0, y + f->h / 4, w - tw - f->w, f->h / 2, dbm);
++}
++#endif
++
+ static void draw_talk(const radio_view_t *v, bool label_first)
+ {
++#if CONFIG_BCAST_FM
++	if (bcast_meter_up(v))
++		draw_bcast_meter(ui_layout.small, ui_layout.talk_y - ui_layout.small->h - 1, v->rssi_dbm);
++#endif
+ #if CONFIG_DMR
+ 	if (v->ch.mode == RADIO_MODE_DMR) {
+ 		draw_talk_dmr(v, label_first);
+@@ -2185,15 +2229,15 @@ static void draw_talk(const radio_view_t *v, bool label_first)
+ 			}
+ 		}
+ #endif
+-	} else if (v->ch.rx_only) {
++	} else if (v->ch.rx_only && !v->bcast) {	// a broadcast station always is: its frequency says more
+ 		show_rx = true;
+ 		sb_str(&b, TEXT_ALT_OPEN);
+ 		sb_freq(&b, v->ch.rx_hz);
+ 		sb_str(&b, " RX" TEXT_ALT_NEXT);
+ 		sb_freq(&b, v->ch.rx_hz);
+ 		sb_str(&b, TEXT_ALT_CLOSE);
+ 		c = ui_col.warn;
+-	} else if (v->ch.tx_hz == 0) {
++	} else if (v->ch.tx_hz == 0 && !v->bcast) {
+ 		sb_str(&b, TR(HOME_STATE_NO_TX_FREQ, "No TX frequency"));
+ 		c = ui_col.warn;
+ #if CONFIG_P25
+@@ -2221,12 +2265,23 @@ static void draw_talk(const radio_view_t *v, bool label_first)
+ 		bool tx = v->state == RS_TX;
+ 		uint32_t hz = tx ? radio_tx_frequency(v) : v->ch.rx_hz;
+ 		show_rx = !tx;
++#if CONFIG_BCAST_FM
++		if (v->bcast && v->rds_af_khz != 0)
++			hz = v->rds_af_khz * 1000u;
++		// A broadcast station's name in place of the VFO's frequency once more
++		char name[9];
++		if (v->vfo && v->bcast && !tx && rds_name(v->rds_ps, name)) {
++			sb_str(&b, name);
++		} else
++#endif
++		{
+ 		// Drop the unit first on small displays (font.h alternates).
+ 		sb_str(&b, TEXT_ALT_OPEN);
+ 		sb_freq(&b, hz);
+ 		sb_str(&b, " MHz" TEXT_ALT_NEXT);
+ 		sb_freq(&b, hz);
+ 		sb_str(&b, TEXT_ALT_CLOSE);
++		}
+ 	}
+ 	// The arrow identifies a talk destination. The RX frequency has no PTT marker.
+ 	const char *icon = show_rx ? "" : GLYPH_ARROW;
+@@ -2439,6 +2494,20 @@ static void draw_chips(const radio_view_t *v, const ui_state_t *s)
+ 			if (x + gfx_text_width(f, buf) <= w)
+ 				gfx_text(f, x, y, buf, ui_col.fg);
+ 		}
++#if CONFIG_BCAST_FM
++		// Right: the kind of program, and that AF moved the station from the frequency tuned
++		if (v->bcast) {
++			int right = w;
++			const char *pty = rds_pty_name(v);
++			if (pty != NULL && x + gfx_text_width(f, pty) <= right) {
++				right -= gfx_text_width(f, pty);
++				gfx_text(f, right, y, pty, ui_col.dim);
++				right -= f->w;
++			}
++			if (v->rds_af_khz != 0 && x + gfx_text_width(f, "AF") <= right)
++				gfx_text(f, right - gfx_text_width(f, "AF"), y, "AF", ui_col.rx);
++		}
++#endif
+ 		return;
+ 	}
+ #if CONFIG_P25_TRUNK
+@@ -3644,7 +3713,157 @@ static const char *rds_page(const char *p, unsigned chars, char *out)
+ }
+ #endif
+ 
+-static void draw_activity(const radio_view_t *v, const ui_state_t *s)
++#if CONFIG_BCAST_FM
++// The station's name without the spaces around it into out[9]; false when it isn't known
++static bool rds_name(const char *ps, char out[9])
++{
++	while (*ps == ' ')
++		ps++;
++	size_t n = strlen(ps);
++	while (n > 0 && ps[n - 1] == ' ')
++		n--;
++	memcpy(out, ps, n);
++	out[n] = 0;
++	return n > 0;
++}
++
++// The program type's name, NULL for none (0), the alarm and its test, which have their own notice
++static const char *rds_pty_name(const radio_view_t *v)
++{
++	static const tr_id_t rds[29] = {
++		TRN(RDS_PTY_NEWS, "News"),
++		TRN(RDS_PTY_AFFAIRS, "Affairs"),
++		TRN(RDS_PTY_INFO, "Information"),
++		TRN(RDS_PTY_SPORT, "Sport"),
++		TRN(RDS_PTY_EDUCATION, "Education"),
++		TRN(RDS_PTY_DRAMA, "Drama"),
++		TRN(RDS_PTY_CULTURE, "Culture"),
++		TRN(RDS_PTY_SCIENCE, "Science"),
++		TRN(RDS_PTY_VARIED, "Varied"),
++		TRN(RDS_PTY_POP, "Pop"),
++		TRN(RDS_PTY_ROCK, "Rock"),
++		TRN(RDS_PTY_EASY, "Easy music"),
++		TRN(RDS_PTY_LIGHT, "Light class."),
++		TRN(RDS_PTY_CLASSICS, "Classical"),
++		TRN(RDS_PTY_OTHER, "Other music"),
++		TRN(RDS_PTY_WEATHER, "Weather"),
++		TRN(RDS_PTY_FINANCE, "Finance"),
++		TRN(RDS_PTY_CHILDREN, "Children"),
++		TRN(RDS_PTY_SOCIAL, "Social"),
++		TRN(RDS_PTY_RELIGION, "Religion"),
++		TRN(RDS_PTY_PHONE_IN, "Phone-in"),
++		TRN(RDS_PTY_TRAVEL, "Travel"),
++		TRN(RDS_PTY_LEISURE, "Leisure"),
++		TRN(RDS_PTY_JAZZ, "Jazz"),
++		TRN(RDS_PTY_COUNTRY, "Country"),
++		TRN(RDS_PTY_NATIONAL, "National"),
++		TRN(RDS_PTY_OLDIES, "Oldies"),
++		TRN(RDS_PTY_FOLK, "Folk"),
++		TRN(RDS_PTY_DOCUMENTARY, "Documentary"),
++	};
++	static const char rbds[29][9] = {	// North America's, as its receivers show them
++		"News", "Inform", "Sports", "Talk", "Rock", "Cls Rock", "Adlt Hit", "Soft Rck", "Top 40", "Country",
++		"Oldies", "Soft", "Nostalga", "Jazz", "Classicl", "R & B", "Soft R&B", "Language", "Rel Musc", "Rel Talk",
++		"Persnlty", "Public", "College", "Habl Esp", "Musc Esp", "Hip Hop", "", "", "Weather",
++	};
++	if (v->rds_pty < 1 || v->rds_pty > 29 || v->rds_pty_names == RADIO_PTY_OFF)
++		return NULL;
++	const char *name = v->rds_pty_names == RADIO_PTY_RBDS ? rbds[v->rds_pty - 1u] : tr(rds[v->rds_pty - 1u]);
++	return name[0] ? name : NULL;
++}
++
++static void sb_mhz1(sbuf_t *b, uint32_t khz)
++{
++	sb_u32(b, khz / 1000u, 1);
++	sb_chr(b, '.');
++	sb_u32(b, khz / 100u % 10u, 1);
++}
++
++// A broadcast station's part of Home: its name (on the VFO it is above, in place of the repeated frequency), a notice,
++// its text, the signal, and last what it sends besides. Each one where there is room for it
++static void __attribute__((noinline)) draw_rds(const radio_view_t *v, const ui_state_t *s)
++{
++	const ui_layout_t *L = &ui_layout;
++	const font_t *big = L->medium, *sm = L->small;
++	int w = gfx_width(), y = L->activity_y, end = y + L->activity_h;
++	bool tall = L->activity_h >= 2 * big->h + 3 * sm->h;
++	char buf[64], name[9];
++	sbuf_t b;
++	sb_init(&b, buf, sizeof buf);
++	bool named = rds_name(v->rds_ps, name);
++
++	if (v->rds_alert != RDS_ALERT_NONE) {
++		sb_str(&b, v->rds_alert == RDS_ALERT_ALARM ? TR(HOME_RDS_ALARM, "ALARM") : TR(HOME_RDS_TRAFFIC, "Traffic"));
++		if (v->rds_alert == RDS_ALERT_OTHER)
++			named = rds_name(v->rds_alert_ps, name);
++		if (named) {
++			sb_chr(&b, ' ');
++			sb_str(&b, name);
++		}
++		if (v->rds_alert_khz != 0) {
++			sb_chr(&b, ' ');
++			sb_mhz1(&b, v->rds_alert_khz);
++		}
++		char fit[48];
++		gfx_text_fit(sm, buf, w, fit, sizeof fit);
++		gfx_text(sm, 0, y, fit, ui_col.warn);
++		y += sm->h;
++	} else if (v->rds_pi && !(v->vfo && named)) {
++		const font_t *f = tall && named ? big : sm;
++		if (named) {
++			sb_str(&b, name);
++		} else {
++			sb_str(&b, "PI ");
++			sb_hex(&b, v->rds_pi, 4);
++		}
++		gfx_text(f, 0, y, buf, ui_col.fg);
++		y += f->h;
++	}
++
++	// The text: sliding in the Classic styles, else a page at a time
++	bool meter = !bcast_meter_up(v);
++	int keep = tall ? (meter ? big->h + 4 : 0) + sm->h : 0;	// the signal and the last line
++	if (v->rds_text[0] && y + sm->h + keep <= end) {
++		char line[64];
++		const char *p = v->rds_text;
++#if CONFIG_UI_KAWAII
++		if (tall && factory_ui_enabled()) {
++			factory_scroll_by(sm, 0, y, w, p, ui_col.fg, s->now_ms, 8, false, 8u);	// slot 8: a channel's name elsewhere
++			y += sm->h;
++		} else
++#endif
++		{
++			unsigned chars = (unsigned)(w / sm->w), pages = 0;
++			if (chars > sizeof line - 1)
++				chars = sizeof line - 1;
++			for (; chars && *p; pages++)
++				p = rds_page(p, chars, line);
++			p = v->rds_text;
++			for (unsigned i = pages ? s->now_ms / 3000u % pages + 1u : 0; i; i--)
++				p = rds_page(p, chars, line);
++			if (pages)
++				gfx_text(sm, 0, y, line, ui_col.dim);
++			y += sm->h;
++		}
++	}
++	if (meter && y + 4 + big->h <= end) {
++		draw_bcast_meter(big, y + 4, v->rssi_dbm);
++		y += 4 + big->h;
++	}
++	if (tall && y + sm->h <= end) {
++		sb_init(&b, buf, sizeof buf);
++		if (v->rds_tp)
++			sb_str(&b, "TP ");
++		if (v->rds_eon)
++			sb_str(&b, "EON ");
++		if (v->rds_tmc)
++			sb_str(&b, "TMC");
++		gfx_text(sm, 0, y, buf, ui_col.dim);
++	}
++}
++#endif
++
++static void __attribute__((noinline)) draw_activity_mode(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	const ui_layout_t *L = &ui_layout;
+ 	const font_t *big = L->medium, *sm = L->small;
+@@ -3658,61 +3877,6 @@ static void draw_activity(const radio_view_t *v, const ui_state_t *s)
+ 	sbuf_t b;
+ 	sb_init(&b, buf, sizeof buf);
+ 
+-#if CONFIG_BCAST_FM
+-	if (v->bcast && (v->rds_pi || v->rds_alert != RDS_ALERT_NONE) && (v->state == RS_RX || v->state == RS_IDLE)) {
+-		if (v->rds_alert == RDS_ALERT_NONE) {
+-			sb_str(&b, "PI ");
+-			sb_hex(&b, v->rds_pi, 4);
+-			sb_str(&b, "  ");
+-			sb_str(&b, v->rds_ps);
+-			// What it offers besides its own program: traffic news, other networks' frequencies, TMC
+-			if (v->rds_tp)
+-				sb_str(&b, " TP");
+-			if (v->rds_eon)
+-				sb_str(&b, " EON");
+-			if (v->rds_tmc)
+-				sb_str(&b, " TMC");
+-		} else {
+-			sb_str(&b, v->rds_alert == RDS_ALERT_ALARM ? TR(HOME_RDS_ALARM, "ALARM") : TR(HOME_RDS_TRAFFIC, "Traffic"));
+-			if (v->rds_alert != RDS_ALERT_OTHER) {
+-				sb_chr(&b, ' ');
+-				sb_str(&b, v->rds_ps);
+-			}
+-			if (v->rds_alert_khz != 0) {
+-				sb_chr(&b, ' ');
+-				sb_u32(&b, v->rds_alert_khz / 1000u, 1);
+-				sb_chr(&b, '.');
+-				sb_u32(&b, v->rds_alert_khz / 100u % 10u, 1);
+-			}
+-		}
+-		gfx_text_fit(sm, buf, w, fit, sizeof fit);
+-		gfx_text(sm, 0, y, fit, v->rds_alert != RDS_ALERT_NONE ? ui_col.warn : ui_col.fg);
+-		if (v->rds_text[0] && L->activity_h >= 2 * sm->h) {
+-			unsigned chars = (unsigned)(w / sm->w);
+-			if (chars > sizeof fit - 1) chars = sizeof fit - 1;
+-			if (chars) {
+-				unsigned pages = 0;
+-				for (const char *p = v->rds_text; *p; pages++)
+-					p = rds_page(p, chars, fit);
+-				const char *p = v->rds_text;
+-				for (unsigned i = pages ? s->now_ms / 3000u % pages + 1u : 0; i; i--)
+-					p = rds_page(p, chars, fit);
+-				gfx_text(sm, 0, y + sm->h, fit, ui_col.dim);
+-			}
+-		}
+-		// The level below both lines, where there is room for it
+-		int my = y + 2 * sm->h + 4;
+-		if (L->activity_h >= 2 * sm->h + 4 + big->h) {
+-			sb_init(&b, buf, sizeof buf);
+-			sb_i32(&b, v->rssi_dbm);
+-			sb_str(&b, " dBm");
+-			int tw = gfx_text_width(big, buf);
+-			gfx_text(big, w - tw, my, buf, ui_col.fg);
+-			draw_meter(0, my + big->h / 4, w - tw - big->w, big->h / 2, v->rssi_dbm);
+-		}
+-		return;
+-	}
+-#endif
+ 	// The monitor open on a quiet channel shows the meter too: what the receiver hears with nothing to open the squelch
+ 	if (v->am_unavailable && v->state != RS_TX_DENIED) {
+ 		gfx_text_fit(sm, TR(HOME_AM_UNAVAILABLE, "AM unavailable"), w, fit, sizeof fit);
+@@ -3893,6 +4057,19 @@ static void draw_activity(const radio_view_t *v, const ui_state_t *s)
+ 	}
+ }
+ 
++// Apart, so that neither part's buffers are on the stack under the other
++static void draw_activity(const radio_view_t *v, const ui_state_t *s)
++{
++#if CONFIG_BCAST_FM
++	// A station plays all the time: no "Receiving" nor "No activity yet", only its signal and what it sends
++	if (v->bcast && !v->bcast_fault && (v->state == RS_RX || v->state == RS_IDLE)) {
++		draw_rds(v, s);
++		return;
++	}
++#endif
++	draw_activity_mode(v, s);
++}
++
+ static const char *home_hint(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	if (v->state == RS_TX_DENIED)
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 64d4955b..0e733ea2 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -523,6 +523,8 @@ typedef enum {
+ 	UI_SET_SCAN_START, UI_SET_SCAN_RESUME, UI_SET_SCAN_HOLD,
+ 	UI_SET_ALIAS_FORMAT,
+ 	UI_SET_RDS_ALERTS,	// broadcast FM's traffic news and alarms, RADIO_RDS_* (Settings > Talk; radio_settings_t.rds_alerts)
++	UI_SET_RDS_AF,		// follow a weak station to another of its frequencies, 0 / 1 (radio_settings_t.rds_af)
++	UI_SET_RDS_PTY,		// the program types' names, RADIO_PTY_* (radio_settings_t.rds_pty)
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+diff --git a/core/ui/ui_svc_radio.c b/core/ui/ui_svc_radio.c
+index 9bedce2f..b802c614 100644
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -773,6 +773,12 @@ void ui_svc_apply(uint8_t id, int32_t value)
+ 	case UI_SET_RDS_ALERTS:
+ 		rs.rds_alerts = (uint8_t)value;
+ 		break;
++	case UI_SET_RDS_AF:
++		rs.rds_af = value != 0;
++		break;
++	case UI_SET_RDS_PTY:
++		rs.rds_pty = (uint8_t)value;
++		break;
+ #endif
+ #if CONFIG_DUAL_WATCH
+ 	case UI_SET_DUAL_DELAY_MS:	// the radio core clamps
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 832b2153..01155f5d 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -248,6 +248,12 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_RDS_ALERTS:
+ 		radio_get_settings(&rs);
+ 		return rs.rds_alerts;
++	case UI_SET_RDS_AF:
++		radio_get_settings(&rs);
++		return rs.rds_af;
++	case UI_SET_RDS_PTY:
++		radio_get_settings(&rs);
++		return rs.rds_pty;
+ #endif
+ 	case UI_SET_MIC_GAIN:
+ 		settings_read(&st);
+@@ -573,6 +579,8 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ #if CONFIG_BCAST_FM
+ 	case UI_SET_BCAST_STEP:
+ 	case UI_SET_RDS_ALERTS:
++	case UI_SET_RDS_AF:
++	case UI_SET_RDS_PTY:
+ #endif
+ #if CONFIG_DMR_ROAMING
+ 	case UI_SET_ROAM_SURVEY:
+diff --git a/docs/spec/airband-and-broadcast.md b/docs/spec/airband-and-broadcast.md
+index c617e6a6..d004ed39 100644
+--- a/docs/spec/airband-and-broadcast.md
++++ b/docs/spec/airband-and-broadcast.md
+@@ -154,13 +154,13 @@ A broadcast VFO band scan follows the configured grid, including the wrap at the
+ for the tuner to report that it has reached each frequency. The scan compares that frequency's RSSI against the
+ squelch threshold on the first valid reading. Where the radio also receives the air band, the scan stays below it.
+ 
+-### 4.5 Traffic news and alarms in RDS (core/radio/radio_rds.h)
++### 4.5 RDS: traffic news, alarms and alternative frequencies (core/radio/radio_rds.h)
+ 
+ The driver reads these from RDS (IEC 62106-2). Blocks 3 and 4 have no error flag on this chip, so a state is believed
+ only when it is repeated, and the same group read twice within its 87.6 ms counts once.
+ 
+ The chip also passes damaged groups as good ones, so the station's PI is believed after 3 groups in a row and a group
+-with another PI is dropped: it doesn't clear what is known. A group that changes while it is read, or whose block 2
++with another PI is dropped: it doesn't clear what is known until it came 12 times in a row. A group that changes while it is read, or whose block 2
+ needed more than two bits repaired, is dropped too. After 30 groups in a row without the station's PI the chip's RDS
+ decoder is switched off and on, since it can lock on wrongly in the noise before a station. A part of the name or the text already shown changes only when
+ the new one comes twice in a row: errors in blocks 3 and 4 are not reported. `rda5807m_t.rds_diag`
+@@ -171,10 +171,13 @@ counts all this for the bench.
+ | PTY 31, alarm | block 2 of all | 3 groups in a row | an emergency message on this station. PTY 30, its test, is ignored |
+ | TP and TA | block 2 of all; 0A, 0B, 15B | 3; 2 | both set: traffic news on this station now |
+ | Other networks (EON) | 14A variants 4 to 8 and 13, 14B | 2 (the state) | a network of the same broadcaster with traffic news or an alarm now, and its frequencies. 6 networks, 4 frequencies each, the one matched to ours first |
+-| TMC | 3A with AID CD46 or CD47 | 1 | only shown. Its messages are codes that need a country's location table |
++| AF, where else this program is sent | 0A block 3 | 2 | up to 25. Both methods of listing (A and B) give one set: what is tuned is checked by its PI |
++| Another network's name | 14A variants 0 to 3 | each part as below | in the notice of its traffic news |
++| Program type | block 2 of all | 3 | its name on Home |
++| TMC | 3A with AID CD46 or CD47 for group 8A | 1 | only shown. Its messages are codes that need a country's location table |
+ 
+ Settings › Talk & listen › RDS alerts, `radio_settings_t.rds_alerts`, stored in bits 2-4 of
+-`settings_t.rs_bcast_step` (value + 1, 0 = the default):
++`settings_t.rs_bcast_step` (value + 1, 0 = the default). Bit 5 is AF on, bits 6-7 the program types' names:
+ 
+ | Setting | Traffic news or an alarm here | On another network |
+ |---|---|---|
+@@ -183,13 +186,37 @@ Settings › Talk & listen › RDS alerts, `radio_settings_t.rds_alerts`, stored
+ | Go and return | as Notify | the receiver goes there and comes back |
+ 
+ A visit only moves the broadcast receiver: the channel or the VFO, and what Home shows as its frequency, stay. The
+-speaker is silent until the network's PI is heard (2.5 s a frequency) and its announcement with it (5 s); if none has
++speaker is silent until the network's PI, or a regional variant of it (another second digit), is heard (2.5 s a frequency) and its announcement with it (5 s); if none has
+ them the receiver goes home and for 10 minutes that network's news is only shown. The chip keeps the last station's
+ group after a tune, so that group is ignored until another comes. It goes home when the announcement ends,
+ after 8 s without its RDS, after 10 minutes, with Back, or when a scan starts. Tuning anywhere ends it too. These
+ functions work only while a broadcast station plays. The screen lights when a notice starts and stays lit
+ during an alarm.
+ 
++**Alternative frequencies.** Settings › Talk & listen › Follow station (AF), `radio_settings_t.rds_af`, off by default.
++The radio has one broadcast receiver, so looking elsewhere costs a gap:
++
++1. The station is below 40 dBuV (-67 dBm) for 3 s, with its PI and at least one alternative heard.
++2. Each alternative is looked at for its strength, up to 10 a round, muted for about 200 ms, with 450 ms of the station
++   in between (`hal_bcast_t.peek`). The RDA5807M's level takes 400 ms to settle after a tune, so it is worked out from
++   two readings on the way up. The station's RDS and level stay on the screen. A station that gets 8 dB above the limit ends
++   the round.
++3. The strongest one at least 8 dB above ours is tuned, silent until it gives the same PI (2.5 s). With another PI, or
++   none, the next one is tried, two at most, and then ours is tuned again.
++4. The next round comes 20 s later at the earliest.
++
++Home shows the frequency heard, with "AF", and the knob steps on from it. What the user tuned stays in the channel or
++the VFO and is the first one looked at in later rounds. A visit for traffic news leaves from and returns to where AF is. Tuning ends it.
++AF doesn't search during traffic news, an alarm or a scan.
++
++**Home.** On the VFO the station's name takes the place of the second frequency, and where the layout has room (the
++Classic styles at 240x320) the signal is between both. The program type is at the right of "Broadcast FM",
++after "AF" when it moved the station. The station's last whole text stays until the next one is whole:
++stations send two or more in turn, and one takes 5 to 15 s. It slides on one line in the Classic styles and is paged in the others. A tall panel ends with
++TP, EON and TMC. The PI shows only while the name isn't known. The names of
++the program types are Europe's (RDS) unless Settings › Talk & listen › Program type says RBDS, North America's, or Off:
++the codes are the same and nothing sent tells them apart.
++
+ ### 4.6 Board glue
+ 
+ The HR_C7000 boards share one composition, `platform/hrc7000/bcast_hrc.c` (`hrc_bcast_init`): the RDA5807M driver on
+diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
+index 63566844..b911a184 100644
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -158,7 +158,7 @@ callsign. The own DMR ID is always the codeplug's.
+ | second VFO | Page 1: `vfo_index` (the VFO in use at power off, 0 or 1) and `vfo2_rx_hz` (0 = never set), `vfo2_tx_hz`, `vfo2_talk` (the DMR talk target: ID in bits 0-23, bit 31 private call), tone values and types, `vfo2_mode`, `vfo2_bw`, `vfo2_power` (`SETTINGS_UNSET8` = default), `vfo2_cc`, `vfo2_ts`: the first VFO's fields, unpacked. Dual watch gives each channel its own VFO ([radio-features.md](radio-features.md) 2.1). A record without page 1 reads as the first VFO in use and no second VFO frequency |
+ | dual watch wait | Page 1: `rs_dual_delay`, `radio_settings_t.dual_delay_ms` as n - 1 steps of 100 ms (1 = no wait, 11 = 1 s); 0 (never set, or no page 1) = the default, 1 s. Settings > Talk > Dual watch delay |
+ | zone scan speed | Page 1: `zone_scan_dwell_25ms`, the last byte reserved after `classic_style` (was `reserved_vfo`), stores `radio_settings_t.zone_scan_dwell_ms` in 25 ms units (1 = 25 ms through 20 = 500 ms). Zero in an older record selects the 25 ms default. Tools > Zone scan speed changes and saves it independently of `rs_scan_dwell_ms`; see [radio-features.md](radio-features.md) 2 |
+-| broadcast step | Page 1: `rs_bcast_step` bits 0-1, `radio_settings_t.bcast_step` + 1 (1 = 200 kHz on the odd tenths, 2 = 100 kHz); bits 2-4, `rds_alerts` + 1 (1 off, 2 notify, 3 go and return; [4.5](airband-and-broadcast.md)); 0 (never set, or no page 1) = the default, 200 kHz. Settings > Talk & listen > FM broadcast step ([airband-and-broadcast.md](airband-and-broadcast.md) 4.4) |
++| broadcast step | Page 1: `rs_bcast_step` bits 0-1, `radio_settings_t.bcast_step` + 1 (1 = 200 kHz on the odd tenths, 2 = 100 kHz); bits 2-4, `rds_alerts` + 1 (1 off, 2 notify, 3 go and return; bit 5, `rds_af`; bits 6-7, `rds_pty` (0 RDS, 1 off, 2 RBDS); [4.5](airband-and-broadcast.md)); 0 (never set, or no page 1) = the default, 200 kHz. Settings > Talk & listen > FM broadcast step ([airband-and-broadcast.md](airband-and-broadcast.md) 4.4) |
+ | AM airband step | Page 1, appended: `rs_airband_step`, `radio_settings_t.airband_step` + 1 (1 = 25 kHz, 2 = the 8.33 kHz grid); 0 (never set, or an older record) = the default, 25 kHz. Settings > Talk & listen > AM airband step ([airband-and-broadcast.md](airband-and-broadcast.md) 3). Three reserved bytes follow it |
+ | zone journal | Page 1, appended for the zone editor: `zone_jrn_kind` (0 none, 1 add, 2 delete), `zone_jrn_index` (the index added at or deleted from), `zone_jrn_count` (the stored zone count before it, 0 with only the built-in zone). Written before a zone write that moves zone indexes and cleared in the record that moves `zone_index` and `roam_zones` to match; set at power on, the change is finished from the zone list (`zone_edit_settle`, [ui.md](ui.md) 2.2). 0 (no page 1, an older record) = none |
+ | language | Page 1, after the zone journal (was reserved): `lang`, the UI's language as its two ISO 639-1 letters (`es`), English `en`; both 0 = never picked, which reads as the build's default language (`CONFIG_LANG_DEFAULT_<CODE>`, else English). A language this image wasn't built with reads as English ([ui.md](ui.md) 4) |
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index d2f0277a..86ad86a7 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -516,8 +516,18 @@ Either way you can type any frequency, 90.2 for example. In the air band **Auto*
+ channels set **Settings > Talk & listen > AM airband step** to 8.33 kHz: only the air band uses it, so the other bands keep
+ their steps. Setting the VFO step itself to 8.33 kHz does the same in every band.
+ 
+-While you listen to a station, Home shows its name and text from RDS, the signal level below them, and what else it offers: **TP** traffic news, **EON**
+-news about the broadcaster's other stations, **TMC** data for navigation devices, which the radio doesn't read. When traffic news or an alarm
++While you listen to a station, Home shows its signal, its name, the type of program and its text, when the station sends
++them in RDS. The last line shows what else it offers: **TP** traffic news, **EON** news about the broadcaster's other
++stations, **TMC** data for navigation devices, which the radio doesn't read.
++
++**Follow station (AF)**, in **Settings > Talk & listen**, is for driving or walking out of a transmitter's reach. When the
++signal gets weak, the radio looks for the same program on the other frequencies that the station announces and moves to
++a stronger one. You hear short gaps while it looks. Home then shows the new frequency with **AF** beside the
++type of program, and the knob goes on from there. The channel or the VFO keeps your own frequency: the radio goes back
++to it when it is the better one again, and when you select it. If the types of program look wrong in North America, set **Program type** to
++**RBDS**.
++
++When traffic news or an alarm
+ starts, the radio sounds a tone, lights the screen and shows it. With **Settings > Talk & listen > RDS alerts** on **Go and
+ return** it also goes to the broadcaster's other station when the news is there, and comes back when it ends. **Back**
+ returns sooner, and so does tuning. The screen keeps showing your own frequency, with the other one beside the notice.
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index fc5731ae..39c4555a 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -91,6 +91,8 @@ Some settings are on the menu before the feature behind them exists, or don't ap
+ | Mic noise reduction | On, Off | On | Reduces steady background noise (fans, engines, wind) in what you send on DMR, also between words. Turn it off if a steady sound you want heard is cut. Dimmed on radios whose voice codec can't do it | Needs an on-air check (DMR) |
+ | D-STAR TX tone | Normal, Low cut, Bright, Treble | Treble | Treble trims deep bass and lifts high frequencies. Normal bypasses the tone filter. Mic gain still sets the voice level. A previous Normal setting starts on Treble after the update. Select Normal again to keep it. Changes apply on the next PTT. | Host tested, on-air check pending |
+ | RDS alerts | Off, Notify, Go and return | Notify | Traffic news and alarms that a broadcast station announces in RDS. **Go and return** also tunes the broadcaster's other station while its news lasts. Only on radios with a broadcast receiver ([Air band and FM broadcast](07-channels-zones-vfo.md#air-band-and-fm-broadcast)) | Host tested, not checked on air |
++| Follow station (AF) | On, Off | Off | Moves a weak broadcast station to another of its frequencies, with short gaps while it looks. Only on radios with a broadcast receiver ([Air band and FM broadcast](07-channels-zones-vfo.md#air-band-and-fm-broadcast)) | Host tested, not checked on air |
++| Program type | Off, RDS, RBDS | RDS | The names for the types of program that broadcast stations send: RDS in Europe and most of the world, RBDS in North America. Only on radios with a broadcast receiver | Host tested, not checked on air |
+ | Monitor by default | On, Off | Off | Digital monitor (DMR: every talkgroup, promiscuous) goes on each time you select a DMR channel, and applies at digital stops during a zone scan, even when starting on FM. Changing the setting during a zone scan takes effect immediately. **Back** on Home turns it off until the next channel | Works |
+ | Show talker alias | On, Off | On | Show received talker aliases (names) under the caller's ID | Works |
+ | Dual watch talk back | On, Off | Off | Off: a call on the other channel never moves **PTT**. On: when a call ends on the other channel, that channel becomes the selected one for 10 s (restarting with each reply and call there), so **PTT** answers there ([Dual watch](12-scan.md#talk-back)) | Works |
+diff --git a/drivers/bcast/rda5807m/rda5807m.c b/drivers/bcast/rda5807m/rda5807m.c
+index 05548bc4..fe085a96 100644
+--- a/drivers/bcast/rda5807m/rda5807m.c
++++ b/drivers/bcast/rda5807m/rda5807m.c
+@@ -36,6 +36,7 @@ static bool wr(rda5807m_t *dev, uint8_t reg, uint16_t val)
+ 
+ void rda5807m_attach(rda5807m_t *dev, const rda5807m_bus_t *bus, const rda5807m_cfg_t *cfg)
+ {
++	memset(dev, 0, sizeof *dev);
+ 	dev->bus = bus;
+ 	dev->cfg = *cfg;
+ 	dev->r02 = dev->r03 = dev->r04 = dev->r07 = 0;
+@@ -97,18 +98,13 @@ static void rds_forget(rda5807m_t *dev)
+ 	dev->rds.stale = any;
+ }
+ 
+-bool rda5807m_tune(rda5807m_t *dev, uint32_t khz)
++static bool go_to(rda5807m_t *dev, uint32_t khz)
+ {
+ 	uint8_t band;
+ 	uint16_t chan;
+-	if (!dev->on || !rda5807m_chan(khz, &band, &chan)) {
++	if (!rda5807m_chan(khz, &band, &chan)) {
+ 		return false;
+ 	}
+-	if (dev->r02 & RDA5807M_SEEK) {
+-		dev->r02 &= (uint16_t)~RDA5807M_SEEK;	// a tune ends a seek still running
+-		wr(dev, RDA5807M_REG_CTRL, dev->r02);
+-	}
+-	rds_forget(dev);
+ 	dev->band = band;
+ 	dev->r03 = (uint16_t)(((uint16_t)chan << RDA5807M_CHAN_SHIFT) | ((uint16_t)band << RDA5807M_BAND_SHIFT) |
+ 		RDA5807M_SPACE_50K);
+@@ -118,6 +114,47 @@ bool rda5807m_tune(rda5807m_t *dev, uint32_t khz)
+ 	return wr(dev, RDA5807M_REG_CHAN, (uint16_t)(dev->r03 | RDA5807M_TUNE)) && ok;
+ }
+ 
++bool rda5807m_tune(rda5807m_t *dev, uint32_t khz)
++{
++	uint8_t band;
++	uint16_t chan;
++	if (!dev->on || !rda5807m_chan(khz, &band, &chan)) {
++		return false;
++	}
++	if (dev->r02 & RDA5807M_SEEK || dev->peek != 0) {
++		dev->r02 &= (uint16_t)~RDA5807M_SEEK;	// a tune ends a seek still running, and a look elsewhere its mute
++		dev->peek = 0;
++		wr(dev, RDA5807M_REG_CTRL, dev->r02);
++	}
++	rds_forget(dev);
++	return go_to(dev, khz);
++}
++
++bool rda5807m_peek(rda5807m_t *dev, uint32_t khz)
++{
++	uint8_t band;
++	uint16_t chan;
++	if (!dev->on || (dev->r02 & RDA5807M_SEEK)) {
++		return false;
++	}
++	if (khz == 0) {
++		if (dev->peek != 1) {
++			return false;
++		}
++		dev->peek = 2;		// rda5807m_status ends it once the station is tuned again
++		return go_to(dev, dev->peek_khz);
++	}
++	if (!rda5807m_chan(khz, &band, &chan)) {
++		return false;
++	}
++	if (dev->peek == 0) {
++		dev->peek_khz = rda5807m_khz(dev->band, (uint16_t)(dev->r03 >> RDA5807M_CHAN_SHIFT));
++		wr(dev, RDA5807M_REG_CTRL, (uint16_t)(dev->r02 & ~RDA5807M_DMUTE));
++	}
++	dev->peek = 1;
++	return go_to(dev, khz);
++}
++
+ bool rda5807m_seek(rda5807m_t *dev, bool up)
+ {
+ 	if (!dev->on) {
+@@ -166,33 +203,34 @@ static char display_char(uint8_t c)
+ 	return c >= 128 ? (char)upper[c - 128u] : c >= 32 && c <= 126 ? (char)c : ' ';
+ }
+ 
+-#define RDS_AF_MAX	204u	// AF codes 1..204 are 87.6..107.9 MHz, the rest counts and fillers
+ #define RDS_SURE	3u	// times in a row TP and PTY are heard before they are believed (block 2, in every group)
+ #define RDS_SURE_TA	2u	// the same for an announcement: its groups are fewer
+ 
+-static uint32_t af_khz(uint8_t code) { return 87500u + 100u * code; }
+-
+ // The other networks with an announcement on now, the first with a frequency to go to
+ static void eon_publish(rda5807m_t *dev)
+ {
+ 	bcast_rds_t *o = &dev->rds.info;
+ 	o->on_pi = 0;
+ 	o->on_count = 0;
++	memset(o->on_ps, 0, sizeof o->on_ps);
+ 	for (unsigned i = 0; i < RDA5807M_EON_NETS && o->on_pi == 0; i++) {
+ 		if (!dev->rds.net[i].on) {
+ 			continue;
+ 		}
+ 		uint8_t mapped = dev->rds.net[i].mapped;
+ 		if (mapped != 0) {
+-			o->on_khz[o->on_count++] = af_khz(mapped);
++			o->on_khz[o->on_count++] = bcast_af_khz(mapped);
+ 		}
+ 		for (unsigned k = 0; k < dev->rds.net[i].af_count && o->on_count < BCAST_EON_FREQS; k++) {
+ 			if (dev->rds.net[i].af[k] != mapped) {
+-				o->on_khz[o->on_count++] = af_khz(dev->rds.net[i].af[k]);
++				o->on_khz[o->on_count++] = bcast_af_khz(dev->rds.net[i].af[k]);
+ 			}
+ 		}
+ 		if (o->on_count != 0) {
+ 			o->on_pi = dev->rds.net[i].pi;
++			if (dev->rds.net[i].ps_mask == 15) {
++				memcpy(o->on_ps, dev->rds.net[i].ps, 8);
++			}
+ 		}
+ 	}
+ }
+@@ -228,12 +266,20 @@ static void eon_group(rda5807m_t *dev, const uint16_t g[4], uint32_t khz)
+ 		unsigned variant = g[1] & 15u;
+ 		uint8_t hi = (uint8_t)(g[2] >> 8), lo = (uint8_t)g[2];
+ 		uint8_t add[2] = { 0, 0 };
+-		if (variant == 4) {			// its alternative frequencies, two at a time
++		if (variant < 4) {			// its name, two letters at a time
++			bool sure = !(dev->rds.net[i].ps_mask & (1u << variant)) || dev->rds.net[i].ps_heard[variant] == g[2];
++			dev->rds.net[i].ps_heard[variant] = g[2];
++			if (sure) {
++				dev->rds.net[i].ps[2 * variant] = display_char(hi);
++				dev->rds.net[i].ps[2 * variant + 1] = display_char(lo);
++				dev->rds.net[i].ps_mask |= (uint8_t)(1u << variant);
++			}
++		} else if (variant == 4) {		// its alternative frequencies, two at a time
+ 			add[0] = hi;
+ 			add[1] = lo;
+ 		} else if (variant >= 5 && variant <= 8) {	// ours, and its own heard in the same place
+ 			add[0] = lo;
+-			if (hi >= 1 && hi <= RDS_AF_MAX && lo >= 1 && lo <= RDS_AF_MAX && af_khz(hi) == khz) {
++			if (hi >= 1 && hi <= BCAST_AF_CODES && lo >= 1 && lo <= BCAST_AF_CODES && bcast_af_khz(hi) == khz) {
+ 				dev->rds.net[i].mapped = lo;
+ 			}
+ 		} else if (variant == 13) {
+@@ -245,7 +291,7 @@ static void eon_group(rda5807m_t *dev, const uint16_t g[4], uint32_t khz)
+ 			while (k < dev->rds.net[i].af_count && dev->rds.net[i].af[k] != add[a]) {
+ 				k++;
+ 			}
+-			if (add[a] >= 1 && add[a] <= RDS_AF_MAX && k == dev->rds.net[i].af_count && k < BCAST_EON_FREQS) {
++			if (add[a] >= 1 && add[a] <= BCAST_AF_CODES && k == dev->rds.net[i].af_count && k < BCAST_EON_FREQS) {
+ 				dev->rds.net[i].af[dev->rds.net[i].af_count++] = add[a];
+ 			}
+ 		}
+@@ -265,6 +311,36 @@ static void eon_group(rda5807m_t *dev, const uint16_t g[4], uint32_t khz)
+ 	eon_publish(dev);
+ }
+ 
++// Group 0A's block 3: where else this program is sent. Both methods of listing give the same set here: what is tuned is
++// checked by its PI. A frequency counts at its second time
++static void af_group(rda5807m_t *dev, uint16_t pair, uint32_t khz)
++{
++	uint8_t code[2] = { (uint8_t)(pair >> 8), (uint8_t)pair };
++	bcast_rds_t *o = &dev->rds.info;
++	// The same damaged code comes again some time: only what repeats within about two lists counts
++	if (++dev->rds.af_groups >= 2u * (BCAST_AF_MAX / 2u + 1u)) {
++		dev->rds.af_groups = 0;
++		memset(dev->rds.af_once, 0, sizeof dev->rds.af_once);
++	}
++	if (code[0] == 250) {
++		return;			// the next one is on long or medium wave
++	}
++	for (unsigned a = 0; a < 2; a++) {
++		uint8_t c = code[a];
++		if (c < 1 || c > BCAST_AF_CODES || bcast_af_khz(c) == khz || memchr(o->af, c, o->af_count) != NULL) {
++			continue;
++		}
++		uint8_t *once = memchr(dev->rds.af_once, c, sizeof dev->rds.af_once);
++		if (once == NULL) {
++			dev->rds.af_once[dev->rds.af_next] = c;
++			dev->rds.af_next = (uint8_t)((dev->rds.af_next + 1u) % sizeof dev->rds.af_once);
++		} else if (o->af_count < BCAST_AF_MAX) {
++			*once = 0;
++			o->af[o->af_count++] = c;
++		}
++	}
++}
++
+ // TP, PTY and TA of the station heard
+ static void announce_group(rda5807m_t *dev, const uint16_t g[4])
+ {
+@@ -288,8 +364,10 @@ static void announce_group(rda5807m_t *dev, const uint16_t g[4])
+ 			dev->rds.info.ta = ta;
+ 		}
+ 	}
+-	if (kind == 6 && (g[3] == 0xCD46u || g[3] == 0xCD47u)) {	// 3A: the applications carried
+-		dev->rds.info.tmc = true;
++	// 3A: the applications carried and the group each one uses. TMC's is 8A; 31 says its data isn't there now (RNE in
++	// Spain, 2026)
++	if (kind == 6 && (g[3] == 0xCD46u || g[3] == 0xCD47u)) {
++		dev->rds.info.tmc = (g[1] & 0x1Fu) == 0x10u;
+ 	}
+ }
+ 
+@@ -302,6 +380,26 @@ static void rds_restart(rda5807m_t *dev)
+ 	wr(dev, RDA5807M_REG_CTRL, dev->r02);
+ }
+ 
++// RadioText as far as it was heard without a gap. The end is a carriage return or the last part; while it is missing,
++// the text shown stays, or with none to show this one's beginning is
++static void text_publish(rda5807m_t *dev, unsigned count)
++{
++	unsigned n = 0, end = 16u * count;
++	while (n < end && (dev->rds.text_mask & (1u << (n / count))) && dev->rds.next[n] != '\r') {
++		n++;
++	}
++	bool whole = n == end || ((dev->rds.text_mask & (1u << (n / count))) && dev->rds.next[n] == '\r');
++	if (!whole && !dev->rds.text_whole && dev->rds.text[0] != 0 && strncmp(dev->rds.text, dev->rds.next, strlen(dev->rds.text)) != 0) {
++		return;
++	}
++	dev->rds.text_whole = whole;
++	while (n > 0 && dev->rds.next[n - 1] == ' ') {
++		n--;
++	}
++	memset(dev->rds.text, 0, sizeof dev->rds.text);
++	memcpy(dev->rds.text, dev->rds.next, n);
++}
++
+ static void rds_group(rda5807m_t *dev, uint32_t khz)
+ {
+ 	uint16_t g[4];
+@@ -330,7 +428,7 @@ static void rds_group(rda5807m_t *dev, uint32_t khz)
+ 			dev->rds.new_pi = g[0];
+ 			dev->rds.new_count = 0;
+ 		}
+-		if (++dev->rds.new_count < RDA5807M_PI_SURE) {
++		if (++dev->rds.new_count < (dev->rds.pi != 0 ? RDA5807M_PI_OTHER : RDA5807M_PI_SURE)) {
+ 			if (++dev->rds.lost >= RDA5807M_RDS_LOST) {
+ 				rds_restart(dev);
+ 			}
+@@ -346,6 +444,8 @@ static void rds_group(rda5807m_t *dev, uint32_t khz)
+ 	unsigned type = g[1] >> 12;
+ 	if (type == 14)
+ 		eon_group(dev, g, khz);
++	if (type == 0 && !(g[1] & 0x0800u))
++		af_group(dev, g[2], khz);
+ 	if (type == 0) {
+ 		unsigned seg = g[1] & 3u;
+ 		bool sure = !(dev->rds.ps_mask & (1u << seg)) || dev->rds.ps_heard[seg] == g[3];
+@@ -364,8 +464,12 @@ static void rds_group(rda5807m_t *dev, uint32_t khz)
+ 				return;
+ 			}
+ 			dev->rds.format = format;
+-			memset(dev->rds.text, 0, sizeof dev->rds.text);
++			if (!dev->rds.text_whole) {
++				memset(dev->rds.text, 0, sizeof dev->rds.text);	// neither this one nor the one shown is the station's now
++			}
++			memset(dev->rds.next, 0, sizeof dev->rds.next);
+ 			dev->rds.text_mask = 0;
++			dev->rds.text_whole = false;
+ 		}
+ 		dev->rds.format_changed = false;
+ 		unsigned part = g[1] & 15u;
+@@ -377,15 +481,15 @@ static void rds_group(rda5807m_t *dev, uint32_t khz)
+ 		}
+ 		dev->rds.text_mask |= (uint16_t)(1u << part);
+ 		unsigned count = (format & 2u) ? 2u : 4u;
+-		unsigned at = count * (g[1] & 15u);
++		unsigned at = count * part;
+ 		for (unsigned i = 0; i < count; i++) {
+ 			uint8_t c = (uint8_t)(g[4 - count / 2 + i / 2] >> (i & 1u ? 0 : 8));
++			dev->rds.next[at + i] = c == 13 ? '\r' : display_char(c);
+ 			if (c == 13) {
+-				dev->rds.text[at + i] = 0;
+ 				break;
+ 			}
+-			dev->rds.text[at + i] = display_char(c);
+ 		}
++		text_publish(dev, count);
+ 	}
+ }
+ 
+@@ -405,7 +509,11 @@ bool rda5807m_status(rda5807m_t *dev, rda5807m_status_t *st)
+ 	// An RDS read failure must never interrupt FM audio.
+ 	dev->rds_diag.status = a;
+ 	dev->rds_diag.rssi = b;
+-	if (st->done && !st->seek_failed && (a & RDA5807M_RDS_READY) && !(a & 0x0800u) && !(b & 0x10u)) {
++	if (dev->peek == 2 && st->done && st->khz == dev->peek_khz) {
++		dev->peek = 0;		// back: the sound, and the groups from the station's next one on
++		dev->rds.stale = true;
++		wr(dev, RDA5807M_REG_CTRL, dev->r02);
++	} else if (dev->peek == 0 && st->done && !st->seek_failed && (a & RDA5807M_RDS_READY) && !(a & 0x0800u) && !(b & 0x10u)) {
+ 		if ((b & 12u) != 12u && (b & 3u) <= 1u)	// block 2 decides what the rest is: at most two bits repaired
+ 			rds_group(dev, st->khz);
+ 		else
+diff --git a/drivers/bcast/rda5807m/rda5807m.h b/drivers/bcast/rda5807m/rda5807m.h
+index 64f3a620..770398ba 100644
+--- a/drivers/bcast/rda5807m/rda5807m.h
++++ b/drivers/bcast/rda5807m/rda5807m.h
+@@ -76,6 +76,7 @@
+ enum { RDA5807M_BAND_WORLD = 2, RDA5807M_BAND_EAST = 3 };	// 76-108 MHz, 65-76 MHz (with RDA5807M_65M_MODE)
+ #define RDA5807M_GROUP_READS	4u	// status reads (25 ms apart) after which the same group is a new one
+ #define RDA5807M_PI_SURE	3u	// times in a row a PI is heard before it is the station's
++#define RDA5807M_PI_OTHER	12u	// the same once the station has one: a wrong lock gives the same wrong PI a few times
+ #define RDA5807M_RDS_LOST	30u	// groups (about 2.6 s) without the station's PI: the RDS decoder is restarted
+ #define RDA5807M_EON_NETS	6u	// other networks kept (group 14)
+ #define RDA5807M_LO_KHZ		65000u
+@@ -105,7 +106,9 @@ typedef struct {
+ 		// Each part of the name and the text as last heard: one shown changes when the new one comes twice in a row
+ 		uint16_t ps_heard[4], text_mask;
+ 		uint32_t text_heard[16];
+-		bool format_changed;	// the group before also had another format than the text shown
++		bool format_changed;	// the group before also had another format than the text being heard
++		char next[65];		// the text being heard: shown in text once it is whole, the one before it until then
++		bool text_whole;
+ 		uint16_t new_pi;	// another PI than pi, heard new_count times in a row
+ 		uint8_t new_count;
+ 		uint8_t lost;		// groups in a row without pi: the chip's RDS decoder may have locked on wrongly
+@@ -121,8 +124,13 @@ typedef struct {
+ 			uint8_t af[BCAST_EON_FREQS], af_count;
+ 			bool heard, on;		// an announcement on it now: as last heard, and believed
+ 			uint8_t count;
++			char ps[8];
++			uint16_t ps_heard[4];
++			uint8_t ps_mask;
+ 		} net[RDA5807M_EON_NETS];
+ 		uint8_t net_next;	// the one replaced when they are full
++		uint8_t af_once[BCAST_AF_MAX + 7u], af_next, af_groups;	// alternative frequencies heard once, a whole list's
++						// before its first comes again: a damaged one doesn't
+ 		bcast_rds_t info;
+ 	} rds;
+ 	// For the bench (the debug link's peek): status and signal as last read, groups taken and refused, RDS restarts
+@@ -134,6 +142,8 @@ typedef struct {
+ 	rda5807m_cfg_t cfg;
+ 	uint16_t r02, r03, r04, r05, r07;	// shadows (TUNE / SEEK never kept set)
+ 	uint8_t band;		// band of the last tune
++	uint8_t peek;		// 1 looking at another frequency, 2 on the way back to peek_khz
++	uint32_t peek_khz;
+ 	bool on;
+ 	uint32_t writes;	// register writes (diagnostics)
+ } rda5807m_t;
+@@ -160,6 +170,8 @@ bool rda5807m_probe(rda5807m_t *dev);
+ // Power up (soft reset, configuration, tuned to khz, audio muted) or down
+ bool rda5807m_power(rda5807m_t *dev, bool on, uint32_t khz);
+ bool rda5807m_tune(rda5807m_t *dev, uint32_t khz);
++// hal_bcast_t.peek: khz, or 0 to go back
++bool rda5807m_peek(rda5807m_t *dev, uint32_t khz);
+ // Seek in the band of the current frequency (65-76 or 76-108 MHz), wrapping once round it
+ bool rda5807m_seek(rda5807m_t *dev, bool up);
+ bool rda5807m_volume(rda5807m_t *dev, uint8_t level);	// 0..15
+diff --git a/drivers/bcast/rda5807m/rda5807m_hal.c b/drivers/bcast/rda5807m/rda5807m_hal.c
+index aa9cc96a..d8e29030 100644
+--- a/drivers/bcast/rda5807m/rda5807m_hal.c
++++ b/drivers/bcast/rda5807m/rda5807m_hal.c
+@@ -97,6 +97,12 @@ static bool hal_tune(uint32_t khz)
+ 	return true;
+ }
+ 
++static bool hal_peek(uint32_t khz)
++{
++	settle_tune();
++	return rda5807m_peek(&dev, khz);
++}
++
+ static bool hal_seek(bool up)
+ {
+ 	return rda5807m_seek(&dev, up);
+@@ -123,7 +129,7 @@ static bool hal_status(bcast_status_t *st)
+ 	st->ps = dev.rds.ps_mask == 15 ? dev.rds.ps : NULL;
+ 	st->text = dev.rds.text;
+ 	st->rds = &dev.rds.info;
+-	if (s.done) {
++	if (s.done && dev.peek == 0) {
+ 		last_khz = s.khz;	// a seek ends on a new frequency; power-up comes back to it
+ 	}
+ 	return true;
+@@ -146,6 +152,7 @@ const hal_bcast_t rda5807m_hal = {
+ 	.grid_khz = RDA5807M_GRID_KHZ,
+ 	.power = hal_power,
+ 	.tune = hal_tune,
++	.peek = hal_peek,
+ 	.seek = hal_seek,
+ 	.volume = hal_volume,
+ 	.status = hal_status,
+diff --git a/hal/hal_bcast.h b/hal/hal_bcast.h
+index 7028dc06..fa093e52 100644
+--- a/hal/hal_bcast.h
++++ b/hal/hal_bcast.h
+@@ -19,6 +19,10 @@
+ // flag on every chip. Zero until it is heard
+ #define BCAST_PTY_ALARM		31u	// the program type of an emergency message
+ #define BCAST_EON_FREQS		4u
++#define BCAST_AF_MAX		25u	// alternative frequencies kept, all that a station can list (method A)
++// AF codes 1..204 are 87.6..107.9 MHz, the rest counts and fillers
++#define BCAST_AF_CODES		204u
++static inline uint32_t bcast_af_khz(uint8_t code) { return 87500u + 100u * code; }
+ typedef struct {
+ 	uint8_t pty;		// program type 0..31
+ 	bool tp, ta;		// this network carries traffic news / traffic news on this station now (only with tp)
+@@ -28,6 +32,9 @@ typedef struct {
+ 	uint16_t on_pi;
+ 	uint8_t on_count;
+ 	uint32_t on_khz[BCAST_EON_FREQS];
++	char on_ps[9];		// its name, "" until all of it was heard
++	uint8_t af_count;	// where else this program is sent, as AF codes
++	uint8_t af[BCAST_AF_MAX];
+ } bcast_rds_t;
+ 
+ typedef struct {
+@@ -49,6 +56,9 @@ typedef struct {
+ 	bool (*power)(bool on);
+ 	// Start tuning to khz (on the grid, in range). False: out of range or the chip didn't answer
+ 	bool (*tune)(uint32_t khz);
++	// Optional: a look at another frequency for its signal strength, muted, and back (0). What RDS said of the station
++	// stays; status() gives the frequency and the strength there meanwhile. A tune ends it
++	bool (*peek)(uint32_t khz);
+ 	// Start a seek up or down from the current frequency; it stops at a station or after one round of the band
+ 	bool (*seek)(bool up);
+ 	// Receiver volume 0..BCAST_VOLUME_MAX
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+index 049947a6..a548aad1 100644
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -46,7 +46,8 @@ static struct {
+ 	uint32_t khz, sig_khz;
+ 	uint32_t settle_ms, tuned_ms;
+ 	uint8_t rssi, volume;
+-	int power_calls, tune_calls;
++	int power_calls, tune_calls, peeks;
++	uint32_t peek_home;
+ 	uint16_t pi;		// of the station on rds_khz
+ 	uint32_t rds_khz;
+ 	bcast_rds_t rds;
+@@ -72,6 +73,18 @@ static bool b_tune(uint32_t khz)
+ 	bc.tuned_ms = now;
+ 	return bc.on;
+ }
++static bool b_peek(uint32_t khz)
++{
++	if (khz != 0 && bc.peek_home == 0) {
++		bc.peek_home = bc.khz;
++	} else if (khz == 0) {
++		khz = bc.peek_home;
++		bc.peek_home = 0;
++	}
++	bc.peeks++;
++	bc.khz = khz;
++	return true;
++}
+ static bool b_seek(bool up) { (void)up; return false; }
+ static void b_volume(uint8_t level) { bc.volume = level; }
+ static bool b_status(bcast_status_t *st)
+@@ -83,7 +96,7 @@ static bool b_status(bcast_status_t *st)
+ 	st->khz = bc.khz;
+ 	st->tuning = now - bc.tuned_ms < bc.settle_ms;
+ 	st->rssi = bc.sig_khz != 0 && bc.sig_khz == bc.khz ? bc.rssi : 5;
+-	if (bc.rds_khz != 0 && bc.rds_khz == bc.khz) {
++	if (bc.rds_khz != 0 && (bc.rds_khz == bc.khz || bc.rds_khz == bc.peek_home)) {
+ 		st->pi = bc.pi;
+ 		st->ps = bc.ps;
+ 		st->rds = &bc.rds;
+@@ -92,7 +105,7 @@ static bool b_status(bcast_status_t *st)
+ }
+ static void b_audio(bool on) { bc.audio = on; }
+ static const hal_bcast_t fake_bcast = {
+-	.lo_khz = 65000, .hi_khz = 108000, .grid_khz = 50, .power = b_power, .tune = b_tune, .seek = b_seek,
++	.lo_khz = 65000, .hi_khz = 108000, .grid_khz = 50, .power = b_power, .tune = b_tune, .peek = b_peek, .seek = b_seek,
+ 	.volume = b_volume, .status = b_status, .audio = b_audio,
+ };
+ 
+@@ -980,6 +993,39 @@ static void test_bcast_rds(void)
+ 	bc.rds_khz = 0;
+ 	run(50);
+ 	CHECK(sm.view.ch.rx_hz == 98100000 && bc.khz == 98100 && bc.audio && sm.rds.khz == 0);
++	// AF: a weak station is followed to its other frequency, the one tuned stays the user's. Off by default
++	CHECK(!sm.set.rds_af && sm.set.rds_pty == RADIO_PTY_RDS);
++	start();
++	s.rds_alerts = RADIO_RDS_NOTIFY;
++	s.rds_af = true;
++	s.rds_pty = RADIO_PTY_RBDS;
++	radio_sm_set_settings(&sm, &s, now);
++	settings_read(&st);
++	CHECK(st.rs_bcast_step == ((RADIO_BCAST_STEP_200_ODD + 1u) | (RADIO_RDS_NOTIFY + 1u) << 2 | 0x20u | RADIO_PTY_RBDS << 6));
++	rds_station(98000, 0xE211, "ONE", false);
++	bc.rds.af_count = 1;
++	bc.rds.af[0] = 168;
++	bc.sig_khz = 104300;
++	bc.rssi = 60;
++	req(RREQ_VFO_SET, 98000000);
++	run(1000);
++	int16_t level = sm.view.rssi_dbm;
++	CHECK(bc.khz == 98000 && sm.view.rds_pty_names == RADIO_PTY_RBDS);
++	for (int i = 0; i < 60 && bc.peeks < 2; i++) {
++		run(50);
++		CHECK(sm.view.rssi_dbm == level && !strcmp(sm.view.rds_ps, "ONE"));	// the look doesn't show
++	}
++	for (int i = 0; i < 100 && bc.khz != 104300; i++)
++		run(25);
++	CHECK(bc.khz == 104300 && bc.peek_home == 0);
++	rds_station(104300, 0xE211, "ONE", false);
++	run(200);
++	CHECK(sm.view.rds_af_khz == 104300 && sm.view.ch.rx_hz == 98000000 && bc.audio && sm.view.bcast_khz == 104300);
++	req(RREQ_VFO_STEP, 1);
++	run(50);
++	CHECK(sm.view.rds_af_khz == 0 && bc.khz == 104500 && sm.view.ch.rx_hz == 104500000);	// on from what Home shows
++	s.rds_af = false;
++	s.rds_pty = RADIO_PTY_RDS;
+ 	// Off the broadcast band it is all gone
+ 	req(RREQ_VFO_SET, 146520000);
+ 	run(50);
+diff --git a/tests/host/radioRdsTest.c b/tests/host/radioRdsTest.c
+index 1693387d..4e35d60a 100644
+--- a/tests/host/radioRdsTest.c
++++ b/tests/host/radioRdsTest.c
+@@ -87,6 +87,14 @@ static void test_other(void)
+ 	CHECK(step(60000) == 0 && r.khz != 0);
+ 	tuned(0xE212, false);
+ 	CHECK(step(25) == 98000 && r.khz == 0 && r.alert == RDS_ALERT_NONE);
++	// The notice with one regional variant, the station with another (RNE Radio 5 is E211 and E711)
++	start(RADIO_RDS_SWITCH);
++	other();
++	step(25);
++	tuned(0xE712, true);
++	CHECK(step(1500) == 0 && r.heard);
++	tuned(0xE712, false);
++	CHECK(step(25) == 98000);
+ 	// Our station may still announce it for a moment: not again at once, again when it is a new one
+ 	tuned(0xE211, false);
+ 	other();
+@@ -172,8 +180,158 @@ static void test_failures(void)
+ 	CHECK(step(25) == 0 && r.khz == 0);
+ }
+ 
++// The receiver as the radio core drives it: where it is, and the levels on each frequency
++static struct { uint32_t khz; double level; uint32_t lv_khz[4]; uint8_t lv[4]; uint16_t pi_at[4]; int looks, tunes; } rx;
++static void af_start(void)
++{
++	start(RADIO_RDS_SWITCH);
++	memset(&rx, 0, sizeof rx);
++	rx.khz = 98000;
++	rx.level = 60;
++	in.af = true;
++	d.tp = true;
++	d.af_count = 3;
++	d.af[0] = 168;	// 104.3
++	d.af[1] = 110;	// 98.5
++	d.af[2] = 135;	// 101.0
++	rx.lv_khz[0] = 98000;  rx.lv[0] = 60; rx.pi_at[0] = 0xE211;
++	rx.lv_khz[1] = 104300; rx.lv[1] = 45; rx.pi_at[1] = 0xE211;
++	rx.lv_khz[2] = 98500;  rx.lv[2] = 70; rx.pi_at[2] = 0x1234;	// the strongest is another station
++	rx.lv_khz[3] = 101000; rx.lv[3] = 22; rx.pi_at[3] = 0;
++}
++static void af_run(uint32_t ms)
++{
++	for (uint32_t t = 0; t < ms; t += 25) {
++		in.khz = rx.khz;
++		double real = 20;
++		uint16_t pi = 0;
++		for (int i = 0; i < 4; i++) {
++			if (rx.lv_khz[i] == rx.khz) {
++				real = rx.lv[i];
++				pi = rx.pi_at[i];
++			}
++		}
++		rx.level += (real - rx.level) * 0.18;	// the chip's level climbs after a tune
++		in.level = (uint8_t)(rx.level + 0.5);
++		if (!radio_rds_looking(&r))
++			in.pi = pi;
++		uint32_t khz = step(25);
++		if (khz != 0 || r.look_khz != 0 || r.look_back)
++			rx.level = 4;
++		if (khz != 0) {
++			rx.khz = khz;
++			rx.tunes++;
++			in.pi = 0;
++		} else if (r.look_khz != 0) {
++			rx.khz = r.look_khz;
++			rx.looks++;
++		} else if (r.look_back) {
++			rx.khz = radio_rds_khz(&r, in.home_khz);
++		}
++		r.look_khz = 0;
++		r.look_back = false;
++		CHECK(rx.khz == radio_rds_khz(&r, in.home_khz));
++	}
++}
++
++static void test_af(void)
++{
++	// A good signal: nothing is looked at
++	af_start();
++	af_run(30000);
++	CHECK(rx.looks == 0 && rx.tunes == 0);
++	// Weak for a moment only
++	rx.lv[0] = 30;
++	af_run(2000);
++	rx.lv[0] = 60;
++	af_run(10000);
++	CHECK(rx.looks == 0);
++	// Weak: the round looks at the three, tries the strongest, whose PI is another's, then the right one, and stays
++	rx.lv[0] = 30;
++	af_run(12000);
++	CHECK(rx.looks == 3 && rx.tunes == 2 && rx.khz == 104300 && r.af_khz == 104300 && !radio_rds_quiet(&r));
++	CHECK(radio_rds_khz(&r, 98000) == 104300);
++	// A visit to another network's traffic news comes back to where AF is, not to the frequency tuned
++	d.on_pi = 0xE212;
++	d.on_count = 1;
++	d.on_khz[0] = 101000;
++	rx.pi_at[3] = 0xE212;
++	rx.lv[3] = 60;
++	bcast_rds_t here = d;
++	af_run(50);
++	CHECK(r.khz == 101000 && rx.khz == 101000);
++	tuned(0xE212, true);
++	af_run(1000);
++	CHECK(r.heard);
++	d.ta = false;
++	af_run(50);
++	CHECK(rx.khz == 104300 && r.khz == 0 && r.af_khz == 104300);
++	d = here;
++	d.on_pi = 0;
++	// It gets weak there too, and the user's own is good again: home, which isn't AF any more
++	rx.lv[1] = 25;
++	rx.lv[0] = 60;
++	af_run(60000);
++	CHECK(rx.khz == 98000 && r.af_khz == 0);
++
++	// Nothing better: it stays, and looks again only after a while
++	af_start();
++	rx.lv[0] = 35;
++	rx.lv[1] = 38;
++	rx.lv[2] = 40;
++	af_run(8000);
++	CHECK(rx.looks == 3 && rx.tunes == 0 && rx.khz == 98000);
++	af_run(10000);
++	CHECK(rx.looks == 3);
++	af_run(RADIO_AF_AGAIN_MS);
++	CHECK(rx.looks == 6 && rx.tunes == 0);
++	// Neither of the two tried is ours: back, with ours heard again
++	af_start();
++	rx.lv[0] = 30;
++	rx.pi_at[1] = 0x4321;
++	af_run(15000);
++	CHECK(rx.tunes == 3 && rx.khz == 98000 && r.af_khz == 0 && !radio_rds_quiet(&r));
++
++	// Off, during a scan, or without a list: never. Its notices go on working
++	af_start();
++	rx.lv[0] = 30;
++	in.af = false;
++	af_run(20000);
++	in.af = true;
++	in.may_switch = false;
++	af_run(20000);
++	in.may_switch = true;
++	d.af_count = 0;
++	af_run(20000);
++	CHECK(rx.looks == 0 && rx.tunes == 0);
++	// Not while traffic news or an alarm is on
++	af_start();
++	rx.lv[0] = 30;
++	d.ta = true;
++	af_run(20000);
++	CHECK(rx.looks == 0 && r.alert == RDS_ALERT_TRAFFIC);
++	// The receiver doesn't settle on the way: it isn't left somewhere else
++	af_start();
++	rx.lv[0] = 30;
++	af_run(3500);
++	CHECK(r.af_phase == RADIO_AF_LOOK || r.af_phase == RADIO_AF_BACK || r.af_phase == RADIO_AF_GAP);
++	uint32_t back = 0;
++	for (int i = 0; i < 200; i++) {
++		in.khz = 0;
++		uint32_t k = step(25);
++		back = k != 0 ? k : back;
++		r.look_khz = 0;
++		r.look_back = false;
++	}
++	CHECK((back == 98000 || r.af_phase == RADIO_AF_OFF || r.af_phase == RADIO_AF_TRY) && !radio_rds_looking(&r));
++	// The user tunes: all forgotten
++	radio_rds_reset(&r);
++	CHECK(r.af_khz == 0 && r.af_phase == RADIO_AF_OFF && radio_rds_khz(&r, 99900) == 99900);
++}
++
+ int main(void)
+ {
++	test_af();
+ 	test_here();
+ 	test_other();
+ 	test_failures();
+diff --git a/tests/host/rda5807mTest.c b/tests/host/rda5807mTest.c
+index e622ebed..51f86304 100644
+--- a/tests/host/rda5807mTest.c
++++ b/tests/host/rda5807mTest.c
+@@ -571,7 +571,7 @@ static void station(rda5807m_t *d, uint16_t pi)
+ {
+ 	rda5807m_status_t st;
+ 	chip.reg[12] = pi;
+-	for (uint16_t i = 0; i < RDA5807M_PI_SURE; i++) {
++	for (uint16_t i = 0; i < (d->rds.pi != 0 ? RDA5807M_PI_OTHER : RDA5807M_PI_SURE); i++) {
+ 		chip.reg[13] = (uint16_t)(0x8000 | i);
+ 		CHECK(rda5807m_status(d, &st));
+ 	}
+@@ -636,6 +636,12 @@ static void test_rds(void)
+ 	CHECK(rda5807m_status(&d, &st) && d.rds.pi == 0x1234 && d.rds.new_count == 0);
+ 	chip.reg[11] = 0;
+ 	CHECK(rda5807m_status(&d, &st) && d.rds.pi == 0x1234 && d.rds.ps_mask == 15);	// once: a damaged group
++	// A few times in a row: the chip locked on wrongly, and what is known stays
++	chip.reg[12] = 0xF16F;
++	for (uint16_t i = 0; i < RDA5807M_PI_SURE + 4u; i++) {
++		chip.reg[13] = (uint16_t)(0x8000 | i);
++		CHECK(rda5807m_status(&d, &st) && d.rds.pi == 0x1234 && d.rds.ps_mask == 15);
++	}
+ 	station(&d, 0x4321);
+ 	CHECK(d.rds.pi == 0x4321 && !d.rds.ps_mask);
+ 	CHECK(rda5807m_tune(&d, 99900) && !d.rds.pi && !d.rds.text[0]);
+@@ -704,6 +710,8 @@ static void test_rds_announcements(void)
+ 
+ 	// TMC in 3A
+ 	CHECK(!r.tmc);
++	r = group(&d, 0x341F | 10u << 5, 0x4040, 0xCD46);	// announced, without data: RNE, December 2026
++	CHECK(!r.tmc);
+ 	r = group(&d, 0x3410 | 10u << 5, 0, 0xCD46);
+ 	CHECK(r.tmc && !r.eon);
+ 
+@@ -768,9 +776,164 @@ static void test_rds_announcements(void)
+ 	CHECK(rda5807m_tune(&d, 99900) && d.rds.info.on_pi == 0 && !d.rds.info.eon);
+ }
+ 
++// Alternative frequencies (group 0A), another network's name (14A 0 to 3), and a look at another frequency
++static void test_rds_af(void)
++{
++	rda5807m_t d;
++	rda5807m_status_t st;
++	chip_reset();
++	chip.st_khz[0] = 98000;
++	chip.st_khz[1] = 104300;
++	rda5807m_attach(&d, &reg_bus, &cfg);
++	CHECK(rda5807m_power(&d, true, 98000));
++	poll_done(&d, &st);
++	CHECK(rda5807m_tune(&d, 98000) && rda5807m_mute(&d, false));
++	poll_done(&d, &st);
++	chip.reg[10] = RDA5807M_RDS_READY;
++	station(&d, 0xE211);
++	// 226: two follow. 104.3 (168) and 98.5 (110), each believed at its second time; ours (105) isn't one
++	bcast_rds_t r = group(&d, 0x0400, 226u << 8 | 168u, 0x4142);
++	r = group(&d, 0x0401, 110u << 8 | 105u, 0x4344);
++	CHECK(r.af_count == 0);
++	r = group(&d, 0x0402, 226u << 8 | 168u, 0x4546);
++	CHECK(r.af_count == 1 && r.af[0] == 168);
++	r = group(&d, 0x0403, 110u << 8 | 105u, 0x4748);
++	CHECK(r.af_count == 2 && r.af[1] == 110);
++	// A damaged one, a filler, and long wave (250 and what follows) add nothing; nor does 0B, whose block 3 is the PI
++	group(&d, 0x0400, 33u << 8 | 205u, 0x4142);
++	for (uint16_t i = 0; i < 4; i++) {
++		group(&d, (uint16_t)(0x0400 | i), 250u << 8 | 9u, (uint16_t)(0x4142 + 0x202u * i));
++		r = group(&d, (uint16_t)(0x0C00 | i), 0x6364, (uint16_t)(0x4142 + 0x202u * i));
++	}
++	CHECK(r.af_count == 2);
++	// Never more than it holds
++	for (uint16_t i = 0; i < 80; i++)
++		r = group(&d, (uint16_t)(0x0400 | i % 4u), (uint16_t)((1u + i / 2u) << 8 | (101u + i / 2u)), 0x4142);
++	CHECK(r.af_count == BCAST_AF_MAX);
++
++	// The other network's name, with its traffic news
++	static const char ps[] = "RADIO 3 ";
++	for (uint16_t i = 0; i < 4; i++)
++		group(&d, (uint16_t)(0xE410 | i), (uint16_t)((uint8_t)ps[2 * i] << 8 | (uint8_t)ps[2 * i + 1]), 0xE212);
++	group(&d, 0xE414, 225u << 8 | 110u, 0xE212);
++	group(&d, 0xEC18, 0xE211, 0xE212);
++	group(&d, 0x0403, 0, 0x4748);
++	r = group(&d, 0xEC18, 0xE211, 0xE212);
++	CHECK(r.on_pi == 0xE212 && !strcmp(r.on_ps, "RADIO 3 "));
++
++	// A look: muted, the strength there, nothing lost here; back on ours the sound returns
++	CHECK(chip.reg[2] & RDA5807M_DMUTE);
++	CHECK(rda5807m_peek(&d, 104300) && !(chip.reg[2] & RDA5807M_DMUTE));
++	chip.reg[12] = 0x7777;
++	poll_done(&d, &st);
++	CHECK(st.khz == 104300 && d.rds.pi == 0xE211 && d.rds.ps_mask == 15);
++	CHECK(rda5807m_peek(&d, 101000));	// and on to another
++	poll_done(&d, &st);
++	CHECK(st.khz == 101000);
++	CHECK(rda5807m_peek(&d, 0));
++	poll_done(&d, &st);
++	CHECK(rda5807m_status(&d, &st) && st.khz == 98000 && (chip.reg[2] & RDA5807M_DMUTE));
++	CHECK(d.rds.pi == 0xE211 && d.rds.info.af_count == BCAST_AF_MAX);
++	CHECK(!rda5807m_peek(&d, 0) && !rda5807m_peek(&d, 50000));
++	// A tune during a look ends it, with sound
++	CHECK(rda5807m_peek(&d, 104300) && rda5807m_tune(&d, 99900) && (chip.reg[2] & RDA5807M_DMUTE) && d.peek == 0);
++}
++
++static void text_part(rda5807m_t *d, unsigned ab, unsigned part, const char *p)
++{
++	group(d, (uint16_t)(0x2000 | ab << 4 | part), (uint16_t)((uint8_t)p[0] << 8 | (uint8_t)p[1]),
++	      (uint16_t)((uint8_t)p[2] << 8 | (uint8_t)p[3]));
++}
++
++// A station that sends two texts in turn: the one shown stays until the other is whole
++static void test_rds_texts(void)
++{
++	rda5807m_t d;
++	rda5807m_status_t st;
++	chip_reset();
++	rda5807m_attach(&d, &reg_bus, &cfg);
++	CHECK(rda5807m_power(&d, true, 99000) && rda5807m_tune(&d, 99000));
++	poll_done(&d, &st);
++	chip.reg[10] = RDA5807M_RDS_READY;
++	station(&d, 0xE213);
++	// The first one shows as it comes, only without gaps
++	text_part(&d, 0, 1, "ING ");
++	CHECK(!strcmp(d.rds.text, ""));
++	text_part(&d, 0, 0, "MORN");
++	CHECK(!strcmp(d.rds.text, "MORNING"));
++	text_part(&d, 0, 2, "NEWS");
++	text_part(&d, 0, 3, "  \r ");
++	CHECK(!strcmp(d.rds.text, "MORNING NEWS"));
++	// The next: nothing of it until its end is there, in any order
++	text_part(&d, 1, 0, "LATE");
++	text_part(&d, 1, 1, " JAZ");
++	text_part(&d, 1, 0, "LATE");
++	CHECK(!strcmp(d.rds.text, "MORNING NEWS"));
++	text_part(&d, 1, 2, "Z\r  ");
++	CHECK(!strcmp(d.rds.text, "LATE JAZZ"));
++	// One that never gets whole before the next: what is shown isn't the station's any more
++	text_part(&d, 0, 0, "LOST");
++	text_part(&d, 0, 2, "PART");
++	text_part(&d, 0, 2, "PART");
++	CHECK(!strcmp(d.rds.text, "LATE JAZZ"));
++	text_part(&d, 1, 0, "ROCK");
++	text_part(&d, 1, 1, "\r   ");
++	text_part(&d, 1, 0, "ROCK");
++	CHECK(!strcmp(d.rds.text, "ROCK"));
++}
++
++// Five seconds of a real station as the chip gave them: RNE Radio 3 in Madrid, 99.0 MHz, 2026-12-17
++static void test_rds_real(void)
++{
++	static const uint16_t air[][4] = {
++		{ 0xE213, 0xE55D, 0x1800, 0xE211 }, { 0xE213, 0x054F, 0x63CD, 0x3320 }, { 0xE213, 0x254D, 0x2020, 0x2020 },
++		{ 0xE213, 0x5542, 0x6520, 0x7465 }, { 0xE213, 0x355F, 0x4040, 0xCD46 }, { 0xE213, 0x0548, 0xEA73, 0x5261 },
++		{ 0xE213, 0x6541, 0x1234, 0x5678 }, { 0xE213, 0x1540, 0x00E2, 0x0000 }, { 0xE213, 0xE555, 0x739C, 0xE711 },
++		{ 0xE213, 0x0549, 0x46A7, 0x6469 }, { 0xE213, 0x254E, 0x2020, 0x2020 }, { 0xE213, 0x5543, 0x7874, 0x6F2C },
++		{ 0xE213, 0x355F, 0x0466, 0xCD46 }, { 0xE213, 0x054A, 0x443B, 0x6F20 }, { 0xE213, 0x1540, 0x00E2, 0x0000 },
++		{ 0xE213, 0xE55D, 0x1800, 0xE711 }, { 0xE213, 0x054F, 0x9671, 0x3320 }, { 0xE213, 0x254F, 0x2020, 0x2020 },
++		{ 0xE213, 0x5544, 0x2065, 0x6E20 }, { 0xE213, 0x355F, 0x4040, 0xCD46 }, { 0xE213, 0x0548, 0x7947, 0x5261 },
++		{ 0xE213, 0x6541, 0x1234, 0x5678 }, { 0xE213, 0x1540, 0x00E2, 0x0000 }, { 0xE213, 0xE555, 0x739C, 0xE211 },
++		{ 0xE213, 0x0549, 0x63CD, 0x6469 }, { 0xE213, 0x2540, 0x5475, 0x7262 }, { 0xE213, 0x5545, 0x656C, 0x2063 },
++		{ 0xE213, 0x355F, 0x0466, 0xCD46 }, { 0xE213, 0x054A, 0xEA73, 0x6F20 }, { 0xE213, 0x6541, 0x1234, 0x5678 },
++		{ 0xE213, 0x1540, 0x00E2, 0x0000 }, { 0xE213, 0xE55D, 0x1800, 0xE211 }, { 0xE213, 0x054F, 0x46A7, 0x3320 },
++		{ 0xE213, 0x2541, 0x6F20, 0x3320 }, { 0xE213, 0x5546, 0x616E, 0x616C }, { 0xE213, 0x355F, 0x4040, 0xCD46 },
++		{ 0xE213, 0x0548, 0x443B, 0x5261 }, { 0xE213, 0x1540, 0x00E2, 0x0000 }, { 0xE213, 0xE555, 0x739C, 0xE711 },
++		{ 0xE213, 0x0549, 0x9671, 0x6469 }, { 0xE213, 0x2542, 0x284A, 0x756C }, { 0xE213, 0x5547, 0x2054, 0x4443 },
++		{ 0xE213, 0x355F, 0x0466, 0xCD46 }, { 0xE213, 0x054A, 0x7947, 0x6F20 }, { 0xE213, 0x6540, 0x1234, 0x5678 },
++		{ 0xE213, 0x1540, 0x00E2, 0x0000 }, { 0xE213, 0xE55D, 0x1800, 0xE711 }, { 0xE213, 0x054F, 0x63CD, 0x3320 },
++		{ 0xE213, 0x2543, 0x696F, 0x2052 }, { 0xE213, 0x5548, 0x2028, 0x5244 }, { 0xE213, 0x355F, 0x4040, 0xCD46 },
++		{ 0xE213, 0x0548, 0xEA73, 0x5261 }, { 0xE213, 0x6541, 0x1234, 0x5678 }, { 0xE213, 0x1540, 0x00E2, 0x0000 },
++		{ 0xE213, 0xE555, 0x739C, 0xE211 }, { 0xE213, 0x0549, 0x46A7, 0x6469 }, { 0xE213, 0x2544, 0x8664, 0x656E },
++		{ 0xE213, 0x5549, 0x5329, 0x2E20 }, { 0xE213, 0x355F, 0x0466, 0xCD46 }, { 0xE213, 0x054A, 0x443B, 0x6F20 },
++	};
++	static const uint8_t af[] = { 59, 68, 70, 71, 99, 113, 121, 150, 167 };	// 93.4 ... 104.2
++	rda5807m_t d;
++	rda5807m_status_t st;
++	chip_reset();
++	rda5807m_attach(&d, &reg_bus, &cfg);
++	CHECK(rda5807m_power(&d, true, 99000) && rda5807m_tune(&d, 99000));
++	poll_done(&d, &st);
++	chip.reg[10] = RDA5807M_RDS_READY;
++	for (int round = 0; round < 2; round++)
++		for (unsigned i = 0; i < sizeof air / sizeof air[0]; i++) {
++			memcpy(&chip.reg[12], air[i], sizeof air[i]);
++			CHECK(rda5807m_status(&d, &st));
++		}
++	const bcast_rds_t *r = &d.rds.info;
++	CHECK(d.rds.pi == 0xE213 && !strcmp(d.rds.ps, "Radio 3 ") && r->pty == 10 && r->tp && !r->ta);
++	CHECK(r->eon && !r->tmc && r->on_pi == 0);	// its TMC is announced without data
++	CHECK(r->af_count == sizeof af);
++	for (unsigned i = 0; i < sizeof af; i++)
++		CHECK(memchr(r->af, af[i], r->af_count) != NULL);
++}
++
+ int main(void)
+ {
+ 	test_rds();
++	test_rds_real();
++	test_rds_texts();
++	test_rds_af();
+ 	test_rds_announcements();
+ 	test_helpers();
+ 	test_power_and_tune();
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index a786b797..27dcf8df 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -4191,7 +4191,12 @@ static bool run_token(char *t, char *err, size_t len)
+ 	if (strcmp(t, "rds") == 0 && arg != NULL && sscanf(arg, "%u,%u", &rds_alert, &rds_khz) == 2) {
+ 		view.rds_pi = 0xE211;
+ 		strcpy(view.rds_ps, "RADIO 5");
+-		strcpy(view.rds_text, "Emisora A \xF1 \xE9 tono de 400 Hz");
++		strcpy(view.rds_text, "Turbo 3 (Julio R\xF3" "denas). M\xFAsica y entrevistas");
++		view.rds_pty = 10;
++		view.rds_af_khz = rds_alert == 9 ? rds_khz : 0;
++		strcpy(view.rds_alert_ps, rds_alert == RDS_ALERT_OTHER ? "RADIO 3" : "");
++		if (rds_alert == 9)	// not an alert: AF
++			rds_alert = rds_khz = 0;
+ 		view.rds_tp = view.rds_eon = true;
+ 		view.rds_alert = (uint8_t)rds_alert;
+ 		view.rds_alert_khz = rds_khz;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index ced6f9b5..e14f4dfa 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -526,14 +526,15 @@ static const flow_t flows[] = {
+ 	{ "Broadcast FM tunes with RX past bands on", "bcast " TOOLS_LAST_EXISTING " ok showhome ok 4 up ok", "0 8 8 1 ok",
+ 	  "screen=home freq=88100000 mode=fm shows=Broadcast_FM", 5, false },
+ #if CONFIG_KEY_ASSIGN && CONFIG_BCAST_FM && CONFIG_VFO_FM
+-	{ "RDS: what the station offers", BCAST_881, "rds:0,0", "shows=PI_E211 shows=TP", 0, false },
++	{ "RDS: what the station offers", BCAST_881, "rds:0,0", "shows=RADIO_5 hides=Receiving hides=No_activity", 0, false },
+ 	{ "RDS: traffic news here", BCAST_881, "rds:1,0", "shows=Traffic_RADIO_5", 0, false },
+-	{ "RDS: traffic news elsewhere", BCAST_881, "rds:2,104300", "shows=Traffic_104.3", 0, false },
++	{ "RDS: traffic news elsewhere", BCAST_881, "rds:2,104300", "shows=Traffic_RADIO_3_104.3", 0, false },
+ 	{ "RDS: an alarm", BCAST_881, "rds:3,0", "shows=ALARM_RADIO_5", 0, false },
+-	{ "RDS: Back leaves the other station", BCAST_881 " rds:1,104300", "back", "screen=home shows=PI_E211 hides=Traffic", 1, false },
++	{ "RDS: Back leaves the other station", BCAST_881 " rds:1,104300", "back", "screen=home shows=RADIO_5 hides=Traffic", 1, false },
+ 	{ "RDS: the screen lights for a notice", BCAST_881 " rds:0,0 expect:wake=*", "expect:wake=0 rds:1,0 expect:wake=1 expect:wake=0 rds:3,0", "wake=1", 0, false },
+-	{ "RDS: the setting", "bcast ok 7 3 up", "", "shows=RDS_alerts", 0, false },
+-	{ "RDS: the setting needs a receiver", "ok 7 3 up", "", "hides=RDS_alerts", 0, false },
++	{ "RDS: where AF follows the station", BCAST_881, "rds:9,104300", "shows=RADIO_5 shows=104.300 shows=AF hides=88.100 freq=88100000", 0, false },
++	{ "RDS: the settings", "bcast ok 7 3 up", "", "shows=Program_type shows=Follow_station", 0, false },
++	{ "RDS: the setting needs a receiver", "ok 7 3 up", "", "hides=Program_type", 0, false },
+ 	{ "Broadcast FM key tunes the receiver", "bcast", "bcastkey", "vfo=1 freq=88100000 shows=Broadcast_FM", 1, false },
+ 	{ "Broadcast FM key returns to memory", "bcast bcastkey up", "long:bcastkey", "vfo=0 mode=dmr", 1, false },
+ 	{ "Broadcast FM hold remembers the station", "bcast bcastkey up bcastkey", "long:bcastkey", "freq=88300000", 1, false },

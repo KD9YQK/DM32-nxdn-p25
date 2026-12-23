@@ -313,6 +313,7 @@ pierde, por ahora:
 | Cuatro claves AES en EEPROM (`0x7C00`) y la clave por canal en el byte `0x32` | Las claves van en el llavero del codeplug (CPS web, pestaña Radio). **Vuelve a cargar tus claves** después de actualizar y revisa los canales que tenían AES |
 | P25 fase 2 (TDMA) | [Compilación experimental para canales P25T](docs/p25-phase2.md). Incluye TX a baja potencia con la calibración de fábrica del DM‑32UV RF‑B. |
 | RX de datos (fase 2) | [ACARS, VDL2 beta y POCSAG](docs/data-rx.md) en Herramientas → RX de datos. Solo recepción. Pruebas de señal simulada, pendientes de validación en radio. |
+| Barcos (AIS) | [Barcos oídos](docs/ais.md) en 161,975 y 162,025 MHz, con distancia y rumbo, en Herramientas → AIS. Solo recepción, en la compilación normal. Probado en un DM-32UV con señal de prueba en carga; falta probarlo con barcos reales. |
 | AES-256 en DMR por canal (byte `0x32`) | Selección por canal en el editor y en la radio. **Predeterminado de la radio** usa el ajuste general de privacidad |
 | Tema «Rosa», mensajes DMR de texto libre | El tema Rosa volvió como capa Kawaii (`CONFIG_UI_KAWAII`, `7c972f0`): tema rosa claro en toda la UI y foto de arranque. Los mensajes DMR de texto libre de la serie vieja siguen fuera; lo que trae esta base es DMR SMS/TMS de RadioFoundry |
 

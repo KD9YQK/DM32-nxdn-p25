@@ -72,6 +72,14 @@ jobs:
       - name: Build firmware
         run: python3 tools/build_current.py --jobs 4
 
+      - name: Check linked C-SKY division routines and integer coordinate conversion
+        run: |
+          set -eu
+          elf=$(find build/current/build -name 'rfoundry_dm32*.elf' -print -quit)
+          test -n "$elf"
+          python3 build/current/tests/host/div64Sim.py "$elf" --cross "$GITHUB_WORKSPACE/toolchain/bin/csky-elf-"
+          make -C build/current/tests/host run-utm
+
       - name: Build and package experimental P25 Phase 2
         run: |
           TREE=build/p25-phase2
