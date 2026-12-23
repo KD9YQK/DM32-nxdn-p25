@@ -1,0 +1,21 @@
+--- a/core/dmr/trunk/t3_ms.c
++++ b/core/dmr/trunk/t3_ms.c
+@@ -277,7 +277,7 @@
+ 	memset(ms, 0, sizeof(*ms));
+ 	ms->cfg = cfg;
+ 	ms->auth = cfg->auth;
+-	ms->reg = T3_REG_UNKNOWN;
++	ms->reg = (cfg->opts & T3_OPT_CAPPLUS) ? T3_REG_NOT_NEEDED : T3_REG_UNKNOWN;
+ 	ms->rnd = cfg->seed != 0 ? cfg->seed : (cfg->own_id ^ (now * 2654435761u)) | 1u;
+ 	t3_learn_clear(&ms->learned);
+ 	enter_hunt(ms, now, false);
+--- a/tests/host/t3MsTest.c
++++ b/tests/host/t3MsTest.c
+@@ -940,6 +940,7 @@
+ 	idle[1] = 0x10;
+ 	cp_block(&m, 100, idle, CC);
+ 	CHECK(m.state == T3_CAMPED && m.cap.idle, "Cap+ idle");
++	CHECK(m.reg == T3_REG_NOT_NEEDED, "Cap+ does not register on the rest channel");
+ 	CHECK(!t3_ms_request(&m, 110, 42, true, false), "Cap+ receive only");
+ 	cp_block(&m, 120, moved, CC);
+ 	CHECK(t3_ms_poll(&m, 120, &a) && a.chan.lcn == 2 && !a.payload, "Cap+ rest moved");
