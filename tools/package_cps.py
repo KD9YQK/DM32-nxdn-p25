@@ -89,6 +89,10 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
                         str(tree / "tests/channel-tabs.test.mjs")], check=True)
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")
+        git("apply", str(ASSETS / "privacy-session.patch"))
+        shutil.copyfile(ASSETS / "privacy-session.js", tree / "static/js/editor/privacy-session.js")
+        shutil.copyfile(ASSETS / "privacy-session.test.mjs", tree / "tests/privacy-session.test.mjs")
+        subprocess.run(["node", "--test", str(tree / "tests/privacy-session.test.mjs")], check=True)
         # The pinned editor predates the DM-36. Its offline catalog drives serial identification.
         catalog_file = tree / "data/radios.json"
         catalog = json.loads(catalog_file.read_text())

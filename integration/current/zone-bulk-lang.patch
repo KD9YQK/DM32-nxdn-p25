@@ -109,7 +109,7 @@ index 9fcbded..dbde1e4 100644
  msgctxt "ZONE_BULK_OPEN"
  msgid "Hold OK: bulk"
 -msgstr ""
-+msgstr "长按 OK 批量编辑"
++msgstr "长按 OK 多选"
  
  #: core/ui/ui_menus.c
  msgctxt "SHARE_ROW_ZONE_TO"

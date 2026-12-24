@@ -1,0 +1,207 @@
+diff --git a/static/js/editor/app.js b/static/js/editor/app.js
+index 0520281..caaa02a 100644
+--- a/static/js/editor/app.js
++++ b/static/js/editor/app.js
+@@ -36,6 +36,8 @@ import "./parts.js?v=5ee27a7c00";
+ import * as diag from "../diag.js?v=c16ffd9bbf";
+ import { initReporting, reportedLine } from "../report.js?v=c16ffd9bbf";
+ import { updateFor } from "../flasher/version.js?v=c16ffd9bbf";
++import { publicCodeplug, finishPrivacyWrite, missingReference } from "./privacy-session.js";
++import { decodeArea as privacyArea } from "../codeplug/kv.js";
+ 
+ // Keep common adapters for reconnect, and let the user select any vendor on first connection.
+ const CABLES = [0x0403, 0x1A86, 0x10C4, 0x067B].map((usbVendorId) => ({ usbVendorId }));
+@@ -68,9 +70,12 @@ const messages = h("div", { class: "ed-messages", "aria-live": "polite" });
+ 
+ // --- Model changes ---
+ 
+-function load(model, name, { fromRadio = false, stockAes = false, restricted = false } = {}) {
++function load(model, name, { fromRadio = false, stockAes = false, restricted = false, companion = null, restore = false } = {}) {
++	S.companion = companion;
++	S.restoreKeys = restore;
+ 	S.model = model;
+-	S.restrictedModel = restricted || isRestrictedSnapshot(model.base?.bytes);
++	S.restrictedModel = restricted || isRestrictedSnapshot(model.base?.bytes) ||
++		Boolean(companion && missingReference(model.channels, companion.bytes));
+ 	S.channelClipboard = null;
+ 	S.stockAes = stockAes;
+ 	S.areaSource = fromRadio ? S.conn : null;
+@@ -154,6 +159,7 @@ function refresh() {
+ 	}));
+ 	const conn = S.conn ? t("editor.status.connected", { radio: S.conn.radio.name }) : "";
+ 	status.textContent = [S.fileName, S.dirty ? t("editor.status.unsaved") : t("editor.status.saved"), conn].filter(Boolean).join(" · ");
++	if (S.restrictedModel) status.textContent += " · " + t("editor.privacy.hidden");
+ 	renderView(p);
+ }
+ 
+@@ -788,7 +794,7 @@ async function openPicked(name, bytes) {
+ 	try {
+ 		const f = await openFile(name, bytes);
+ 		if (f.kind === "image") {
+-			load(decode(f.image), name.replace(/\.[^.]+$/, ""));
++			load(decode(f.image), name.replace(/\.[^.]+$/, ""), { companion: /\.bin$/i.test(name) ? f.image : null });
+ 			say(t("editor.opened", { name }), "ok");
+ 		} else if (f.kind === "converted") {
+ 			// another firmware's codeplug (a stock radio's backup, say): converted, never shown as raw bytes
+@@ -860,6 +866,13 @@ function saveFile(kind) {
+ 	const errors = problems().filter((p) => p.level === "error");
+ 	if (errors.length) return say(t("editor.err.fix_first", { n: errors.length }), "bad");
+ 	const img = encode(S.model);
++	if (kind !== "tftp" && !S.model.rt950) {
++		try {
++			return saveImage(kind, publicCodeplug(img));
++		} catch {
++			return say(t("editor.protected.save_error"), "bad");
++		}
++	}
+ 	withoutSecrets(img.bytes);
+ 	saveImage(kind, img);
+ }
+@@ -1260,13 +1273,15 @@ async function planWrite() {
+ 		const file = encode(S.model);
+ 		// The visible model still has no keys after a restricted read. Do not make
+ 		// a private write image its edit baseline: the next encode would remove them.
+-		const editBase = S.restrictedModel ? file.clone() : null;
++		// A reopened .bin can also lack the radio's keys. Keep the editor
++		// snapshot separate on every write, including the second one.
++		const editBase = file.clone();
+ 		stage = "check radio";
+ 		await onLine(c);
+ 		if (c.transport.probe.version?.programming_locked === "1") throw new TransportError("programming_locked");
+ 		stage = "read before write";
+ 		await writeBaseline(c, () => withProgress(t("editor.comparing", { radio: c.radio.name }), (bar, signal) =>
+-			c.transport.read({ iddb: false, signal, progress: (n, total) => bar.set(n, total) })), S.restrictedModel);
++			c.transport.read({ iddb: false, signal, progress: (n, total) => bar.set(n, total) })), S.restrictedModel || S.restoreKeys || !!S.companion);
+ 		// the ID database goes when it was edited, or when this radio's may differ: a file or draft opened since, or
+ 		// another radio on the cable. The fast protocol then sends only its blocks that differ
+ 		const iddb = S.iddbChanged || (!!dbHeader(file.bytes) && !c.dbKnown);
+@@ -1279,6 +1294,10 @@ async function planWrite() {
+ 		// is something to keep: each plan is a pass over every block's CRC)
+ 		const problem = settingsForWrite(file.bytes, c.image.bytes, S.model, { fromRadio: S.areaSource === c, stockAes: S.stockAes });
+ 		if (problem) return say(t(`editor.stock_aes.${problem.code}`, { id: problem.id }), "bad");
++		finishPrivacyWrite(file.bytes, c.image.bytes, S.model, {
++			restricted: S.restrictedModel || !!S.companion, restore: S.restoreKeys,
++			incoming: S.restoreKeys ? privacyArea(editBase.bytes).entries : [],
++		});
+ 		if (c.transport.colorSplash) bootColorForWrite(file.bytes, c.image.bytes, S.model.base?.bytes, S.model.general, S.areaSource !== c);
+ 		const kept = keepIdentity(file, c.image);
+ 		const differs = IDENTITY.some(([a, b]) => kept.bytes.subarray(a, b).some((x, i) => x !== file.bytes[a + i]));
+@@ -1445,6 +1464,8 @@ function api() {
+ 		get model() { return S.model; },
+ 		t, h, button, notice, say, change, load, refresh, download, dialog, confirmDialog,
+ 		get fileName() { return S.fileName; },
++		get restricted() { return S.restrictedModel; },
++		get companion() { return S.companion; },
+ 		get tab() { return S.tab; },
+ 		show,
+ 		get radio() { return S.conn?.radio || null; },
+diff --git a/static/js/editor/files.js b/static/js/editor/files.js
+index 874bd94..2f4d43f 100644
+--- a/static/js/editor/files.js
++++ b/static/js/editor/files.js
+@@ -213,8 +213,10 @@ export function isRestrictedSnapshot(bytes) {
+ }
+ 
+ export async function writeBaseline(conn, read, restrictedModel = false) {
+-	if (!conn.image || conn.imageRestricted || restrictedModel) {
++	if (!conn.image || conn.imageRestricted || restrictedModel || isRestrictedSnapshot(conn.image.bytes)) {
+ 		const image = await read();
++		if (!image?.bytes || isRestrictedSnapshot(image.bytes))
++			throw new RangeError("Unlock programming on the radio and perform a full read");
+ 		conn.image = image;
+ 		conn.imageRestricted = false;
+ 	}
+diff --git a/static/js/editor/modesview.js b/static/js/editor/modesview.js
+index 0544122..a2711dd 100644
+--- a/static/js/editor/modesview.js
++++ b/static/js/editor/modesview.js
+@@ -357,6 +357,8 @@ export function keyringPart(api, features) {
+ 	const algs = KEY_ALGS.filter((a) => offered.includes(a.token.toUpperCase()) || (a.feature && have.includes(a.feature)) ||
+ 		((a.token === "dmr" || a.token === "dmr128" || a.token === "arc4") && (have.includes("DMR") || m.channels.some((c) => c.mode === "dmr" && !c.kind))));
+ 	if (!algs.length && !ring.length) return [];
++	if (api.restricted)
++		return [h("h3", {}, t("editor.keys.title")), h("p", {}, t("editor.privacy.unlock"))];
+ 	const set = (k, patch) => api.change(t("editor.undo.edit"), () => (m.keyring = (m.keyring ?? []).map((x) => (x === k ? { ...x, ...patch } : x))));
+ 	const rows = ring.map((k, i) => {
+ 		const a = keyAlg(k.alg);
+diff --git a/static/js/editor/protectedpart.js b/static/js/editor/protectedpart.js
+index 800d33b..1cd403a 100644
+--- a/static/js/editor/protectedpart.js
++++ b/static/js/editor/protectedpart.js
+@@ -4,25 +4,35 @@
+ import { datedName, fromBytes, saveBytes } from "./files.js";
+ import { validate } from "../codeplug/model.js";
+ import { decryptBackup, encryptBackup } from "../codeplug/protected-backup.js";
++import { publicCodeplug, missingReference, checkCompanion } from "./privacy-session.js";
+ 
+ const available = () => Boolean(globalThis.crypto?.subtle);
+ 
+ export const protectedPart = {
+ 	saveItems(api) {
+ 		if (!available()) return [];
+-		return [[api.t("editor.protected.save"), () => {
++		const save = (pair) => {
++			if (api.restricted) return api.say(api.t("editor.privacy.unlock"), "bad");
+ 			const errors = validate(api.model).filter((p) => p.level === "error");
+ 			if (errors.length) return api.say(api.t("editor.err.fix_first", { n: errors.length }), "bad");
+ 			passwordDialog(api, true, async (password) => {
+ 				const image = api.encode();
+ 				try {
++					if (missingReference(api.model.channels, image.bytes)) throw new RangeError("reference");
++					const name = datedName(api.fileName);
++					const bin = pair ? saveBytes(publicCodeplug(image)) : null;
+ 					const bytes = await encryptBackup(saveBytes(image), password);
+-					return () => api.download(`${datedName(api.fileName)}.rfcps`, bytes);
++					return () => {
++						api.download(`${name}.rfcps`, bytes);
++						if (bin) api.download(`${name}.bin`, bin);
++					};
+ 				} finally {
+ 					image.bytes.fill(0);
+ 				}
+ 			});
+-		}]];
++		};
++		return [[api.t("editor.protected.save"), () => save(false)],
++			[api.t("editor.privacy.pair"), () => save(true)]];
+ 	},
+ 	async openText(file, name, api) {
+ 		if (file.kind !== "protected") return false;
+@@ -36,8 +46,10 @@ export const protectedPart = {
+ 				const parsed = fromBytes(bytes);
+ 				if (parsed.kind !== "image") throw new Error("Invalid codeplug image");
+ 				const model = api.decode(parsed.image);
++				checkCompanion(parsed.image, api.companion);
++				if (missingReference(model.channels, parsed.image.bytes)) throw new RangeError("reference");
+ 				return () => {
+-					api.load(model, name.replace(/\.rfcps$/i, ""));
++					api.load(model, name.replace(/\.rfcps$/i, ""), { restore: true });
+ 					api.say(api.t("editor.opened", { name }), "ok");
+ 				};
+ 			} finally {
+@@ -72,8 +84,10 @@ function passwordDialog(api, writing, execute) {
+ 					close();
+ 					apply();
+ 				}
+-			} catch {
+-				if (modal.open) error.textContent = t(writing ? "editor.protected.save_error" : "editor.protected.open_error");
++			} catch (e) {
++				if (modal.open) error.textContent = t(e.message === "companion" ? "editor.privacy.mismatch" :
++					e.message === "reference" ? "editor.privacy.missing" :
++					writing ? "editor.protected.save_error" : "editor.protected.open_error");
+ 			} finally {
+ 				pending = false;
+ 			}
+diff --git a/static/js/editor/views.js b/static/js/editor/views.js
+index b0cb137..445dd18 100644
+--- a/static/js/editor/views.js
++++ b/static/js/editor/views.js
+@@ -391,7 +391,7 @@ const dmrPrivacyChoices = (t) => [
+ 
+ function dmrKeyOptions(m, t, kind, current) {
+ 	if (kind === DMR_PRIV.basic)
+-		return [[null, t("editor.none")], ...Array.from({ length: 255 }, (_, n) => [n + 1, String(n + 1)])];
++		return [[null, t("editor.privacy.hidden")], ...Array.from({ length: 255 }, (_, n) => [n + 1, String(n + 1)])];
+ 	const token = kind === DMR_PRIV.enhanced ? "arc4" : kind === DMR_PRIV.aes128 ? "dmr128" : "dmr";
+ 	return aesOptions(m, t, KEY_ALGS.find((a) => a.token === token), current, "editor.none");
+ }
