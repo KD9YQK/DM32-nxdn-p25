@@ -758,10 +758,13 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'broadcast-station-display.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'auto-receive-jobs.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'satellite-dual-warning.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dtmf-rollover.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'zone-bulk.patch', cwd=tree)
 	if args.dmr_log:
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dmr-rx-log.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'zone-bulk-lang.patch', cwd=tree)
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'lossless-ui-decode.patch', cwd=tree)
 	if args.modem_free:

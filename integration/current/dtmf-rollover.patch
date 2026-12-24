@@ -1,0 +1,90 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 289b40b..4201e21 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -7265,6 +7265,8 @@ static void dtmf_cancel(radio_sm_t *sm, uint32_t now_ms)
+ 		dtmf_end(sm, now_ms);
+ 	}
+ 	sm->dtmf_count = 0;
++	sm->dtmf_previous = 0;
++	sm->dtmf_next_held = false;
+ #if CONFIG_DTMF_MEMORY
+ 	sm->dtmf_code[0] = 0;
+ 	sm->dtmf_pos = 0;
+@@ -7319,6 +7321,8 @@ static void dtmf_poll(radio_sm_t *sm, uint32_t now_ms)
+ static void dtmf_key(radio_sm_t *sm, char digit, bool down, uint32_t now_ms)
+ {
+ 	if (!down) {
++		if (sm->dtmf_previous == digit)
++			sm->dtmf_previous = 0;
+ 		if (sm->view.dtmf == digit) {
+ 			sm->dtmf_held = false;
+ 		}
+@@ -7334,13 +7338,16 @@ static void dtmf_key(radio_sm_t *sm, char digit, bool down, uint32_t now_ms)
+ 		return;
+ 	}
+ 	activity(sm, now_ms);
+-	if (sm->view.dtmf == digit && sm->dtmf_held) {
+-		return;		// the same key again (a repeated edge)
+-	}
+-	// Keep released taps in order. A second key still down in the pending
+-	// queue is a chord, not another completed tap.
+-	if ((sm->dtmf_count && sm->dtmf_next_held) || sm->dtmf_count == sizeof sm->dtmf_queue)
+-		return;
++	// The next DOWN can precede the previous UP by a keypad scan, even
++	// during the repeater lead and inter-digit gap. Allow two held keys
++	// consistently, ignoring repeated edges and a third simultaneous key.
++	char held = sm->dtmf_count ? (sm->dtmf_next_held ? sm->dtmf_queue[sm->dtmf_count - 1] : 0)
++	                          : (sm->dtmf_held ? sm->view.dtmf : 0);
++	if (digit == held || digit == sm->dtmf_previous || (held && sm->dtmf_previous) ||
++	    sm->dtmf_count == sizeof sm->dtmf_queue)
++		return;
++	if (held)
++		sm->dtmf_previous = held;
+ 	sm->dtmf_held = false;
+ 	sm->dtmf_queue[sm->dtmf_count++] = digit;
+ 	sm->dtmf_next_held = true;
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index ed81b62..f13c02d 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -565,6 +565,7 @@ typedef struct {
+ 	char dtmf_queue[8];	// pending manual digits in keypad order
+ 	uint8_t dtmf_count;
+ 	bool dtmf_next_held;		// ... its key is still down
++	char dtmf_previous;		// older key still down during two-key rollover
+ 	uint32_t dtmf_on_ms;		// the digit sounding started
+ 	uint32_t dtmf_off_ms;		// the last digit ended
+ #endif
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+index c1eb353..d99f20c 100644
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -5374,6 +5374,27 @@ static void test_dtmf_memory(void)
+ #endif
+ static void test_dtmf_repeater(void)
+ {
++	// Two adjacent taps can overlap by a scan while the repeater is keying up.
++	start();
++	chans[2].tx_hz = 146340000;
++	req(RREQ_ZONE_POS, 1);
++	req(RREQ_PTT, 1);
++	run(50);
++	dtmf('1', true);
++	run(60);
++	dtmf('2', true);
++	dtmf('2', true); // duplicate edge
++	dtmf('1', false);
++	run(60);
++	dtmf('3', true);
++	dtmf('2', false);
++	dtmf('3', false);
++	CHECK(hw.dtmf_n == 0);
++	run(1200);
++	CHECK(hw.dtmf_n == 3 && !memcmp(hw.dtmf_log, "123", 3) && hw.dtmf == 0);
++	req(RREQ_PTT, 0);
++	run(400);
++
+ 	start();
+ 	chans[2].tx_hz = 146340000;
+ 	req(RREQ_ZONE_POS, 1);

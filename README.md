@@ -108,6 +108,15 @@ para recibir dPMR. El controlador del FD6818 usa pasos de 10 Hz. Sin corrección
 Type **446003125** in the RX field for dPMR446 channel 1, select **dPMR** and hold **OK** to save.
 Use **AUTO** in the VFO. Reception only.
 
+## Editar zonas desde el radio
+
+En **Zonas**, pulsa **OK** para activar una zona o **#** para ver y editar sus canales.
+En **Añadir canal** mantén **OK** para abrir la selección múltiple. Puedes buscar con los dígitos.
+Cada fila muestra entre corchetes la posición del canal dentro de la zona. Pulsa **OK** para quitarlo
+o agregarlo al final. El asterisco indica cambios pendientes. Mantén **OK** para guardar todo junto
+o pulsa **Atrás** para descartar los cambios una vez borrado el filtro. Las memorias y las demás
+zonas se conservan. Para mover un canal individual, pulsa **#** sobre él y elige subir o bajar.
+
 ## Editor de codeplug DM-32UV y DM-36
 
 En el DM-36, abre el BIN del codeplug o su respaldo ZIP de firmware abierto. Comprueba el tipo de canal y el NAC antes de escribir. Para verificar el resultado, vuelve a leer el radio y revisa el canal de control si usas P25 troncal.
