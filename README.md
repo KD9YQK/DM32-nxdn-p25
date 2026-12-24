@@ -1,5 +1,7 @@
 # DM32-nxdn-p25 — NXDN-P25-DM32 multimodo para el Baofeng DM-32UV
 
+**[TETRA RX · DM-32UV y DM-1801 Pro](docs/tetra-rx.md)** · Perfil experimental TMO/DMO, solo recepción. Incluye TMO y DMO en el VFO, canales de memoria, CPS y voz en claro con las tablas de ETSI que añade el usuario en el flasher.
+
 [![Regálame un radio en Throne](https://img.shields.io/badge/Throne-Reg%C3%A1lame%20un%20radio-ff69b4?style=for-the-badge)](https://throne.com/lyraarsgoetia) [![Apóyame en Ko-fi](https://img.shields.io/badge/Ko--fi-Ap%C3%B3yame-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/lyraarsgoetia)
 
 **¿Quieres firmware para tu radio?** Regálamelo desde mi lista de deseos y lo porto: **<https://throne.com/lyraarsgoetia>** · *Want firmware for your radio? Gift it from my wishlist and I'll port it.*
@@ -106,6 +108,15 @@ para recibir dPMR. El controlador del FD6818 usa pasos de 10 Hz. Sin corrección
 Type **446003125** in the RX field for dPMR446 channel 1, select **dPMR** and hold **OK** to save.
 Use **AUTO** in the VFO. Reception only.
 
+## Editar zonas desde el radio
+
+En **Zonas**, pulsa **OK** para activar una zona o **#** para ver y editar sus canales.
+En **Añadir canal** mantén **OK** para abrir la selección múltiple. Puedes buscar con los dígitos.
+Cada fila muestra entre corchetes la posición del canal dentro de la zona. Pulsa **OK** para quitarlo
+o agregarlo al final. El asterisco indica cambios pendientes. Mantén **OK** para guardar todo junto
+o pulsa **Atrás** para descartar los cambios una vez borrado el filtro. Las memorias y las demás
+zonas se conservan. Para mover un canal individual, pulsa **#** sobre él y elige subir o bajar.
+
 ## Editor de codeplug DM-32UV y DM-36
 
 En el DM-36, abre el BIN del codeplug o su respaldo ZIP de firmware abierto. Comprueba el tipo de canal y el NAC antes de escribir. Para verificar el resultado, vuelve a leer el radio y revisa el canal de control si usas P25 troncal.
@@ -118,10 +129,24 @@ Descarga [dm32-codeplug-editor.zip](https://github.com/donttellmeimcute/DM32-nxd
 - **P25 en hotspot.** Si el SDR mide la portadora P25 500 Hz arriba de la frecuencia programada, selecciona `P25 TX offset` y prueba −500 Hz. El ajuste inicial es 0 Hz y solo afecta al transmisor P25.
 - **DMR.** El ajuste de canal `CRC rejects` tiene tres estados. `Unchecked` admite cabeceras de llamada de voz y entradas tardías con un CRC incorrecto.
 - **Protección de claves.** El PIN de lectura del CPS omite las claves de tráfico y los índices Basic. Para revisar o editar tus claves, concede acceso en `Settings → My radio → Unlock or relock programming` y vuelve a leer el radio. Al devolver un respaldo protegido al mismo equipo, el firmware conserva las claves instaladas.
+- **Respaldo de privacidad.** Después de una lectura completa, selecciona **Guardar .bin con índices BP y .rfcps protegido** e introduce una contraseña. Permite ambas descargas. El BIN contiene los índices Basic de los canales activos, así que trátalo como información privada. Las claves ARC4 van en el archivo protegido. Para restaurar el par, abre primero el BIN y luego el RFCPS. El editor verifica su correspondencia y bloquea la escritura si faltan referencias o hay conflictos de claves.
+- **Lectura restringida.** Si aparece **Protegido / no leído**, puedes editar otros campos. Desbloquea la programación en el radio antes de escribir. El editor vuelve a leer el destino para conservar las asignaciones ocultas. Para quitar la privacidad de un canal de forma explícita, elige **Off**.
 - **NRFB 01.050.** La base detecta la variante RF-B y el flasher reconoce su códec. Esta versión incorpora además las correcciones de RadioFoundry para AM en RF-B y para la ruta de audio APRS.
 
 **Nivel de recepción digital.** Abre **Settings → Sound → Digital RX level → Auto level**
 para compensar voces fuertes y débiles en DMR, P25, NXDN, YSF, M17 y D-STAR. El ajuste inicial es **Off (0 dB)**.
+
+### Audio de transmisión en M17 y D-STAR
+
+En el DM32-UV, activa **Settings → Talk & listen → Mic AGC** para que el radio ajuste el nivel del micrófono
+al hablar y limite los picos antes de codificar. M17 también realza las consonantes mediante preénfasis.
+D-STAR conserva el tono seleccionado. El ajuste se comparte con DMR y se aplica al iniciar la siguiente
+transmisión. Si ya estaba activo, se usará también en M17 y D-STAR. Apágalo para volver a la ganancia manual.
+
+**English.** Enable **Settings → Talk & listen → Mic AGC** to level M17 and D-STAR transmit audio and limit peaks.
+M17 adds pre-emphasis. D-STAR keeps your selected tone. The switch is shared with DMR and takes effect
+at the next PTT. If it was already on, it now covers both modes. Turn it off to restore manual gain.
+See [audio tests and limitations](docs/voice-agc.md).
 
 ### Tono de transmisión D-STAR y tema negro/naranja
 
@@ -131,7 +156,7 @@ para desactivar la ecualización. **Low cut** y **Bright** conservan su ajuste. 
 se aplica en la siguiente pulsación de PTT.
 
 Adaptación del [audio D-STAR de Jeff Gustafson (jeffgus)](https://github.com/jeffgus/DM32-nxdn-p25/releases/tag/v2026.12.13-b50da3a8).
-El preamplificador digital de D-STAR usa +30 dB con limitador de picos. **Mic gain** sigue ajustando el nivel.
+Con **Mic AGC** apagado, D-STAR usa el preamplificador de +30 dB con limitador de picos y el ajuste **Mic gain**.
 El codificador realza los armónicos de la voz cuando distingue el habla del ruido de fondo.
 La calidad de este cambio queda pendiente de escucha en un receptor físico.
 
@@ -145,7 +170,7 @@ los colores personalizados para cuando selecciones otro tema.
 
 **English.** **Settings → Talk & listen → D-STAR TX tone** defaults to **Treble**. Select **Normal**
 again after updating to bypass the tone filter. **Low cut** and **Bright** keep their previous responses.
-All four settings use the new D-STAR preamp and block peak limiter. Select **Settings → Display → Theme → Black/orange** for orange
+With **Mic AGC** off, all four settings use the fixed D-STAR preamp and block peak limiter. Select **Settings → Display → Theme → Black/orange** for orange
 text and numbers on a black background across Home and the menus.
 
 ### Copiar ajustes entre dos DM-32UV
@@ -209,6 +234,13 @@ Abre **Menú → Herramientas → Gráfica RSSI** para ver la intensidad en dBm 
 incluso con el squelch cerrado. **Arriba/Abajo** cambia la ventana entre 2, 5, 10, 20 y 30 segundos.
 **OK** alterna entre escala fija (−150 a −30 dBm) y automática. La escala fija conserva la referencia
 al girar una antena direccional. Los huecos indican que faltó una lectura del receptor.
+
+## Signal Tools para DM-32UV
+
+La [variante opcional Signal Tools](experiments/signal-tools/RX-FOCUS.md) de
+[mjwgeek](https://github.com/mjwgeek) añade cascada de audio, SSTV, RTTY, PSK y
+teclado en pantalla. Se compila con `python3 tools/build_current.py --signal-tools`.
+Para TETRA, conserva la imagen TETRA de tu modelo. Los perfiles usan binarios independientes.
 
 ## Frequency Scan y Morse incluidos
 
@@ -292,6 +324,7 @@ pierde, por ahora:
 | Cuatro claves AES en EEPROM (`0x7C00`) y la clave por canal en el byte `0x32` | Las claves van en el llavero del codeplug (CPS web, pestaña Radio). **Vuelve a cargar tus claves** después de actualizar y revisa los canales que tenían AES |
 | P25 fase 2 (TDMA) | [Compilación experimental para canales P25T](docs/p25-phase2.md). Incluye TX a baja potencia con la calibración de fábrica del DM‑32UV RF‑B. |
 | RX de datos (fase 2) | [ACARS, VDL2 beta y POCSAG](docs/data-rx.md) en Herramientas → RX de datos. Solo recepción. Pruebas de señal simulada, pendientes de validación en radio. |
+| Barcos (AIS) | [Barcos oídos](docs/ais.md) en 161,975 y 162,025 MHz, con distancia y rumbo, en Herramientas → AIS. Solo recepción, en la compilación normal. Probado en un DM-32UV con señal de prueba en carga; falta probarlo con barcos reales. |
 | AES-256 en DMR por canal (byte `0x32`) | Selección por canal en el editor y en la radio. **Predeterminado de la radio** usa el ajuste general de privacidad |
 | Tema «Rosa», mensajes DMR de texto libre | El tema Rosa volvió como capa Kawaii (`CONFIG_UI_KAWAII`, `7c972f0`): tema rosa claro en toda la UI y foto de arranque. Los mensajes DMR de texto libre de la serie vieja siguen fuera; lo que trae esta base es DMR SMS/TMS de RadioFoundry |
 
@@ -357,7 +390,8 @@ en **Destino**, pásalo a **Sala WIRES-X**. **Destino** es el indicativo de voz 
 del nombre. Usa **Página siguiente** o **Página anterior** para recorrer los resultados. Al pulsar **OK**
 sobre una sala, el radio solicita la conexión. Espera a que aparezca **Conectado** antes de usar el PTT.
 
-**Buscar nodo** reconoce la respuesta de 127 bytes con subcódigo `1` y estado `5` como una sala enlazada.
+**Buscar nodo** admite las respuestas WIRES-X de distintos modelos y las que incluyen la posición del nodo.
+Los estados `3` y `5` requieren un ID de sala válido. Gracias a jeffgus (#547) y ea1nk (#554) por las correcciones.
 Si el nodo responde en un formato desconocido y no llega otra respuesta válida antes de que termine la espera,
 el radio muestra **Formato de respuesta no compatible**. Las listas incompletas o con suma de verificación
 incorrecta se descartan. Gracias a **9V1BF** por los cambios de compatibilidad, las capturas SDR y las pruebas
@@ -499,6 +533,7 @@ Apoyar en Ko-fi o regalar un radio es apoyar mi tiempo de desarrollo. El firmwar
 - Fila de modo con AM, recepción ampliada, DMon en P25/NXDN, AES-256 en DMR/P25/NXDN, tonos de permiso estilo Motorola y la
   serie anterior: **lyra XE1POC**.
 - **[ea1nk](https://github.com/ea1nk)**: filtro de recepción RRC de 31 coeficientes y compensación inversa sinc para mejorar la sensibilidad de NXDN48, NXDN96 y dPMR ([PR #551](https://github.com/donttellmeimcute/DM32-nxdn-p25/pull/551)); incluye mediciones de banco y simulaciones. La mejora en sensibilidad RF depende del equipo y queda pendiente de validar en la revisión integrada.
+- **[pyopower/M17Forge](https://github.com/pyopower/M17Forge)** y los autores de **RadioFoundry** aportaron el control automático de ganancia y el limitador de picos para M17 y D-STAR. Se conservan los [avisos MIT](LICENSES/M17Forge/LICENSE) y la adaptación del tono D-STAR de **Jeff Gustafson (jeffgus)**.
 - **9V1BF** ayudó a mejorar D-STAR con capturas de RF y pruebas de interoperabilidad con el IC-705.
 - **Jim Ancona (N1ADJ)** y el **M17 Project**: suite de conformidad y vectores usados en la [prueba local de CRC‑16 de M17](docs/m17-crc-conformance.md).
 
@@ -507,6 +542,12 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 ---
 
 ## English summary
+
+**Optional DMR log.** Build the standard DM-32 profile with
+`python3 tools/build_current.py --dmr-log`. Open **Tools → DMR log** to inspect
+recent receive events, including slot, color code, source and destination.
+The log is held in RAM. It is omitted from default and specialized builds.
+This adapts the community contribution in [issue 569](../../issues/569).
 
 **P25T talkgroup hold.** On Home, hold **9** during a group call. **HOLD TG** and the group ID appear.
 The radio pauses zone scanning and follows replies even when the system assigns another voice frequency.

@@ -1,0 +1,14 @@
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -928,7 +928,10 @@
+ 	if (bcast) {
+ 		green = false;	// a broadcast station playing isn't a call: the LED stays dark (after dual watch's use above)
+ 	}
+-	if (!fm && !tx && !bcast && !sm->hotspot && sm->view.state == RS_IDLE &&
++	// NXDN control bursts alone must not toggle the voice LED. Played
++	// calls still light it above, including on conventional channels.
++	if (!fm && !tx && !bcast && !sm->hotspot && sm->view.ch.mode != RADIO_MODE_NXDN &&
++	    sm->view.state == RS_IDLE &&
+ 	    sm->view.rssi_dbm < 0 && sm->view.rssi_dbm >= -110 && sm->view.noise < RADIO_SQL_OPEN_L1 - 12)
+ 		green = true;
+ 	led_signals(sm, &red, &green);

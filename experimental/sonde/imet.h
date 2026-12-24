@@ -55,6 +55,16 @@ static inline float imet_float(const uint8_t *p)
     memcpy(&f, &x, sizeof f);
     return f;
 }
+// A float in degrees as 1e-7 degree, truncated, in integers: the only other use of double linked its whole library.
+// The same value as (int32_t)((double)f * 1e7) for the +-180 the caller has checked (48 bits, exact in a double)
+static inline int32_t imet_e7(const uint8_t *p)
+{
+    uint32_t x = imet_u24(p) | (uint32_t)p[3] << 24;
+    unsigned shift = 150u - (x >> 23 & 0xFFu);
+    uint64_t v = (uint64_t)((x & 0x7FFFFFu) | 0x800000u) * 10000000u;
+    int32_t e7 = shift < 64u ? (int32_t)(v >> shift) : 0;
+    return x >> 31 ? -e7 : e7;
+}
 static inline uint8_t imet_length(uint8_t id)
 {
     switch (id) {
@@ -83,8 +93,8 @@ static inline bool imet_packet(imet_decoder_t *d, const uint8_t *p, size_t n, ui
             ++v->gps_packets;
         d->gps_crc = crc;
         v->gps_ms = now; v->gps_valid = true;
-        v->lat_e7 = (int32_t)((double)a * 10000000.0);
-        v->lon_e7 = (int32_t)((double)b * 10000000.0);
+        v->lat_e7 = imet_e7(p + 2);
+        v->lon_e7 = imet_e7(p + 6);
         v->altitude_m = (int32_t)imet_u16(p + 10) - 5000;
         v->satellites = p[12]; v->hour = p[t]; v->minute = p[t+1]; v->second = p[t+2];
         v->ascent_valid = false;

@@ -1,0 +1,187 @@
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -13205,6 +13205,38 @@
+ }
+ #endif
+ 
++// This poll's level for the view. Dual watch on alternating channels shows the selected one's (PTT talks there), and the
++// other's only while a signal holds the receiver there, or in the wait after it when no looks run: their floors can be
++// 10 dB apart, so the meter would jump at every hop. Before the settle a reading may be the last channel's: not shown,
++// and not in the peak
++static int16_t rssi_service(radio_sm_t *sm, int16_t rssi_dbm, uint32_t now_ms)
++{
++	bool show = true;
++#if CONFIG_SCAN
++	// Not while PTT is held, refused too: the settle starts over at every poll then (scan_talked)
++	if (dual_running(sm) && sm->view.state != RS_TX && sm->view.state != RS_TX_DENIED) {
++		if (now_ms - sm->scan.tuned_ms < SCAN_SETTLE_MS) {
++#if CONFIG_DMR
++			sm->rssi_ring_n = sm->rssi_ring_pos = 0;
++#endif
++			return rssi_dbm;
++		}
++		bool looks = false;	// in the wait (dual_wait_service): they read the selected channel
++#if CONFIG_DUAL_WATCH
++		looks = !sm->rx2_on;
++#endif
++		show = sm->dual_at == sm->dual_sel || sm->scan.phase == SCAN_PH_HOLD ||
++		       (sm->scan.phase == SCAN_PH_RESUME && !looks);
++	}
++#endif
++	(void)now_ms;
++	rssi_dbm = rssi_held(sm, rssi_dbm);
++	if (show) {
++		sm->view.rssi_dbm = rssi_dbm;
++	}
++	return rssi_dbm;
++}
++
+ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ {
+ #if CONFIG_MONITOR_SCAN
+@@ -13314,7 +13346,8 @@
+ 	if ((ambeVoiceReplayFlags() & AMBE_REPLAY_PLAYING) && replay_carrier(sm, &st))
+ 		ambeVoiceReplayCancel();
+ #endif
+-	sm->view.rssi_dbm = rssi_held(sm, st.rssi_dbm);
++	int16_t rx_level = rssi_service(sm, st.rssi_dbm, now_ms);
++	(void)rx_level;
+ #if CONFIG_RSSI_GRAPH
+ 	if (own_rx && !sm->hotspot && !sm->view.scan && sm->view.state != RS_TX && !st.rx_unlocked && st.rssi_dbm < 0) {
+ 		uint32_t hz = sm->view.ch.rx_hz;
+@@ -13340,7 +13373,7 @@
+ 	// finished call keeps its last value (dmr_publish leaves it alone once the stack's own is 0 and the state is idle).
+ 	if (sm->view.dmr.state == RDMR_RX || sm->view.dmr.state == RDMR_RX_OTHER) {
+ 		const dmr_call_view_t *cv = dmr_call_view();
+-		int16_t level = cv->rssi_dbm != 0 ? cv->rssi_dbm : sm->view.rssi_dbm;
++		int16_t level = cv->rssi_dbm != 0 ? cv->rssi_dbm : rx_level;
+ 		int move = level - sm->view.dmr.rssi_dbm;
+ 		if (sm->view.dmr.rssi_dbm == 0 || move >= RADIO_RSSI_DEADBAND_DB || move <= -RADIO_RSSI_DEADBAND_DB) {
+ 			sm->view.dmr.rssi_dbm = level;
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -2710,6 +2710,43 @@
+ 	return on_ref(r);
+ }
+ 
++static void test_dual_level(void)
++{
++	start();
++	add(8, "Far", 445900000, RADIO_MODE_FM);
++	memset(&zone2, 0, sizeof(zone2));
++	strcpy(zone2.name, "Far zone");
++	zone2.count = 1;
++	zone2.channels[0] = 8;
++	nzones = 2;
++	const radio_dual_ref_t home = { false, 0, 0 }, far = { false, 1, 0 };
++	// Empty channels whose floors differ (the noise stays at its idle reading)
++	signal_on(0, 146520000, 120, no_tone);
++	hw.sig[0].dbm = -113;
++	signal_on(1, 445900000, 120, no_tone);
++	hw.sig[1].dbm = -101;
++	dual(home, far, 0);
++	run(500);
++	int hops = 0;
++	bool steady = true, was = false;
++	for (int t = 0; t < 2000; t += 25) {
++		run(25);
++		hops += on_ref(far) != was;
++		was = on_ref(far);
++		steady &= sm.view.rssi_dbm == -113;
++	}
++	CHECK(hops >= 8 && steady);
++	// The other selected: its level
++	dual(home, far, 1);
++	run(500);
++	steady = true;
++	for (int t = 0; t < 2000; t += 25) {
++		run(25);
++		steady &= sm.view.rssi_dbm == -101;
++	}
++	CHECK(steady);
++}
++
+ static void test_dual_watch(void)
+ {
+ 	start();
+@@ -5780,6 +5817,7 @@
+ 	test_scan_dmr_kept_timing();
+ 	test_scan_dmr_noise_deaf();
+ 	test_scan_dmr_high_floor();
+ 	test_dual_watch();
+ #if CONFIG_DUAL_WATCH
++	test_dual_level();
+ 	test_dual_wait();
+--- a/drivers/rf/fd6818/fd6818.c
++++ b/drivers/rf/fd6818/fd6818.c
+@@ -35,14 +35,18 @@
+ 
+ // 0x47 = 0x0140 puts the demodulated audio on the chip's output, which the speaker plays in FM receive (checked on the
+ // radio: the 0x6042 of the radio's own FM sequence leaves that output silent)
++// RadioFoundry #1958. Disable AFC while receiving FM to avoid tracking
++// the subaudible tone. Restore the normal setting for AM and digital.
++#define AFC_ON 0x4682u
++#define AFC_OFF (AFC_ON | 0x0010u)
+ static const regval_t fm_table[] = {
+ 	{ 0x30, 0x0000 }, { 0x13, 0x037E }, { 0x47, 0x0140 }, { 0x7E, 0x302E }, { 0x2B, 0xC000 }, { 0x43, 0x3028 },
+-	{ 0x07, 0x0470 }, { 0x07, 0x21CE }, { 0x51, 0x0000 }, { 0x3F, 0x0000 }, { 0x37, 0x1F0F }, { 0x30, 0x0000 },
+-	{ 0x30, 0xBFF1 }, { 0x47, 0x0140 }, { 0x48, 0xBBBF },
++	{ 0x07, 0x0470 }, { 0x07, 0x21CE }, { 0x51, 0x0000 }, { 0x3F, 0x0000 }, { 0x37, 0x1F0F }, { 0x73, AFC_OFF },
++	{ 0x30, 0x0000 }, { 0x30, 0xBFF1 }, { 0x47, 0x0140 }, { 0x48, 0xBBBF },
+ };
+ 
+ static const regval_t dmr_table[] = {
+-	{ 0x47, 0x0000 }, { 0x30, 0x0000 }, { 0x30, 0x0000 }, { 0x13, 0x037E }, { 0x47, 0x0140 }, { 0x48, 0xBBBF },
++	{ 0x47, 0x0000 }, { 0x30, 0x0000 }, { 0x30, 0x0000 }, { 0x13, 0x037E }, { 0x47, 0x0140 }, { 0x73, AFC_ON }, { 0x48, 0xBBBF },
+ 	{ 0x7E, 0xB03F }, { 0x2B, 0x0700 }, { 0x43, 0x4048 }, { 0x78, 0x6968 }, { 0x30, 0x0000 }, { 0x32, 0x0244 },
+ 	{ 0x37, 0x1F1F }, { 0x30, 0x0000 }, { 0x30, 0xBFF1 }, { 0x47, 0x0140 }, { 0x3F, 0x0000 }, { 0x47, 0x0140 },
+ };
+@@ -526,6 +530,9 @@
+ 		}
+ 		fd6818_write(dev, FD6818_REG_AM_4A, dev->r4a);
+ 	}
++	uint16_t afc;
++	if ((am || dev->am) && last_in(dev->variant->fm, dev->variant->fm_n, 0x73, &afc) && afc == AFC_OFF)
++		fd6818_write(dev, 0x73, am ? AFC_ON : afc);
+ 	dev->am = am;
+ }
+ 
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -288,6 +288,7 @@
+ 
+ 	chip.n = 0;
+ 	fd6818_set_mode(&dev, FD6818_MODE_DMR);
++	CHECK(chip.regs[0x73] == 0x4682);
+ 	int i = find_last(0x43);
+ 	CHECK(i >= 0 && chip.log[i].val == 0x4048);
+ 	i = find_last(0x47);
+@@ -300,6 +301,7 @@
+ 	fd6818_set_mode(&dev, FD6818_MODE_FM);
+ 	i = find_last(0x43);
+ 	CHECK(i >= 0 && chip.log[i].val == 0x3028);
++	CHECK(chip.regs[0x73] == 0x4692 && find_last(0x73) < find_last(0x30));
+ 
+ 	chip.n = 0;
+ 	fd6818_set_tx_ctcss(&dev, 885);
+@@ -384,7 +386,7 @@
+ 	// default tables: its value before AM is read from the chip
+ 	chip.regs[FD6818_REG_AM_4A] = 0x1234;
+ 	fd6818_set_am(&dev, true);
+-	CHECK(chip.n == 4);
++	CHECK(chip.n == 5 && chip.regs[0x73] == 0x4682);
+ 	CHECK(chip.log[0].reg == FD6818_REG_AF && chip.log[0].val == 0x6740);
+ 	CHECK(chip.log[1].reg == FD6818_REG_VOLUME && chip.log[1].val == FD6818_AF_GAIN_AM);
+ 	CHECK(chip.log[2].reg == FD6818_REG_GAIN && chip.log[2].val == 0x03FF);
+@@ -394,9 +396,10 @@
+ 	CHECK(FD6818_BW_AM == 0x0048u);
+ 	// Again (a new AM channel): the same writes, 0x4A's saved value kept
+ 	fd6818_set_am(&dev, true);
+-	CHECK(chip.n == 8 && chip.log[7].val == 0x5450);
++	CHECK(chip.n == 10 && chip.log[8].val == 0x5450);
+ 	// Off: FM's AF word and AF gain, the FM table's 0x13, 0x4A as it was
+ 	fd6818_set_am(&dev, false);
++	CHECK(chip.regs[0x73] == 0x4692);
+ 	int i = find_last(FD6818_REG_GAIN);
+ 	CHECK(i >= 0 && chip.log[i].val == 0x037E);
+ 	i = find_last(FD6818_REG_AF);

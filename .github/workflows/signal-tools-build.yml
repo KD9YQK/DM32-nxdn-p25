@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Opt-in firmware only. Do not attach this artifact to the Full release.
+name: DM32 Signal Tools and TETRA
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/signal-tools-build.yml'
+      - 'experiments/signal-tools/**'
+      - 'integration/current/signal-tools-*.patch'
+      - 'tools/build_current.py'
+      - 'tools/*signal*.py'
+      - 'tools/integrate_*.py'
+      - 'tools/check_signal_tools.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dm32-signal-tools-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          # Only Ubuntu packages are needed; avoid unrelated third-party mirror failures.
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends build-essential bison flex texinfo zlib1g-dev libgmp-dev libmpfr-dev libmpc-dev clang python3 nlohmann-json3-dev
+      - name: Restore C-SKY toolchain
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: toolchain
+          key: csky-toolchain-${{ runner.os }}-${{ hashFiles('tools/bootstrap_toolchain.sh', 'tools/bootstrap_newlib.sh', 'sources.lock.json') }}
+      - name: Build bare-metal compiler and newlib
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        env:
+          SOURCES_ONLY: research/toolchain
+          JOBS: 4
+        run: |
+          sh tools/bootstrap_toolchain.sh
+          sh tools/bootstrap_newlib.sh
+      - name: Compile and exercise Signal Tools on the DM32
+        run: |
+          python3 tools/build_current.py --signal-tools --jobs 4
+          bash tools/check_signal_tools.sh
+      - name: Check TETRA on both boards and test the radio state machine and UI
+        run: |
+          python3 tools/build_current.py --tetra --jobs 4
+          make -C build/tetra/tests/host -j4 run-tetra check-tetra-ui
+          python3 tools/build_current.py --tetra --tetra-board dm1801pro --jobs 4
+      - name: Verify the codec-free Signal Tools package
+        run: |
+          python3 tools/package_signal_tools.py
+          cd "build/signal-tools-dist/${GITHUB_SHA:0:8}-sig"
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DM32-Signal-Tools-${{ github.sha }}
+          path: build/signal-tools-dist/*-sig/*
+          if-no-files-found: error

@@ -1,0 +1,398 @@
+diff --git a/core/config.h b/core/config.h
+--- a/core/config.h
++++ b/core/config.h
+@@ -388,6 +388,9 @@
+ #ifndef CONFIG_DSTAR_TX_GMSK
+ #define CONFIG_DSTAR_TX_GMSK		0
+ #endif
++#ifndef CONFIG_VOICE_MIC_AGC
++#define CONFIG_VOICE_MIC_AGC		(CONFIG_M17 || CONFIG_DSTAR)
++#endif
+ #ifndef CONFIG_AIR
+ #define CONFIG_AIR			(CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF)
+ #endif
+diff --git a/config/features.mk b/config/features.mk
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -394,6 +394,9 @@
+ CONFIG_M17_HIFI_DEC ?= $(CONFIG_M17)
+ FEATURES += M17_HIFI_DEC
+ FEATURES += DSTAR_TX_EQ DSTAR_TX_GMSK
++# Use the stored Mic AGC setting only where a software voice encoder is built in.
++CONFIG_VOICE_MIC_AGC ?= $(if $(and $(filter dm32,$(BOARD)),$(filter y,$(CONFIG_M17) $(CONFIG_DSTAR))),y,n)
++FEATURES += VOICE_MIC_AGC
+ 
+ # The 9x18 font is drawn only in the 220 px and wider display class (core/ui/ui_screens.c), so a narrower panel can't
+ # use FONT_BIG: ci's maximal configuration leaves it off and the feature matrix shows it unsupported, with no line in
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -102,6 +102,8 @@
+ 	void (*mic_gain)(int8_t db);
+ 	// Optional D-STAR PCM preamp, Q8: zero keeps the captured microphone level.
+ 	uint16_t dstar_mic_preamp_q8;
++	// Board input trim for the optional M17 and D-STAR software AGC. Zero keeps manual gain.
++	uint16_t voice_mic_q8;
+ 	// Optional: the reference oscillator trim, parts per billion (the Freq trim setting, -10000..+10000 in steps of
+ 	// 100; core/radio/ref_trim.h). Positive raises the reference. It moves receive and transmit together, FM and DMR. Any task may call it. The board applies
+ 	// it now (false) or at the next tune (true: the caller asks the radio task for one, radio_req_retune). NULL = the
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -1176,6 +1176,9 @@
+ #endif
+ 	.status = status,
+ 	.audio = audio,
++#if CONFIG_VOICE_MIC_AGC
++	.voice_mic_q8 = 1019u,	// +12 dB base trim, before adaptive gain and peak limiting
++#endif
+ #if CONFIG_DSTAR
+ 	.dstar_mic_preamp_q8 = 8192u,	// D-STAR only, +30 dB before the per-block peak limiter
+ #endif
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -10197,12 +10197,17 @@
+ 	return board.vocoder != NULL && board.vocoder->options != NULL && (board.vocoder->options() & opt) != 0;
+ }
+ 
+-// Software microphone gain remains editable on D-STAR when the DMR vocoder uses AGC.
++// D-STAR uses its manual step unless this board also provides automatic software gain.
+ static bool mic_agc_on(void)
+ {
+ #if CONFIG_DSTAR
+-	if (ui_view()->ch.mode == RADIO_MODE_DSTAR && !mic_gain_on_board())
++	if (ui_view()->ch.mode == RADIO_MODE_DSTAR && !mic_gain_on_board()) {
++#if CONFIG_VOICE_MIC_AGC
++		if (board.radio != NULL && board.radio->voice_mic_q8)
++			return ui_svc_setting_get(UI_SET_MIC_AGC) != 0;
++#endif
+ 		return false;
++	}
+ #endif
+ 	return vocoder_has(VOCODER_OPT_AGC) && ui_svc_setting_get(UI_SET_MIC_AGC) != 0;
+ }
+diff --git a/core/m17/m17_voice.h b/core/m17/m17_voice.h
+--- a/core/m17/m17_voice.h
++++ b/core/m17/m17_voice.h
+@@ -76,6 +76,9 @@
+ void m17VoicePause(void);	// stop PCM before the RF provider switches clocks
+ void m17VoiceTx(bool on);
+ void m17VoiceSetMicGain(uint8_t step);
++#if CONFIG_VOICE_MIC_AGC
++void m17VoiceSetAutoGain(uint16_t base_q8);
++#endif
+ void m17VoiceEnd(void);
+ bool m17VoiceStreaming(void);
+ bool m17VoiceCodecFailed(void);
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -545,6 +545,8 @@
+ 
+ // A consistent copy
+ void settings_read(settings_t *out);
++// Read just the mic AGC bit at PTT without placing a full settings record on the radio task's stack.
++bool settings_mic_agc_enabled(void);
+ // Change: begin returns the live copy (under a short lock), end releases it and notes the time if anything changed
+ settings_t *settings_begin(void);
+ void settings_end(uint32_t now_ms);
+diff --git a/core/settings/settings.c b/core/settings/settings.c
+--- a/core/settings/settings.c
++++ b/core/settings/settings.c
+@@ -291,6 +291,15 @@
+ 	storage_quick_unlock();
+ }
+ 
++bool settings_mic_agc_enabled(void)
++{
++	storage_quick_lock();
++	ensure();
++	bool enabled = (live.accent & SETTINGS_AUDIO_AGC) != 0;
++	storage_quick_unlock();
++	return enabled;
++}
++
+ settings_t *settings_begin(void)
+ {
+ 	storage_quick_lock();
+diff --git a/core/radio/radio_m17.c b/core/radio/radio_m17.c
+--- a/core/radio/radio_m17.c
++++ b/core/radio/radio_m17.c
+@@ -5,6 +5,9 @@
+ #if CONFIG_M17	// the whole file
+ #include <string.h>
+ #include "board.h"
++#if CONFIG_VOICE_MIC_AGC
++#include "settings/settings.h"
++#endif
+ #include "radio/radio.h"
+ #include "radio/radio_m17.h"
+ #include "radio/radio_bands.h"
+@@ -240,6 +243,10 @@
+ 	if (!m17_engine_tx_prepare(eng))
+ 		return false;
+ 	m17VoicePause();	// the RX PCM stream ends while the modem still owns it, as YSF's VW path
++#if CONFIG_VOICE_MIC_AGC
++	m17VoiceSetAutoGain(board.radio && board.radio->voice_mic_q8 && settings_mic_agc_enabled() ?
++			    board.radio->voice_mic_q8 : 0);
++#endif
+ 	return true;
+ }
+ 
+diff --git a/core/m17/m17_voice.c b/core/m17/m17_voice.c
+--- a/core/m17/m17_voice.c
++++ b/core/m17/m17_voice.c
+@@ -6,6 +6,9 @@
+ #include "m17_voice.h"
+ #include "radio/digital_rx_trim.h"
+ #include "radio/mic_gain_pcm.h"
++#if CONFIG_VOICE_MIC_AGC
++#include "dsp/voice_mic.h"
++#endif
+ 
+ #include <stddef.h>
+ #include <string.h>
+@@ -74,6 +77,14 @@
+ static uint8_t txq_gen[M17_VOICE_TX_QUEUE];
+ static uint8_t tx_head, tx_tail;
+ static uint16_t mic_gain_q8 = 256;
++#if CONFIG_VOICE_MIC_AGC
++static voice_mic_t cb_mic;
++static uint16_t auto_gain_q8;	// set with PCM stopped, before the TX stream starts
++void m17VoiceSetAutoGain(uint16_t base_q8)
++{
++	auto_gain_q8 = base_q8;
++}
++#endif
+ 
+ // Audio callback state
+ static uint8_t cb_tx_gen, cb_seq, cb_lead, cb_half;
+@@ -255,14 +266,21 @@
+ static void tx_block(struct CODEC2 *c, uint8_t g, const int16_t *mic)
+ {
+ 	int16_t scaled[AUDIO_BLOCK_SAMPLES];
+-	int32_t gain = mic_gain_limit_q8(mic, AUDIO_BLOCK_SAMPLES, LOAD(mic_gain_q8));
+-
+-	for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+-		int32_t v = (mic[i] * gain) / 256;
+-
+-		scaled[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+-	}
+-	uint32_t t0 = clock_us();
++	uint32_t t0;
++#if CONFIG_VOICE_MIC_AGC
++	if (auto_gain_q8) {
++		t0 = clock_us();
++		voice_mic_block(&cb_mic, auto_gain_q8, true, mic, scaled, AUDIO_BLOCK_SAMPLES);
++	} else
++#endif
++	{
++		int32_t gain = mic_gain_limit_q8(mic, AUDIO_BLOCK_SAMPLES, LOAD(mic_gain_q8));
++		for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
++			int32_t v = (mic[i] * gain) / 256;
++			scaled[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
++		}
++		t0 = clock_us();
++	}
+ 	codec2_encode(c, cb_pair + cb_half * M17_C2_BYTES, scaled);
+ 	stats.tx_encoded++;
+ 	if (!on_time(&stats.enc_us, &stats.enc_us_max, t0)) {
+@@ -318,6 +336,10 @@
+ 	} else if (g & 1u) {
+ 		if (g != cb_tx_gen) {
+ 			cb_tx_gen = g;
++#if CONFIG_VOICE_MIC_AGC
++			if (auto_gain_q8)
++				voice_mic_reset(&cb_mic, auto_gain_q8);
++#endif
+ 			cb_half = 0;
+ 			codec_lag_us = 0;
+ 			STORE(rx_slow, false);
+@@ -380,6 +402,9 @@
+ 	STORE(c2_failed, false);
+ 	rx_head = rx_tail = rx_seq = rx_end_seq = 0;
+ 	tx_head = tx_tail = tx_gen = cb_tx_gen = 0;
++#if CONFIG_VOICE_MIC_AGC
++	auto_gain_q8 = 0;
++#endif
+ 	cb_seq = 0;
+ 	cb_half = 0;
+ 	cb_live = cb_playing = cb_speaker = cb_mixing = false;
+diff --git a/core/dstar/radio_dstar.c b/core/dstar/radio_dstar.c
+--- a/core/dstar/radio_dstar.c
++++ b/core/dstar/radio_dstar.c
+@@ -24,6 +24,9 @@
+ #if CONFIG_DSTAR_TX_EQ
+ #include "tx_eq.h"
+ #endif
++#if CONFIG_VOICE_MIC_AGC
++#include "dsp/voice_mic.h"
++#endif
+ 
+ #define QUEUE 16u // retain mic frames during simplex acquisition and the protected header
+ #define RX_PREROLL 2u // cushion PCM playback against modem delivery jitter
+@@ -45,6 +48,10 @@
+ typedef struct {
+ 	dstar_engine_t engine;
+ 	dstar_ambe_t codec;
++#if CONFIG_VOICE_MIC_AGC
++	voice_mic_t mic;
++	uint16_t auto_gain_q8;
++#endif
+ 	voice_queue_t rx, tx;
+ 	uint32_t codec_debt_us;
+ 	uint8_t call, ended, tx_gen, codec_gen;
+@@ -260,6 +267,10 @@
+ 	uint16_t preamp = board.radio->dstar_mic_preamp_q8;
+ 	if (preamp != 0)
+ 		requested = (uint16_t)(((uint32_t)requested * preamp + 128u) / 256u);
++#if CONFIG_VOICE_MIC_AGC
++	if (r->auto_gain_q8)
++		requested = r->auto_gain_q8;	// replace the fixed preamp, never stack the two
++#endif
+ #if CONFIG_DSTAR_TX_EQ
+ 	if (r->tx_eq.mode != DSTAR_TX_EQ_NORMAL) {
+ 		dstar_tx_eq_process(&r->tx_eq, mic, spk, AUDIO_BLOCK_SAMPLES);
+@@ -267,12 +278,20 @@
+ 		requested = dstar_tx_eq_compensate_gain(requested);
+ 	}
+ #endif
+-	uint16_t gain = mic_gain_limit_q8(mic, AUDIO_BLOCK_SAMPLES, requested);
+-	// The speaker is silent on TX. Borrow its block; the frame gain cannot clip PCM.
+-	if (gain != 256u) {
+-		for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
+-			spk[i] = fxp_sat16(((int32_t)mic[i] * gain) / 256);
++	// The speaker is silent on TX. Reuse its block, including after tone shaping.
++#if CONFIG_VOICE_MIC_AGC
++	if (r->auto_gain_q8) {
++		voice_mic_block(&r->mic, requested, false, mic, spk, AUDIO_BLOCK_SAMPLES);
+ 		mic = spk;
++	} else
++#endif
++	{
++		uint16_t gain = mic_gain_limit_q8(mic, AUDIO_BLOCK_SAMPLES, requested);
++		if (gain != 256u) {
++			for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
++				spk[i] = fxp_sat16(((int32_t)mic[i] * gain) / 256);
++			mic = spk;
++		}
+ 	}
+ 	dstar_ambe_encode(&r->codec, mic, raw);
+ 	if (mic == spk)
+@@ -292,6 +311,10 @@
+ 		r->rx_recovering = false;
+ 		r->rx_buffering = !sending;
+ 		dstar_ambe_reset(&r->codec);
++#if CONFIG_VOICE_MIC_AGC
++		if (sending && r->auto_gain_q8)
++			voice_mic_reset(&r->mic, r->auto_gain_q8);
++#endif
+ #if CONFIG_DSTAR_TX_EQ
+ 		dstar_tx_eq_reset(&r->tx_eq, sending ? LOAD(r->tx_eq_mode) : DSTAR_TX_EQ_NORMAL);
+ #endif
+@@ -546,9 +569,13 @@
+ 
+ static void tx_data(dstar_radio_t *r)
+ {
+-#if CONFIG_DSTAR_TX_EQ || (CONFIG_APRS && CONFIG_POSITION)
++#if CONFIG_DSTAR_TX_EQ || CONFIG_VOICE_MIC_AGC || (CONFIG_APRS && CONFIG_POSITION)
+ 	settings_t settings;
+ 	settings_read(&settings);
++#endif
++#if CONFIG_VOICE_MIC_AGC
++	// Only change modes between calls, after the old audio stream has stopped.
++	r->auto_gain_q8 = (settings.accent & SETTINGS_AUDIO_AGC) ? board.radio->voice_mic_q8 : 0;
+ #endif
+ #if CONFIG_DSTAR_TX_EQ
+ 	// Snapshot before audio starts: changing the menu takes effect on the next PTT.
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -14054,6 +14054,10 @@
+ 	unsigned starts, ends, voice;
+ 	m17_call_t call;
+ 	unsigned speech;
++#if CONFIG_VOICE_MIC_AGC
++	uint32_t hash;
++	unsigned blocks;
++#endif
+ } m17_far;
+ static m17_engine_t m17_far_eng;
+ static void m17_far_start(const m17_call_t *c, void *ctx) { (void)ctx; m17_far.starts++; m17_far.call = *c; }
+@@ -14062,6 +14066,11 @@
+ 	static const uint8_t filler[M17_STREAM_BYTES] = M17_C2_SILENCE;
+ 	(void)ctx;
+ 	m17_far.voice++;
++#if CONFIG_VOICE_MIC_AGC
++	if (++m17_far.blocks > 10 && m17_far.blocks <= 20)
++		for (unsigned i = 0; i < M17_STREAM_BYTES; i++)
++			m17_far.hash = (m17_far.hash ^ d[i]) * 16777619u;
++#endif
+ 	if (memcmp(d, filler, sizeof filler) != 0)
+ 		m17_far.speech++;
+ }
+@@ -14182,6 +14191,29 @@
+ 	req(RREQ_PTT, 0);
+ 	run(600);
+ 
++
++#if CONFIG_VOICE_MIC_AGC
++	// Same aligned signal, through PTT and the far M17 engine. The board opts in.
++	uint32_t agc_hash[4];
++	fake_radio.voice_mic_q8 = 1019u;
++	for (unsigned j = 0; j < 4; j++) {
++		bool on = j == 1 || j == 2;
++		CHECK(ui_svc_setting_set(UI_SET_MIC_AGC, on));
++		ui_svc_apply(UI_SET_MIC_AGC, on);
++		while (now % 120)
++			run(5);
++		m17_far.blocks = 0;
++		m17_far.hash = 2166136261u;
++		req(RREQ_PTT, 1);
++		run(1200);
++		req(RREQ_PTT, 0);
++		run(600);
++		CHECK(!hw.keyed && m17_far.blocks >= 20);
++		agc_hash[j] = m17_far.hash;
++	}
++	CHECK(agc_hash[0] != agc_hash[1] && agc_hash[1] == agc_hash[2] && agc_hash[3] == agc_hash[0]);
++	fake_radio.voice_mic_q8 = 0;
++#endif
+ 	// Quiet PCM is still valid voice input. A permanent lack of callbacks at startup must unkey after one retry.
+ 	aud.feed_signal = false;
+ 	req(RREQ_PTT, 1);
+@@ -14429,6 +14461,33 @@
+ 	CHECK(energy[2] > 12 * energy[1] && energy[2] < 50 * energy[1]);
+ 	CHECK(energy[3] * 100 > energy[2] * 90 && energy[3] * 100 < energy[2] * 110);
+ 	CHECK(energy[4] > 2 * energy[1] && energy[4] < 7 * energy[1]);
++
++#if CONFIG_VOICE_MIC_AGC
++	// The fixed preamp cannot change a call under AGC. Toggle in the middle of the
++	// second call, then verify that manual gain is restored on the following PTT.
++	uint32_t agc_hash[4];
++	fake_radio.voice_mic_q8 = 1019u;
++	for (unsigned j = 0; j < 4; j++) {
++		bool on = j == 1 || j == 2;
++		fake_radio.dstar_mic_preamp_q8 = j == 2 ? 0 : 8192u;
++		CHECK(ui_svc_setting_set(UI_SET_MIC_AGC, on));
++		ui_svc_apply(UI_SET_MIC_AGC, on);
++		while (now % 120)
++			run(5);
++		req(RREQ_PTT, 1);
++		run(200);
++		if (j == 1)
++			CHECK(ui_svc_setting_set(UI_SET_MIC_AGC, 0));
++		run(800);
++		req(RREQ_PTT, 0);
++		run(500);
++		CHECK(!hw.keyed && dstar_far.frames >= 30 && dstar_far.energy > 0);
++		agc_hash[j] = dstar_far.voice_hash;
++	}
++	CHECK(agc_hash[0] != agc_hash[1] && agc_hash[1] == agc_hash[2] && agc_hash[3] == agc_hash[0]);
++	fake_radio.voice_mic_q8 = 0;
++	radio_set_mic_gain(saved_gain);
++#endif
+ 	fake_radio.dstar_mic_preamp_q8 = 0;
+ #if CONFIG_DSTAR_TX_EQ
+ 	// Tone selection reaches the actual encoder, remains fixed for one PTT, and resets each call.

@@ -1,0 +1,934 @@
+diff --git a/core/codeplug/codeplug_modes.h b/core/codeplug/codeplug_modes.h
+index c64bfef..14bb6ee 100644
+--- a/core/codeplug/codeplug_modes.h
++++ b/core/codeplug/codeplug_modes.h
+@@ -60,6 +60,8 @@ bool radio_dstar_fits(void);
+ 
+ // Channel kinds: the first byte of a channel tag
+ #define CODEPLUG_KINDS(X) \
++	X(12, TETRA_TMO, "TETRA TMO", CONFIG_TETRA) \
++	X(13, TETRA_DMO, "TETRA DMO", CONFIG_TETRA) \
+ 	X(11, AUTO, "AUTO", CONFIG_MONITOR_SCAN) \
+ 	X(1, DMR_TRUNK, "T3", CONFIG_DMR_TRUNK)	/* DMR Tier III trunked (radio/radio_trunk.h) */ \
+ 	X(2, P25, "P25", CODEPLUG_RUNS_P25)	/* P25 conventional: the radio core runs it (core/radio/radio_p25.c) */ \
+diff --git a/core/hostlink/build_info.c b/core/hostlink/build_info.c
+index b41ca4f..3a645da 100644
+--- a/core/hostlink/build_info.c
++++ b/core/hostlink/build_info.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // What this build is, for VERSION in either listener (see build_info.h)
+ #include "config.h"
+ #include "hostlink/build_info.h"
+@@ -53,6 +54,9 @@ const char *build_start_now(void) { return lang_code(lang_find(0)); }
+ #endif
+ 
+ static const char features[] =
++#if CONFIG_TETRA
++	"TETRA,"
++#endif
+ #if CONFIG_FM
+ 	"FM,"
+ #endif
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index c386d78..08f6abc 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -784,6 +784,8 @@ static bool parked(const channel_t *ch)
+ 		return true;
+ 	}
+ 	// An AM channel runs on its record's FM, the receiver in AM (radio_am_channel): on a receiver that does AM
++	if (radio_mode_tetra(ch->mode))
++		return false;
+ 	if (ch->kind == CODEPLUG_KIND_AM) {
+ 		return !radio_am_capable();
+ 	}
+@@ -798,6 +800,12 @@ static bool channel_read(uint16_t number, channel_t *ch)
+ 	if (!codeplug_channel(number, ch)) {
+ 		return false;
+ 	}
++	if (CONFIG_TETRA && (ch->kind == CODEPLUG_KIND_TETRA_TMO || ch->kind == CODEPLUG_KIND_TETRA_DMO)) {
++		ch->rx_only = true;
++		ch->tx_hz = ch->rx_hz;
++		ch->mode = ch->kind == CODEPLUG_KIND_TETRA_DMO ? RADIO_MODE_TETRA_DMO : RADIO_MODE_TETRA_TMO;
++		return true;
++	}
+ 	if (ch->kind == CODEPLUG_KIND_AUTO) {
+ 		ch->rx_only = true;
+ 		ch->mode = RADIO_MODE_AUTO;
+@@ -1135,7 +1143,7 @@ static bool tune(radio_sm_t *sm, uint32_t now_ms)
+ #if CONFIG_AM_RX
+ 	sm->view.vfo_am = sm->view.vfo && (sm->vfo_am_mask & (1u << sm->view.vfo_index));
+ 	if (sm->view.vfo)
+-		sm->view.ch.rx_only = sm->view.vfo_am || sm->view.ch.mode == RADIO_MODE_AUTO || sm->vfo_ch.rx_only;
++		sm->view.ch.rx_only = sm->view.vfo_am || radio_mode_tetra(sm->view.ch.mode) || sm->view.ch.mode == RADIO_MODE_AUTO || sm->vfo_ch.rx_only;
+ #endif
+ 	radio_apply_nfm_rx(&sm->view.ch);
+ 	if (radio_listen_band(sm->view.ch.rx_hz)) {
+@@ -1174,13 +1182,24 @@ static bool tune(radio_sm_t *sm, uint32_t now_ms)
+ 		RADIO_MODE_DMR : RADIO_MODE_FM;
+ 	// P25, NXDN and YSF run with the board in its digital mode, the DMR stack stopped; a retune starts the engine over
+ 	bool air = air_mode(sm->view.ch.mode);
++	bool tetra = CONFIG_TETRA && radio_mode_tetra(sm->view.ch.mode);
++#if CONFIG_TETRA
++	if (tetra)
++		sm->view.ch.rx_only = true;
++	if (!sm->air_bench && radio_tetra_running() && !tetra)
++		radio_tetra_end();
++#endif
+ #if RADIO_MDC_RX
+-	if (air) {
++	if (air || tetra) {
+ 		// The FM sample copy shares the digital provider's interrupt. Release it before opening the provider.
+ 		mdc_rx_stop(sm);
+ 	}
+ #endif
+ 	bool air_same = false;
++#if CONFIG_TETRA
++	// A channel step within TETRA keeps the borrowed vocoder window and audio stream.
++	air_same = tetra && radio_tetra_running();
++#endif
+ 	if (air) {
+ 		mode = (radio_mode_t)sm->view.ch.mode;
+ #if CONFIG_P25
+@@ -1213,7 +1232,7 @@ static bool tune(radio_sm_t *sm, uint32_t now_ms)
+ 		air_stop(sm);		// to DMR: the engine closes and the vocoder's memory is back before DMR starts
+ 	}
+ #endif
+-	radio_mode_t board_mode = air ? RADIO_MODE_DMR : mode;
++	radio_mode_t board_mode = (air || tetra) ? RADIO_MODE_DMR : mode;
+ 	if (board_mode != sm->board_mode) {
+ 		sm->board_mode = board_mode;
+ 		board.radio->set_mode(board_mode);
+@@ -1230,8 +1249,17 @@ static bool tune(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ 	bool tuned = true;
+ 	if (!sm->view.am && !sm->view.bcast)
+-		tuned = board.radio->rx(sm->view.ch.rx_hz, air ? RADIO_BW_12K5 : (radio_bw_t)sm->view.ch.bw,
+-				mode != RADIO_MODE_FM ? &no_tone : &sm->view.ch.rx_tone);
++		tuned = board.radio->rx(sm->view.ch.rx_hz, (air || tetra) ? RADIO_BW_12K5 : (radio_bw_t)sm->view.ch.bw,
++				(tetra || mode != RADIO_MODE_FM) ? &no_tone : &sm->view.ch.rx_tone);
++#if CONFIG_TETRA
++	if (tetra && !sm->air_bench) {
++		sm->tetra_tuned = tuned ? sm->view.ch.rx_hz : 0;
++		if (tuned)
++			radio_tetra_select(sm->view.ch.rx_hz, sm->view.ch.mode == RADIO_MODE_TETRA_DMO);
++		else
++			radio_tetra_end();
++	}
++#endif
+ 	if (mode == RADIO_MODE_DMR) {
+ 		dmr_begin(sm);		// after set_mode(DMR): the modem only starts in DMR mode
+ 	}
+@@ -1607,6 +1635,8 @@ radio_vfo_copy_t radio_vfo_copy_check(const channel_t *ch, bool in_vfo)
+ 	if (in_vfo) {
+ 		return VFO_COPY_ALREADY;
+ 	}
++	if (radio_mode_tetra(ch->mode))
++		return board_in_band(ch->rx_hz, false) ? VFO_COPY_OK : VFO_COPY_OUT_OF_BAND;
+ 	if (ch->kind != CODEPLUG_KIND_NONE || (ch->mode == RADIO_MODE_DMR ? !CONFIG_VFO_DMR : !CONFIG_VFO_FM)) {
+ 		return VFO_COPY_NO_MODE;	// the VFO holds plain FM and DMR only
+ 	}
+@@ -1903,6 +1933,9 @@ static bool key_rf(const radio_sm_t *sm, uint32_t hz, radio_bw_t bw, uint8_t pow
+ #else
+ 	(void)sm;
+ #endif
++	if (radio_mode_tetra(sm->view.ch.mode) || sm->view.ch.kind == CODEPLUG_KIND_TETRA_TMO ||
++	    sm->view.ch.kind == CODEPLUG_KIND_TETRA_DMO)
++		return false;
+ 	if (sm->view.ch.mode == RADIO_MODE_AUTO || sm->view.ch.kind == CODEPLUG_KIND_AUTO)
+ 		return false;
+ 	if (!tx_limit_allows(hz)) {
+@@ -2004,6 +2037,8 @@ static uint8_t tx_check(const radio_sm_t *sm)
+ #endif
+ 	const channel_t *ch = &sm->view.ch;
+ 	uint32_t tx_hz = radio_tx_frequency(&sm->view);
++	if (radio_mode_tetra(ch->mode) || ch->kind == CODEPLUG_KIND_TETRA_TMO || ch->kind == CODEPLUG_KIND_TETRA_DMO)
++		return TXDENY_RX_ONLY;
+ 	if (sm->view.vfo_am)
+ 		return TXDENY_AM;
+ 	if (board_nfm_rx_only(ch->rx_hz) || board_nfm_rx_only(tx_hz))
+@@ -5000,7 +5035,7 @@ static void dmr_end(radio_sm_t *sm) { (void)sm; }
+ static bool scan_listens(const channel_t *ch, uint16_t number)
+ {
+ 	(void)number;
+-	if (parked(ch) || ch->kind == CODEPLUG_KIND_P25_TRUNK || ch->kind == CODEPLUG_KIND_DMR_TRUNK) {
++	if (radio_mode_tetra(ch->mode) || parked(ch) || ch->kind == CODEPLUG_KIND_P25_TRUNK || ch->kind == CODEPLUG_KIND_DMR_TRUNK) {
+ 		return false;
+ 	}
+ #if CONFIG_NXDN
+@@ -9336,6 +9371,7 @@ static void restore_vfo(radio_sm_t *sm, const settings_t *st, uint8_t idx)
+ 		v.mode == RADIO_MODE_NXDN && nxdn_ok() ? RADIO_MODE_NXDN :
+ 		v.mode == RADIO_MODE_YSF && ysf_ok() ? RADIO_MODE_YSF :
+ 		v.mode == RADIO_MODE_M17 && m17_ok() ? RADIO_MODE_M17 :
++		CONFIG_TETRA && radio_mode_tetra(v.mode) ? v.mode :
+ 		v.mode == RADIO_MODE_AUTO && CONFIG_MONITOR_SCAN ? RADIO_MODE_AUTO :
+ 		v.mode == RADIO_MODE_DSTAR && dstar_ok() ? RADIO_MODE_DSTAR : VFO_MODE_DEFAULT;
+ 	if (sm->vfo_ch.mode != v.mode) {
+@@ -11794,9 +11830,20 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+ // RX ownership is level-triggered: neither a full queue nor a fast Back can strand a session.
+ static void tetra_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+-	static uint32_t tuned;
+ 	static const subtone_t none = { TONE_NONE, 0 };
+-	if (!radio_tetra_requested()) {
++	if (radio_mode_tetra(sm->view.ch.mode) && !sm->air_bench) {
++		if (sm->standby || sm->power_off_req || sm->hotspot || sm->view.state == RS_TX || !sm->tetra_tuned)
++			return;
++		// The Tools screen may temporarily change protocol, frequency or scan state.
++		if (radio_tetra_requested()) {
++			sm->tetra_restore = true;
++		} else if (sm->tetra_restore) {
++			radio_tetra_select(sm->view.ch.rx_hz, sm->view.ch.mode == RADIO_MODE_TETRA_DMO);
++			sm->tetra_restore = false;
++		}
++		if (!radio_tetra_running() && !radio_tetra_begin())
++			return;
++	} else if (!radio_tetra_requested()) {
+ 		if (radio_tetra_running())
+ 			bench_leave(sm, now_ms);
+ 		return;
+@@ -11820,18 +11867,33 @@ static void tetra_tick(radio_sm_t *sm, uint32_t now_ms)
+ 			bench_leave(sm, now_ms);
+ 			return;
+ 		}
+-		tuned = 0;
++		sm->tetra_tuned = 0;
+ 	}
+ 	uint32_t hz = radio_tetra_hz();
+-	if (hz != tuned && board_in_band(hz, false) && board.radio->rx(hz, RADIO_BW_12K5, &none))
+-		tuned = hz;
++	if (hz != sm->tetra_tuned && board_in_band(hz, false) && board.radio->rx(hz, RADIO_BW_12K5, &none))
++		sm->tetra_tuned = hz;
+ }
+ #endif
+ 
+ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ {
+ #if CONFIG_TETRA
+-	if (radio_tetra_requested() || radio_tetra_running()) {
++	if (radio_mode_tetra(sm->view.ch.mode) && !sm->air_bench) {
++		if (req->type == RREQ_POWER_OFF || req->type == RREQ_STANDBY) {
++			radio_tetra_end();
++		} else if (req->type != RREQ_VOLUME && req->type != RREQ_VOLUME_HOLD && req->type != RREQ_VOLUME_OVERRIDE) {
++			if (radio_tetra_requested())
++				return;
++			switch (req->type) {
++			case RREQ_CH_STEP: case RREQ_ZONE_POS: case RREQ_ZONE: case RREQ_VFO:
++			case RREQ_VFO_STEP: case RREQ_VFO_SET: case RREQ_VFO_COPY: case RREQ_MODE:
++			case RREQ_VFO_STEP_SIZE: case RREQ_RETUNE: case RREQ_RELOAD: case RREQ_CLEAR_TEMP:
++			case RREQ_SETTINGS: case RREQ_BEEP:
++				break;
++			default: return;
++			}
++		}
++	} else if (radio_tetra_requested() || radio_tetra_running()) {
+ 		if (req->type == RREQ_POWER_OFF || req->type == RREQ_STANDBY) {
+ 			if (radio_tetra_running())
+ 				bench_leave(sm, now_ms);
+@@ -12433,7 +12495,7 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		if (busy || sm->view.ch.kind != CODEPLUG_KIND_NONE ||
+ 				(req->arg != RADIO_MODE_FM && req->arg != RADIO_MODE_DMR && req->arg != RADIO_MODE_P25 &&
+ 				 req->arg != RADIO_MODE_NXDN && req->arg != RADIO_MODE_YSF && req->arg != RADIO_MODE_M17 &&
+-				 req->arg != RADIO_MODE_DSTAR && !(CONFIG_MONITOR_SCAN && req->arg == RADIO_MODE_AUTO)) ||
++				 req->arg != RADIO_MODE_DSTAR && !(CONFIG_TETRA && radio_mode_tetra(req->arg)) && !(CONFIG_MONITOR_SCAN && req->arg == RADIO_MODE_AUTO)) ||
+ 				(req->arg == sm->view.ch.mode && req->arg2 == VFO_VARIANT_DEFAULT) ||
+ 				(req->arg == RADIO_MODE_FM && !(sm->view.vfo ? CONFIG_VFO_FM : CONFIG_FM)) ||
+ 				(req->arg == RADIO_MODE_DMR && (radio_listen_band(sm->view.ch.rx_hz) ||
+@@ -12442,6 +12504,8 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 				(req->arg == RADIO_MODE_NXDN && (!nxdn_ok() || radio_listen_band(sm->view.ch.rx_hz))) ||
+ 				(req->arg == RADIO_MODE_YSF && (!ysf_ok() || radio_listen_band(sm->view.ch.rx_hz))) ||
+ 				(req->arg == RADIO_MODE_M17 && (!m17_ok() || radio_listen_band(sm->view.ch.rx_hz))) ||
++				(radio_mode_tetra(req->arg) && (!sm->view.vfo || radio_listen_band(sm->view.ch.rx_hz) ||
++				                               board_nfm_rx_only(sm->view.ch.rx_hz))) ||
+ 				(req->arg == RADIO_MODE_DSTAR && (!sm->view.vfo || !dstar_ok() || radio_listen_band(sm->view.ch.rx_hz)))) {
+ 			break;
+ 		}
+@@ -12567,7 +12631,7 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		}
+ #endif
+ 		sm->power_off_req = true;
+-		sm->power_off_busy = CONFIG_DMR_DATA_CORE;	// data_tick clears it once the deregistration is out
++		sm->power_off_busy = CONFIG_DMR_DATA_CORE && !radio_mode_tetra(sm->view.ch.mode);	// data_tick clears it once the deregistration is out
+ 		break;
+ 	case RREQ_STANDBY:
+ 		standby_set(sm, req->arg != 0);
+@@ -13212,10 +13276,11 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ 	(void)own_rx;
+ #if CONFIG_AIR_RAW || CONFIG_TETRA
+-	if (sm->air_bench) {
++	if (sm->air_bench || radio_mode_tetra(sm->view.ch.mode)) {
+ #if CONFIG_TETRA
+ 		if (radio_tetra_running()) {
+ 			board.radio->status(&st);
++			sm->view.rssi_dbm = st.rssi_dbm;
+ 			radio_tetra_level(st.rssi_dbm);
+ 		}
+ #endif
+@@ -13511,7 +13576,7 @@ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ #if CONFIG_TETRA
+ 	tetra_tick(sm, now_ms);
+-	if (radio_tetra_running())
++	if (radio_tetra_running() || radio_mode_tetra(sm->view.ch.mode))
+ 		return;
+ #endif
+ #if CONFIG_MONITOR_SCAN
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 45fff01..151211d 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -474,6 +474,10 @@ typedef struct {
+ 	bool p25_talk;			// the transmission runs on the voice channel granted to us
+ #endif
+ #if CONFIG_AIR_RAW || CONFIG_TETRA
++#if CONFIG_TETRA
++	uint32_t tetra_tuned;		// last successful board tune, including a followed traffic carrier
++	bool tetra_restore;
++#endif
+ 	bool air_bench;			// the debug link's air interface bench has the modem (RREQ_AIR_BENCH)
+ 	bool bench_keyed;		// ... and the transmitter keyed for it (RREQ_AIR_TX)
+ 	uint16_t bench_max_ms;		// its cap
+diff --git a/core/radio/radio_tetra.c b/core/radio/radio_tetra.c
+index 1705fc0..18be530 100644
+--- a/core/radio/radio_tetra.c
++++ b/core/radio/radio_tetra.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Copyright (c) 2026 M17Forge contributors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // TETRA receive on the radio (radio_tetra.h). The tap's blocks come in the modem's task, which must not wait for a
+ // decoder: they go through a queue to a task of this module's own
+ #include "config.h"
+@@ -333,9 +334,11 @@ static void run(void *arg)
+ 			longest(&st.wait_us, t0 - done);
+ 			xSemaphoreTake(lock, portMAX_DELAY);
+ 			longest(&st.lock_us, hal_micros() - t0);
+-			tetra_rx_samples(&m->rx, &m->ring[t % RING], BLOCK);
++			if (tail == t) {
++				tetra_rx_samples(&m->rx, &m->ring[t % RING], BLOCK);
++				tail = t + BLOCK;
++			}
+ 			xSemaphoreGive(lock);
+-			tail = t + BLOCK;
+ 			done = hal_micros();
+ 			work += done - t0;
+ 			longest(&st.turn_us, done - t0);
+@@ -518,6 +521,29 @@ static tetra_rx_t *take(void)
+ 	return NULL;
+ }
+ 
++// Only the radio task selects a VFO / memory. Stop a tool search before retuning.
++void radio_tetra_select(uint32_t hz, bool direct)
++{
++	tetra_rx_t *rx = take();
++
++	unavailable = false;
++	keep.direct = direct;
++	keep.hz[direct] = hz;
++	if (!rx) {
++		fixed = true;
++		return;
++	}
++	// Drop old-channel samples at a decoder block boundary. The worker shares this mutex.
++	tail = head & ~(BLOCK - 1u);
++	taskENTER_CRITICAL();
++	pcm_tail = pcm_head;
++	primed = false;
++	taskEXIT_CRITICAL();
++	start_mode(rx);
++	mem->scan.stay = true;
++	xSemaphoreGive(lock);
++}
++
+ void ui_svc_tetra_run(bool on)
+ {
+ 	tetra_rx_t *rx = on ? NULL : take();
+@@ -537,7 +563,7 @@ bool ui_svc_tetra_view(tetra_view_t *v)
+ {
+ 	tetra_rx_t *rx;
+ 
+-	if ((requested && unavailable) || board.baseband == NULL || board.baseband->rx_wide_start == NULL)
++	if (unavailable || board.baseband == NULL || board.baseband->rx_wide_start == NULL)
+ 		return false;
+ 	rx = take();
+ 	if (rx == NULL) {			// about to start
+diff --git a/core/radio/radio_tetra.h b/core/radio/radio_tetra.h
+index f21040a..472fa6a 100644
+--- a/core/radio/radio_tetra.h
++++ b/core/radio/radio_tetra.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Copyright (c) 2026 M17Forge contributors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // TETRA receive on the radio (core/tetra, docs/spec/tetra.md): the receiver fed by the board's wide discriminator tap
+ // (hal_baseband_t.rx_wide_start) while Tools > TETRA is open. Receive only: the radio core holds the channel and
+ // refuses PTT meanwhile (RREQ_TETRA, radio_sm.c)
+@@ -14,6 +15,7 @@
+ 
+ // The radio task, with the modem held: false when the board or the memory can't
+ bool radio_tetra_begin(void);
++void radio_tetra_select(uint32_t hz, bool direct);
+ void radio_tetra_end(void);
+ bool radio_tetra_running(void);
+ bool radio_tetra_streaming(void);	// its audio stream is open: beeps are mixed into it
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 03d3ad3..bbe29fd 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -67,7 +67,7 @@ static const radio_view_t *view;
+ static const radio_view_t view_none;	// until the first tick (const: flash, not RAM)
+ static ui_frame_t stack[UI_STACK_MAX];
+ #if CONFIG_TETRA
+-static bool tetra_open, tetra_vfo_visited;
++static bool tetra_open;
+ void ui_tetra_entered(void) { tetra_open = true; }
+ #endif
+ static uint8_t sp;			// stack[sp] is on screen; stack[0] is Home
+@@ -2188,6 +2188,13 @@ static void quick_activate(int tile)
+ {
+ 	char label[20], value[12];
+ 	ui_st.quick_focus = (uint8_t)tile;
++#if CONFIG_TETRA
++	if (tile == 4 && radio_mode_tetra(view->ch.mode)) {
++		ui_pop();
++		ui_tetra_open();
++		return;
++	}
++#endif
+ 	uint8_t kind = ui_quick_kind(tile, view);
+ 	if (!ui_quick_tile(tile, view, &ui_st, label, sizeof label, value, sizeof value)) {
+ 		quick_unavailable(kind);
+@@ -2273,6 +2280,9 @@ static void quick_activate(int tile)
+ #if CONFIG_DSTAR
+ 			{ RADIO_MODE_DSTAR, 0, UI_FEAT_DSTAR },
+ #endif
++#if CONFIG_TETRA
++			{ RADIO_MODE_TETRA_TMO, 0, 0 }, { RADIO_MODE_TETRA_DMO, 0, 0 },
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 			{ RADIO_MODE_AUTO, 0, 0 },
+ #endif
+@@ -2286,15 +2296,8 @@ static void quick_activate(int tile)
+ 				current = i;
+ 		for (unsigned step = 1; step < count; step++) {
+ 			unsigned i = (current + step) % count;
+-#if CONFIG_TETRA
+-			// TETRA borrows the receiver without changing the VFO. Continue past it on the next press.
+-			if (i == 0 && view->vfo && !tetra_vfo_visited) {
+-				ui_pop();
+-				tetra_vfo_visited = ui_tetra_from_vfo(view->ch.rx_hz);
+-				break;
+-			}
+-			tetra_vfo_visited = false;
+-#endif
++			if (radio_mode_tetra(modes[i].mode) && !view->vfo)
++				continue;
+ 			if ((modes[i].feature == 0 || (features & modes[i].feature)) &&
+ 			    (modes[i].mode != RADIO_MODE_DMR || CONFIG_VFO_DMR) &&
+ 			    (modes[i].variant != VFO_VARIANT_AM || radio_am_vfo_allowed(view->ch.rx_hz)) &&
+@@ -3145,7 +3148,7 @@ bool ui_key_is_injected(void) { return injected_action; }
+ void ui_app_key(const input_event_t *ev)
+ {
+ #if CONFIG_TETRA
+-	if (ev->action == ACT_PTT && tetra_open) {
++	if (ev->action == ACT_PTT && (tetra_open || radio_mode_tetra(view->ch.mode))) {
+ 		if (ev->gesture == GESTURE_DOWN)
+ 			ui_toast(TR(DENY_WHY_TETRA, "TETRA: receive only"));
+ 		return;
+@@ -3598,7 +3601,8 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ 	if (tetra_open && !tetra_now)
+ 		ui_svc_tetra_run(false);
+ 	tetra_open = tetra_now;
+-	if (stack[sp].scr >= SCR_TETRA && stack[sp].scr <= SCR_TETRA_INFO && now - tetra_drawn >= 500u) {
++	if (((stack[sp].scr >= SCR_TETRA && stack[sp].scr <= SCR_TETRA_INFO) ||
++	     (sp == 0 && radio_mode_tetra(v->ch.mode))) && now - tetra_drawn >= 500u) {
+ 		tetra_drawn = now;
+ 		dirty = true;
+ 	}
+diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
+index 46c667c..abbff87 100644
+--- a/core/ui/ui_dual.c
++++ b/core/ui/ui_dual.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Dual watch (docs/ux/dual-watch.md): two channels on Home, A and B, each a channel of any zone or the VFO. One of
+ // them is selected: PTT transmits on it and the watch goes on after, and Home's keys (Up / Down, the knob, digits,
+ // quick settings) act on it as they act on the one channel of the single Home. The A/B key, Left / Right or # 1
+@@ -200,6 +201,8 @@ static uint8_t shown_mode(const channel_t *c)
+ {
+ 	if (!codeplug_kind_built(c->kind))
+ 		return c->mode;
++	if (c->kind == CODEPLUG_KIND_TETRA_TMO || c->kind == CODEPLUG_KIND_TETRA_DMO)
++		return c->kind == CODEPLUG_KIND_TETRA_DMO ? RADIO_MODE_TETRA_DMO : RADIO_MODE_TETRA_TMO;
+ 	if (c->kind == CODEPLUG_KIND_DPMR)
+ 		return RADIO_MODE_NXDN;
+ 	// The kinds a build runs: P25 (trunked too), NXDN and YSF
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 49842d6..687cc68 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -3380,7 +3380,7 @@ static void ced_air_read(uint16_t number, const channel_t *ch)
+ #if CONFIG_CHANNEL_EDIT
+ // The modes the Mode row steps through, in this order: FM, AM, DMR, P25, NXDN at 4800 and at 9600 bit/s,
+ // dPMR (receive only), YSF, M17 and D-STAR
+-enum { CM_FM, CM_AM, CM_DMR, CM_P25, CM_NXDN_4800, CM_NXDN_9600, CM_DPMR, CM_YSF, CM_M17, CM_DSTAR, CM_AUTO,
++enum { CM_FM, CM_AM, CM_DMR, CM_P25, CM_NXDN_4800, CM_NXDN_9600, CM_DPMR, CM_YSF, CM_M17, CM_DSTAR, CM_TETRA_TMO, CM_TETRA_DMO, CM_AUTO,
+        CM_COUNT,
+        CM_OTHER = 0xFF };
+ 
+@@ -3395,6 +3395,8 @@ static bool ced_cm_ok(uint8_t m, const channel_t *c)
+ 		return false;
+ #endif
+ 	switch (m) {
++	case CM_TETRA_TMO:
++	case CM_TETRA_DMO: return CONFIG_TETRA && !listen && !board_nfm_rx_only(c->rx_hz);
+ 	case CM_AUTO: return CONFIG_MONITOR_SCAN && !listen;
+ 	case CM_FM: return CONFIG_FM;
+ #if CONFIG_AM_RX
+@@ -3451,6 +3453,10 @@ static uint8_t ced_cm_now(const channel_t *c)
+ 		return CM_M17;
+ 	if (ced_is_dstar(c))
+ 		return CM_DSTAR;
++	if (c->kind == CODEPLUG_KIND_TETRA_TMO || c->mode == RADIO_MODE_TETRA_TMO)
++		return CM_TETRA_TMO;
++	if (c->kind == CODEPLUG_KIND_TETRA_DMO || c->mode == RADIO_MODE_TETRA_DMO)
++		return CM_TETRA_DMO;
+ 	if (c->kind == CODEPLUG_KIND_AUTO)
+ 		return CM_AUTO;
+ 	if (c->kind == CODEPLUG_KIND_AM)
+@@ -3531,6 +3537,12 @@ static void ced_cm_set(channel_t *c, uint8_t m)
+ 	c->kind = CODEPLUG_KIND_NONE;
+ 	c->system = CODEPLUG_SYSTEM_NONE;
+ 	switch (m) {
++	case CM_TETRA_TMO:
++	case CM_TETRA_DMO:
++		c->kind = m == CM_TETRA_DMO ? CODEPLUG_KIND_TETRA_DMO : CODEPLUG_KIND_TETRA_TMO;
++		c->mode = m == CM_TETRA_DMO ? RADIO_MODE_TETRA_DMO : RADIO_MODE_TETRA_TMO;
++		c->rx_only = true;
++		break;
+ 	case CM_AUTO:
+ 		c->kind = CODEPLUG_KIND_AUTO;
+ 		c->mode = RADIO_MODE_AUTO;
+@@ -3576,7 +3588,8 @@ static bool ced_drops_tag(void)
+ 	if (ced_orig.kind == CODEPLUG_KIND_NONE || ced_ch.kind == ced_orig.kind)
+ 		return false;
+ 	bool trunk = ced_orig.kind == CODEPLUG_KIND_DMR_TRUNK || ced_orig.kind == CODEPLUG_KIND_P25_TRUNK;
+-	bool to_mode = ced_ch.kind == CODEPLUG_KIND_AM || ced_ch.kind == CODEPLUG_KIND_DPMR || ced_is_p25(&ced_ch) || ced_is_nxdn(&ced_ch) || ced_is_ysf(&ced_ch) ||
++	bool to_mode = ced_ch.kind == CODEPLUG_KIND_TETRA_TMO || ced_ch.kind == CODEPLUG_KIND_TETRA_DMO ||
++		       ced_ch.kind == CODEPLUG_KIND_AM || ced_ch.kind == CODEPLUG_KIND_DPMR || ced_is_p25(&ced_ch) || ced_is_nxdn(&ced_ch) || ced_is_ysf(&ced_ch) ||
+ 		       ced_is_m17(&ced_ch) || ced_is_dstar(&ced_ch);
+ 	return trunk || !to_mode;
+ }
+@@ -3614,6 +3627,8 @@ static void ced_build(void)
+ 	bool air = p25 || nxdn || ysf || m17 || dstar;
+ 	bool am = ced_ch.kind == CODEPLUG_KIND_AM;	// receive only AM (radio_am.h): no sub-audio, VOX or burst; its record is a DMR stand-in
+ 	bool dpmr = ced_ch.kind == CODEPLUG_KIND_DPMR;	// receive only dPMR: as AM's rows, and no FM width
++	dpmr = dpmr || ced_ch.kind == CODEPLUG_KIND_TETRA_TMO || ced_ch.kind == CODEPLUG_KIND_TETRA_DMO ||
++	       radio_mode_tetra(ced_ch.mode);
+ 	am = am || dpmr;
+ 	bool dmr = CONFIG_DMR && ced_ch.mode == RADIO_MODE_DMR && !listen && !air && !am;
+ 	bool edit = CONFIG_CHANNEL_EDIT;
+@@ -3975,6 +3990,10 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 	}
+ #endif
+ 	case CE_MODE:
++		if (radio_mode_tetra(ch->mode)) {
++			sb_str(&b, ui_mode_name(ch->mode));
++			break;
++		}
+ 		// What the radio does with it: a listen band is AM or FM whatever the channel says
+ 		if (ced_is_p25(ch))
+ 			sb_str(&b, "P25");
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index d955a51..d9a28d0 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -322,7 +322,7 @@ void ui_sb_age(char *buf, size_t len, uint32_t ms);
+ 
+ #if CONFIG_TETRA
+ void ui_tetra_open(void);
+-bool ui_tetra_from_vfo(uint32_t hz);
++void ui_tetra_home(void);
+ void ui_tetra_entered(void);		// a TETRA screen is open: the receiver has the radio
+ #endif
+ 
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 8c53eb3..79343ec 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -672,6 +672,8 @@ static const char *mode_word(const radio_view_t *v)
+ 		}
+ 	}
+ #endif
++	if (radio_mode_tetra(v->ch.mode))
++		return v->ch.mode == RADIO_MODE_TETRA_DMO ? "DMO" : "TMO";
+ 	return v->ch.mode == RADIO_MODE_FM && v->am ? "AM" : ui_mode_name(v->ch.mode);
+ }
+ 
+@@ -4698,6 +4700,12 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+ 
+ void ui_draw_home(const radio_view_t *v, const ui_state_t *s)
+ {
++#if CONFIG_TETRA
++	if (radio_mode_tetra(v->ch.mode) && !s->entry) {
++		ui_tetra_home();
++		return;
++	}
++#endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
+ 	if (custom_ui_enabled()) {
+ 		if (v->state == RS_TX && !v->tx_auto && !v->aprs_tx && !sending_data(v) && !v->hotspot) {
+@@ -6428,6 +6436,21 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ 		sb_str(&b, v->ch.mode == RADIO_MODE_P25 ? tr(TRX(CHAN_LABEL_NAC, "NAC")) :
+ 			v->ch.mode == RADIO_MODE_NXDN ? "RAN" : "DG-ID");
+ 	}
++#if CONFIG_TETRA
++	if (radio_mode_tetra(v->ch.mode) && kind != QT_TO_VFO && kind != QT_BRIGHTNESS) {
++		if (kind == QT_MODE || tile == 4) {
++			sb_init(&b, label, label_len);
++			sb_chr(&b, (char)('1' + tile));
++			sb_str(&b, "TETRA");
++			sb_init(&b, value, value_len);
++			sb_str(&b, tile == 4 ? "..." : mode_word(v));
++			return true;
++		}
++		sb_init(&b, value, value_len);
++		sb_str(&b, kind == QT_POWER ? "RX" : "-");
++		return false;
++	}
++#endif
+ 	sb_init(&b, value, value_len);
+ 	switch (kind) {
+ 	case QT_POWER:
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index f60f2d4..12b120d 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -121,6 +121,8 @@ bool ui_svc_mode(uint8_t mode);			// radio_mode_t: the VFO's mode (a channel's g
+ // A channel mode's name as the screens show it (radio_mode_t). A name, never translated
+ static inline const char *ui_mode_name(uint8_t mode)
+ {
++	if (radio_mode_tetra(mode))
++		return mode == RADIO_MODE_TETRA_DMO ? "TETRA DMO" : "TETRA TMO";
+ 	if (mode == RADIO_MODE_AUTO)
+ 		return "AUTO";
+ 	if (mode == RADIO_MODE_YSF)
+diff --git a/core/ui/ui_svc_radio.c b/core/ui/ui_svc_radio.c
+index 690f93e..e14ac55 100644
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -364,7 +364,7 @@ bool ui_svc_mode(uint8_t mode)
+ 	if (mode != RADIO_MODE_FM && mode != RADIO_MODE_DMR && !(mode == RADIO_MODE_P25 && CONFIG_P25) &&
+ 	    !(mode == RADIO_MODE_NXDN && CONFIG_NXDN) && !(mode == RADIO_MODE_YSF && CONFIG_YSF) &&
+ 	    !(mode == RADIO_MODE_M17 && CONFIG_M17) && !(mode == RADIO_MODE_DSTAR && CONFIG_DSTAR) &&
+-	    !(mode == RADIO_MODE_AUTO && CONFIG_MONITOR_SCAN)) {
++	    !(mode == RADIO_MODE_AUTO && CONFIG_MONITOR_SCAN) && !(CONFIG_TETRA && radio_mode_tetra(mode))) {
+ 		return false;
+ 	}
+ 	radio_req_mode(mode);
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 38ae409..45f5c1e 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1819,7 +1819,7 @@ static bool air_conv_save(uint16_t number, uint16_t from, const channel_t *ch, c
+ }
+ #endif
+ 
+-#if CONFIG_AM_RX || CONFIG_MONITOR_SCAN || CONFIG_NXDN
++#if CONFIG_AM_RX || CONFIG_MONITOR_SCAN || CONFIG_NXDN || CONFIG_TETRA
+ // An AM, AUTO or dPMR channel: the base record in its safe stand-in shape, DMR and receive only, then the tag, which has
+ // no parameter block (channel-modes.md 2.3, 2.4). Uses job_ch
+ static bool rx_kind_save(uint16_t number, const channel_t *ch, uint16_t from)
+@@ -1851,8 +1851,11 @@ static void write_channel_job(void *ctx)
+ #if CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_DSTAR
+ 	done = job.air_set && air_conv_save(job.channel, from, &job.now, &job.air, job.air_own, &ok);
+ #endif
+-#if CONFIG_AM_RX || CONFIG_MONITOR_SCAN || CONFIG_NXDN
+-	if (!done && (job.now.kind == CODEPLUG_KIND_AM || job.now.kind == CODEPLUG_KIND_AUTO ||
++#if CONFIG_AM_RX || CONFIG_MONITOR_SCAN || CONFIG_NXDN || CONFIG_TETRA
++	if (!done && job.now.kind == CODEPLUG_KIND_NONE && radio_mode_tetra(job.now.mode))
++		job.now.kind = job.now.mode == RADIO_MODE_TETRA_DMO ? CODEPLUG_KIND_TETRA_DMO : CODEPLUG_KIND_TETRA_TMO;
++	if (!done && (job.now.kind == CODEPLUG_KIND_TETRA_TMO || job.now.kind == CODEPLUG_KIND_TETRA_DMO ||
++		      job.now.kind == CODEPLUG_KIND_AM || job.now.kind == CODEPLUG_KIND_AUTO ||
+ 		      job.now.kind == CODEPLUG_KIND_DPMR)) {
+ 		ok = rx_kind_save(job.channel, &job.now, from);
+ 		done = true;
+diff --git a/core/ui/ui_tetra.c b/core/ui/ui_tetra.c
+index 4504c95..b8670e3 100644
+--- a/core/ui/ui_tetra.c
++++ b/core/ui/ui_tetra.c
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Tools > TETRA (CONFIG_TETRA, core/tetra, docs/spec/tetra.md): the system heard, the group talking in big digits, and
+ // the last one. OK: network or direct mode, and the groups, to mark the ones to hear. Context key: what the network says
+ // about itself. Digits: a frequency
+@@ -121,7 +122,7 @@ static void sb_relay(sbuf_t *b, const tetra_view_t *v)
+ 
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
+ // Only the UI task renders these strings. Keep them off the task stack.
+-static bool bubble_view(const tetra_view_t *v, const char *net)
++static bool bubble_view(const tetra_view_t *v, const char *net, const char *home)
+ {
+ 	static char freq[24], title[48], detail[56], last[44], filter[48];
+ 	sbuf_t b;
+@@ -170,11 +171,11 @@ static bool bubble_view(const tetra_view_t *v, const char *net)
+ 	else
+ 		sb_str(&b, TR(TETRA_STATE_NO_VOICE, "No sound: no tables"));
+ 	return ui_bubble_tetra(v, net, freq, title, detail, last, filter,
+-		entry_n ? TR(APRS_HINT_TYPING, "0-9 type  OK set  Back") : TR(TETRA_HINT, "OK options  # info  Back"));
++		home ? home : entry_n ? TR(APRS_HINT_TYPING, "0-9 type  OK set  Back") : TR(TETRA_HINT, "OK options  # info  Back"));
+ }
+ #endif
+ 
+-static void tetra_draw(void)
++static void draw_receiver(const char *home)
+ {
+ 	const font_t *sm = ui_layout.small;
+ 	tetra_view_t v;
+@@ -190,10 +191,10 @@ static void tetra_draw(void)
+ 	else if (ok && v.cell)
+ 		sb_net(&b, &v);
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
+-	if (ok && bubble_view(&v, net))
++	if (ok && bubble_view(&v, net, home))
+ 		return;
+ #endif
+-	y = ui_draw_top(ui_view(), &ui_st, "TETRA", net) + 2;
++	y = ui_draw_top(ui_view(), &ui_st, home ? ui_mode_name(ui_view()->ch.mode) : "TETRA", net) + 2;
+ 	if (!ok) {
+ 		gfx_text(sm, 0, y, TR(TETRA_WHY_NO_RECEIVER, "Not on this radio"), ui_col.warn);
+ 		goto bottom;
+@@ -305,11 +306,26 @@ static void tetra_draw(void)
+ 		}
+ 	}
+ bottom:
+-	ui_draw_bottom(&ui_st, entry_n ? TR(APRS_HINT_TYPING, "0-9 type  OK set  Back") :
++	ui_draw_bottom(&ui_st, home ? home : entry_n ? TR(APRS_HINT_TYPING, "0-9 type  OK set  Back") :
+ 		TR(TETRA_HINT, "OK options  # info  Back"));
+ 	ui_draw_banner(&ui_st);
+ }
+ 
++static void tetra_draw(void) { draw_receiver(NULL); }
++
++void ui_tetra_home(void)
++{
++	const radio_view_t *view = ui_view();
++	static char caption[48];
++	sbuf_t b;
++
++	entry_n = 0;
++	sb_init(&b, caption, sizeof caption);
++	sb_str(&b, view->vfo ? "VFO" : view->ch.name);
++	sb_str(&b, view->ch.mode == RADIO_MODE_TETRA_DMO ? "  DMO  RX" : "  TMO  RX");
++	draw_receiver(caption);
++}
++
+ static bool tetra_key(const input_event_t *ev)
+ {
+ 	bool press = ev->gesture == GESTURE_PRESS;
+@@ -399,20 +415,6 @@ void ui_tetra_open(void)
+ 		ui_push(SCR_TETRA_VOICE, 0);
+ }
+ 
+-// From the VFO's mode tile: the VFO's frequency, in the mode it was left in, or the last cell where the setting says so
+-// (a frequency can still be typed). False where it can't
+-bool ui_tetra_from_vfo(uint32_t hz)
+-{
+-	tetra_view_t v;
+-
+-	if (!ui_svc_tetra_view(&v))
+-		return false;
+-	if (!v.vfo_last)
+-		ui_svc_tetra_tune(hz);
+-	ui_tetra_open();
+-	return true;
+-}
+-
+ // --- The options: the mode, the filter, private calls; then the groups: marked ones, then the latest heard. Digits type one ---
+ 
+ enum { G_MODE, G_SEARCH, G_MEMS, G_HEAR, G_PRIVATE, G_FIRST };	// the rows above the groups
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+index a3a051b..66583ca 100644
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -13,7 +13,13 @@
+ // board in RADIO_MODE_DMR, its modem chip's digital mode, docs/spec/p25.md 7, docs/spec/nxdn.md 6, docs/spec/ysf.md 8):
+ // set_mode never gets them
+ typedef enum { RADIO_MODE_FM, RADIO_MODE_DMR, RADIO_MODE_P25, RADIO_MODE_NXDN, RADIO_MODE_YSF, RADIO_MODE_M17,
+-	RADIO_MODE_DSTAR, RADIO_MODE_AUTO } radio_mode_t;
++	RADIO_MODE_DSTAR, RADIO_MODE_AUTO, RADIO_MODE_TETRA_TMO, RADIO_MODE_TETRA_DMO } radio_mode_t;
++
++// Append to the four-bit VFO mode. The board itself always runs the wide digital tap.
++static inline bool radio_mode_tetra(unsigned mode)
++{
++	return mode == RADIO_MODE_TETRA_TMO || mode == RADIO_MODE_TETRA_DMO;
++}
+ typedef enum { RADIO_BW_12K5, RADIO_BW_25K } radio_bw_t;
+ 
+ typedef enum { TONE_NONE, TONE_CTCSS, TONE_DCS, TONE_DCS_INV } tone_type_t;
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index e297e80..3179130 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -387,6 +387,9 @@ RCORE   := radioCoreTest.c $(CORE)/radio/radio_sm.c $(CORE)/codeplug/codeplug_ke
+            $(CORE)/radio/pa_sweep.c $(CORE)/radio/pa_keyrun.c \
+            $(POSLIB) $(CORE)/ui/ui_svc_position.c $(CORE)/ui/i18n.c
+ 
++radioCoreTestTetra: $(RCORE) $(wildcard $(CORE)/radio/*.h) $(CORE)/ui/ui_svc.h
++	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DCODEPLUG_DM32_ZONE_SCAN=1 -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 -DCONFIG_TETRA=1 -o $@ $(RCORE) -lm
++
+ radioCoreTest: CFLAGS += -DCODEPLUG_DM32_ZONE_SCAN=1
+ radioCoreTest: $(RCORE) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/dmr/dmrDataService.h \
+                $(CORE)/ui/ui_svc.h
+@@ -2215,7 +2218,7 @@ tetraFollowTest: tetraFollowTest.c $(TETRA) $(CORE)/tetra/tetra_follow.c $(wildc
+ 	$(CC) $(CFLAGS) -Wshadow -o $@ tetraFollowTest.c $(TETRA) $(CORE)/tetra/tetra_follow.c -lm
+ 
+ .PHONY: run-tetra
+-run-tetra: tetraScanTest tetraTest tetraFollowTest tetraRxTest tetraVoiceTest tetraDmoTest hrc7000AirTest
++run-tetra: radioCoreTestTetra tetraScanTest tetraTest tetraFollowTest tetraRxTest tetraVoiceTest tetraDmoTest hrc7000AirTest
+ 	@set -e; for t in $^; do ./$$t; done
+ 	python3 $(ROOT)/tools/tetra_tables.py --self-test
+ 
+@@ -2227,6 +2230,7 @@ tetraSim: uiSim.c $(UIDEPS) $(TETRA_UI) $(wildcard $(CORE)/tetra/*.h) $(CORE)/ui
+ 
+ .PHONY: check-tetra-ui
+ check-tetra-ui: tetraSim
++	@./tetraSim --geom 240x320i10x5 --script 'vfokey dlmode:ysf quick 4 expect:mode=tmo 4 expect:mode=dmo back expect:screen=home' --out /dev/null
+ 	@set -e; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
+ 	for theme in 0 1 9 12; do \
+ 		for state in call directcall search enc; do \
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 4553b2f..eca5f29 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1735,6 +1735,78 @@ static void test_power(void)
+ 	CHECK(sm.view.power == 1 && !sm.view.temporary);
+ }
+ 
++#if CONFIG_TETRA
++// The actual decoder is exercised by tetraDmoTest and tetraRxTest. Track the radio task's ownership here.
++#include "radio/radio_tetra.h"
++static bool tetra_live, tetra_tools, tetra_direct;
++static uint32_t tetra_hz;
++bool radio_tetra_begin(void) { return tetra_live = true; }
++void radio_tetra_end(void) { tetra_live = false; }
++bool radio_tetra_requested(void) { return tetra_tools; }
++bool radio_tetra_unavailable(void) { return false; }
++bool radio_tetra_running(void) { return tetra_live; }
++bool radio_tetra_streaming(void) { return false; }
++uint32_t radio_tetra_hz(void) { return tetra_hz; }
++void radio_tetra_level(int16_t dbm) { (void)dbm; }
++void radio_tetra_select(uint32_t hz, bool direct) { tetra_hz = hz; tetra_direct = direct; }
++
++static void run(uint32_t ms);
++static void test_tetra_channel(void)
++{
++	setup_codeplug();
++	add(3, "Direct", 446100000, RADIO_MODE_DMR, true, 0);
++	start();
++	const codeplug_tag_t tag = { .kind = CODEPLUG_KIND_TETRA_DMO, .system = CODEPLUG_SYSTEM_NONE };
++	CHECK(codeplug_tag_write(3, chans[3].name, &tag, NULL, 0));
++	req(RREQ_ZONE_POS, 2);
++	run(60);
++	CHECK(sm.view.ch.kind == 13 && sm.view.ch.mode == RADIO_MODE_TETRA_DMO && sm.view.ch.rx_only);
++	CHECK(tetra_live && tetra_direct && tetra_hz == 446100000 && hw_mode == RADIO_MODE_DMR);
++	req(RREQ_PTT, 1);
++	run(50);
++	req(RREQ_PTT, 0);
++	CHECK(!hw.tx_calls && !sm.ptt);
++	req(RREQ_VFO_COPY, 0);
++	CHECK(sm.view.vfo && sm.view.ch.mode == RADIO_MODE_TETRA_DMO);
++	req(RREQ_MODE, RADIO_MODE_TETRA_TMO);
++	req(RREQ_VFO_SET, 440100000);
++	run(50);
++	CHECK(tetra_live && !tetra_direct && tetra_hz == hw.rx_hz && tetra_hz == 440100000);
++	CHECK(sm.view.ch.rx_only && !sm.air_bench);
++	settings_t *saved = settings_begin();
++	CHECK(settings_vfo_mode(saved) == RADIO_MODE_TETRA_TMO);
++	settings_end(now);
++	tetra_tools = true;
++	tetra_hz = 442500000;
++	run(50);
++	CHECK(hw.rx_hz == tetra_hz);
++	tetra_tools = false;
++	run(50);
++	CHECK(hw.rx_hz == 440100000 && tetra_hz == hw.rx_hz);
++	req(RREQ_VFO_STEP, 1);
++	run(50);
++	CHECK(hw.rx_hz > 440100000 && hw.rx_hz == tetra_hz);
++	req(RREQ_MODE, RADIO_MODE_TETRA_DMO);
++	run(50);
++	CHECK(tetra_live && tetra_direct);
++	req(RREQ_POWER_OFF, 0);
++	run(50);
++	CHECK(!tetra_live && !sm.power_off_busy);
++	req(RREQ_POWER_OFF, 1);
++	run(50);
++	CHECK(tetra_live);
++	req(RREQ_MODE, RADIO_MODE_FM);
++	run(50);
++	CHECK(!tetra_live && hw_mode == RADIO_MODE_FM && !sm.view.ch.rx_only);
++	req(RREQ_VFO, 0);
++	run(50);
++	CHECK(tetra_live && tetra_direct);
++	req(RREQ_CH_STEP, -1);
++	run(50);
++	CHECK(!tetra_live && sm.view.channel_number == 2 && !hw.tx_calls);
++}
++#endif
++
+ static void test_vfo(void)
+ {
+ 	setup_codeplug();
+@@ -15513,6 +15585,9 @@ int main(int argc, char **argv)
+ 	test_deny_flash_then_tx();
+ 	test_timeout();
+ 	test_power();
++#if CONFIG_TETRA
++	test_tetra_channel();
++#endif
+ 	test_vfo();
+ 	test_vfo_quick_settings_kept();
+ #if CONFIG_NXDN || CONFIG_YSF
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 7b9b109..edbad62 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -3526,6 +3526,8 @@ static bool check(const char *kv, char *err, size_t len)
+ 	else if (strcmp(key, "mode") == 0) snprintf(got, sizeof got, "%s", view.ch.mode == RADIO_MODE_DMR ? "dmr" :
+ 								     view.ch.mode == RADIO_MODE_P25 ? "p25" :
+ 								     view.ch.mode == RADIO_MODE_NXDN ? "nxdn" :
++								     view.ch.mode == RADIO_MODE_TETRA_TMO ? "tmo" :
++								     view.ch.mode == RADIO_MODE_TETRA_DMO ? "dmo" :
+ 								     view.ch.mode == RADIO_MODE_DSTAR ? "dstar" :
+ 								     view.ch.mode == RADIO_MODE_YSF ? "ysf" : "fm");
+ 	else if (strcmp(key, "vfoaes") == 0) snprintf(got, sizeof got, "%ld", (long)ui_vfo_aes_id(&view));
+@@ -4151,7 +4153,9 @@ static bool run_token(char *t, char *err, size_t len)
+ 		return true;
+ 	}
+ 	if (strcmp(t, "dlmode") == 0 && arg != NULL) {	// set the channel or VFO's radio mode
+-		ui_svc_mode(strcmp(arg, "p25") == 0 ? RADIO_MODE_P25 : strcmp(arg, "nxdn") == 0 ? RADIO_MODE_NXDN :
++		ui_svc_mode(strcmp(arg, "tmo") == 0 ? RADIO_MODE_TETRA_TMO :
++			strcmp(arg, "dmo") == 0 ? RADIO_MODE_TETRA_DMO :
++			strcmp(arg, "p25") == 0 ? RADIO_MODE_P25 : strcmp(arg, "nxdn") == 0 ? RADIO_MODE_NXDN :
+ 			strcmp(arg, "ysf") == 0 ? RADIO_MODE_YSF :
+ 			strcmp(arg, "dstar") == 0 ? RADIO_MODE_DSTAR :
+ 			strcmp(arg, "dmr") == 0 ? RADIO_MODE_DMR : RADIO_MODE_FM);
+@@ -4928,6 +4932,10 @@ bool ui_svc_tetra_view(tetra_view_t *v)
+ 	if (!sim_tetra.heard[0].ssi)
+ 		sim_tetra_set("idle");
+ 	*v = sim_tetra_view;
++	if (radio_mode_tetra(view.ch.mode)) {
++		v->direct = view.ch.mode == RADIO_MODE_TETRA_DMO;
++		v->hz = view.ch.rx_hz;
++	}
+ 	v->filter = sim_tetra.filter;
+ 	v->private_calls = sim_tetra.follow.private_calls;
+ 	for (unsigned i = 0; i < TETRA_HEARD_MAX; i++)

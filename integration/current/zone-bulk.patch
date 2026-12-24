@@ -1,0 +1,338 @@
+diff --git a/core/codeplug/zone_edit.c b/core/codeplug/zone_edit.c
+index f2a6f61..55066d7 100644
+--- a/core/codeplug/zone_edit.c
++++ b/core/codeplug/zone_edit.c
+@@ -314,9 +314,40 @@ zone_edit_result_t zone_edit_delete(uint16_t zone)
+ static uint32_t applied;
+ static uint8_t last_result;
+ 
++// Replace only the ordered membership. A CPS edit or another queued write
++// invalidates the draft, even if the same zone index still exists.
++static zone_edit_result_t members_locked(const zone_op_t *op)
++{
++	if (op->members.serial != codeplug_serial())
++		return ZONE_EDIT_FAILED;
++	if (op->members.count > CODEPLUG_ZONE_MAX || op->members.count > codeplug_zone_capacity())
++		return ZONE_EDIT_FULL;
++	zone_edit_result_t r = load(op->zone);
++	if (r != ZONE_EDIT_OK)
++		return r;
++	work.count = 0;
++	for (uint16_t i = 0; i < op->members.count; i++) {
++		uint16_t num = op->members.channels[i];
++		if (!codeplug_channel(num, &probe))
++			return ZONE_EDIT_NO_CHANNEL;
++		r = zone_list_insert(&work, work.count, num, CODEPLUG_ZONE_MAX);
++		if (r != ZONE_EDIT_OK)
++			return r;
++	}
++	if (work.priority && zone_list_find(&work, work.priority) < 0)
++		work.priority = 0;
++	return write_back(op->zone);
++}
++
+ static zone_edit_result_t run(const zone_op_t *op, uint16_t *index)
+ {
+ 	switch (op->kind) {
++	case ZONE_OP_MEMBERS: {
++		storage_lock();
++		zone_edit_result_t result = members_locked(op);
++		storage_unlock();
++		return result;
++	}
+ 	case ZONE_OP_PRIORITY: {
+ 		storage_lock();
+ 		zone_edit_result_t result = load(op->zone);
+diff --git a/core/codeplug/zone_edit.h b/core/codeplug/zone_edit.h
+index c7ab78c..41ac2ad 100644
+--- a/core/codeplug/zone_edit.h
++++ b/core/codeplug/zone_edit.h
+@@ -57,7 +57,7 @@ zone_edit_result_t zone_edit_delete(uint16_t zone);
+ // One of the calls above as data, for a caller that hands the work to another task (the storage job)
+ typedef enum {
+ 	ZONE_OP_INSERT, ZONE_OP_REMOVE, ZONE_OP_MOVE, ZONE_OP_ADD_NEW, ZONE_OP_COPY, ZONE_OP_RENAME, ZONE_OP_DELETE,
+-	ZONE_OP_NEW, ZONE_OP_PRIORITY,
++	ZONE_OP_NEW, ZONE_OP_PRIORITY, ZONE_OP_MEMBERS,
+ } zone_op_kind_t;
+ 
+ typedef struct {
+@@ -68,7 +68,14 @@ typedef struct {
+ 	uint16_t channel;	// INSERT: the channel; ADD_NEW: the new channel's number
+ 	char name[CODEPLUG_NAME_LEN + 1];	// RENAME, NEW
+ 	uint16_t from;		// ADD_NEW: the channel ch is a copy of (a channel of a kind takes its tag), 0 = none
+-	channel_t ch;		// ADD_NEW
++	union {
++		channel_t ch;		// ADD_NEW
++		struct {
++			uint32_t serial;
++			uint16_t count;
++			uint16_t channels[CODEPLUG_ZONE_MAX];
++		} members;		// MEMBERS: owned snapshot for the asynchronous job
++	};
+ } zone_op_t;
+ 
+ // Run op. *index (may be NULL): COPY and NEW, the new zone's index; others, op->zone
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 1cefe84..d1f630b 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -1436,8 +1436,13 @@ static void chans_context(uint16_t i)
+ 
+ static const ui_scr_def_t channels_screen = {
+ 	.name = "zones", .flags = SF_LIST | SF_FILTER | SF_FIELD, .prefix = TRN(TITLE_ZONES, "Zones"),
++#if CONFIG_ZONE_EDIT
++	.hint = TRN(ZONE_HINT_SELECT_EDIT, TEXT_ALT_OPEN "OK select zone  # edit zone  0-9 find"
++		TEXT_ALT_NEXT "OK select  # edit" TEXT_ALT_CLOSE),
++#else
+ 	.hint = TRN(ZONE_HINT_LIST, TEXT_ALT_OPEN "OK go  # channels  0-9 find"
+ 		TEXT_ALT_NEXT "OK go  # channels" TEXT_ALT_CLOSE),
++#endif
+ 	.empty = TRN(ZONE_EMPTY_NO_ZONES, "No zones"),
+ 	.count = ui_filter_count, .item = chans_item, .select = chans_select, .context = chans_context,
+ 	.enter = chans_enter,
+@@ -1588,6 +1593,9 @@ static uint16_t zone_cached = 0xFFFF;
+ static uint16_t zone_focus_num;		// the channel the zone's list focuses when it shows again (ui_menus_resume)
+ static uint16_t ze_zone;		// the zone the editor's screens work on (the zone list's index)
+ static zone_op_t ze_op;			// the change handed to the storage job (ui_svc_zone_edit)
++static zone_t ze_z;
++static uint32_t zb_serial;
++static bool zb_dirty;
+ static char ze_msg[CODEPLUG_NAME_LEN + 24];	// the editor's toasts
+ static char ze_name[CODEPLUG_NAME_LEN + 1];	// a zone name being typed (Rename, Create New Zone)
+ 
+@@ -1722,6 +1730,8 @@ static void zone_item(uint16_t i, ui_item_t *it)
+ #if CONFIG_ZONE_EDIT
+ 	if (zone_edit_row(raw) != NULL) {
+ 		str_copy(it->label, sizeof it->label, zone_edit_row(raw));
++		if (!raw)
++			str_copy(it->value, sizeof it->value, TR(ZONE_BULK_OPEN, "Hold OK: bulk"));
+ 		return;
+ 	}
+ #endif
+@@ -1745,6 +1755,21 @@ static void zone_item(uint16_t i, ui_item_t *it)
+ static void zone_context(uint16_t i)
+ {
+ 	uint16_t raw = ui_filter_raw(i);
++	if (!raw) {
++		if (ui_svc_zone_pending()) {
++			ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
++			return;
++		}
++		ze_zone = ui_frame()->arg;
++		zb_serial = codeplug_serial();
++		zb_dirty = false;
++		if (!codeplug_zone(ze_zone, &ze_z) || zb_serial != codeplug_serial()) {
++			ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
++			return;
++		}
++		ui_push(SCR_ZBULK, ze_zone);
++		return;
++	}
+ 	if (zone_edit_row(raw) != NULL)
+ 		return;
+ 	ze_zone = ui_frame()->arg;
+@@ -1759,6 +1784,10 @@ static void zone_select(uint16_t i, bool hold)
+ 	uint16_t raw = ui_filter_raw(i);
+ #if CONFIG_ZONE_EDIT
+ 	if (zone_edit_row(raw) != NULL) {
++		if (!raw && hold) {
++			zone_context(i);
++			return;
++		}
+ 		ze_zone = zi;
+ 		ui_push(raw == 0 ? SCR_ZPICK : SCR_ZONEEDIT, zi);
+ 		return;
+@@ -2255,7 +2284,8 @@ uint8_t ui_menus_zones_moved(ui_frame_t *stack, uint8_t sp, uint32_t from, uint3
+ 			f->arg = out;
+ 		}
+ #if CONFIG_ZONE_EDIT
+-		else if (f->scr == SCR_ZCHANNEL || f->scr == SCR_ZPICK || f->scr == SCR_ZONEEDIT || f->scr == SCR_ZONEDEL) {
++		else if (f->scr == SCR_ZCHANNEL || f->scr == SCR_ZPICK || f->scr == SCR_ZBULK ||
++		         f->scr == SCR_ZONEEDIT || f->scr == SCR_ZONEDEL) {
+ 			if (!ze_ok)
+ 				return (uint8_t)(i - 1u);
+ 		}
+@@ -5534,8 +5564,6 @@ static const ui_scr_def_t contact_edit_screen = {
+ // zone as these screens show it, read when one opens and changed as the change is posted, so it is right before the
+ // job has run
+ 
+-static zone_t ze_z;
+-
+ static void ze_read(void)
+ {
+ 	if (!codeplug_zone(ze_zone, &ze_z))
+@@ -5659,6 +5687,97 @@ static const ui_scr_def_t zchan_screen = {
+ 	.count = zchan_count, .item = zchan_item, .select = zchan_select, .title = zchan_title, .enter = zchan_enter,
+ };
+ 
++// Bulk membership uses the same searchable channel numbers as Add channel.
++// ze_z belongs to the open editor. Filtering never reloads that draft.
++static const char *zb_title(void)
++{
++	sbuf_t b;
++	sb_init(&b, ze_msg, sizeof ze_msg);
++	if (zb_dirty)
++		sb_str(&b, "* ");
++	sb_str(&b, ze_z.name);
++	sb_chr(&b, ' ');
++	sb_u32(&b, ze_z.count, 1);
++	sb_chr(&b, '/');
++	sb_u32(&b, codeplug_zone_capacity(), 1);
++	return ze_msg;
++}
++
++static bool zb_label(uint16_t raw, char *buf, uint8_t len)
++{
++	char name[CODEPLUG_NAME_LEN + 1];
++	if (!codeplug_channel_name(raw + 1u, name))
++		return false;
++	ch_label(raw + 1u, name, buf, len);
++	return true;
++}
++
++static bool zb_used(uint16_t raw) { return codeplug_channel_used(raw + 1u); }
++
++static void zb_each(ui_raw_fn fn, void *ctx, bool labels)
++{
++	ch_rows(0, NULL, fn, ctx, labels);
++}
++
++static void zb_item(uint16_t i, ui_item_t *it)
++{
++	uint16_t raw = ui_filter_raw(i);
++	if (!zb_label(raw, it->label, sizeof it->label))
++		return;
++	int at = zone_list_find(&ze_z, raw + 1u);
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	sb_chr(&b, '[');
++	if (at >= 0)
++		sb_u32(&b, at + 1u, 1);
++	else
++		sb_chr(&b, ' ');
++	sb_chr(&b, ']');
++}
++
++static void zb_select(uint16_t i, bool hold)
++{
++	if (zb_serial != codeplug_serial()) {
++		ui_pop();
++		ui_toast(TR(ZONE_BULK_CHANGED, "Zone changed: reopen"));
++		return;
++	}
++	if (hold) {
++		if (zb_dirty) {
++			zone_op_t *op = ze_op_new(ZONE_OP_MEMBERS, 0);
++			op->members.serial = zb_serial;
++			op->members.count = ze_z.count;
++			memcpy(op->members.channels, ze_z.channels, ze_z.count * sizeof ze_z.channels[0]);
++			if (!ze_post())
++				return;
++		}
++		ui_pop();
++		ui_filter_reset();
++		return;
++	}
++	uint16_t num = ui_filter_raw(i) + 1u;
++	int at = zone_list_find(&ze_z, num);
++	if (at >= 0)
++		zone_list_remove(&ze_z, (uint16_t)at);
++	else if (zone_list_insert(&ze_z, ze_z.count, num, codeplug_zone_capacity()) != ZONE_EDIT_OK) {
++		ui_toast(TR(ZONE_TOAST_FULL, "Zone full"));
++		return;
++	}
++	const zone_t *saved = zone_of_frame();
++	zb_dirty = saved->count != ze_z.count ||
++	           memcmp(saved->channels, ze_z.channels, ze_z.count * sizeof ze_z.channels[0]) != 0;
++	ui_dirty();
++}
++
++static const ui_scr_def_t zbulk_screen = {
++	.name = "zbulk", .flags = SF_LIST | SF_FILTER, .title = zb_title,
++	.hint = TRN(HINT_OK_CHANGE_HOLD_OK_SAVE, TEXT_ALT_OPEN "OK change  hold OK save  Back"
++		TEXT_ALT_NEXT "OK change  hold OK save" TEXT_ALT_CLOSE),
++	.count = ui_filter_count, .item = zb_item, .select = zb_select,
++	.filter = &(const ui_filter_def_t){ .raw_count = codeplug_channel_count, .raw_label = zb_label,
++		.raw_each = zb_each, .raw_used = zb_used },
++};
++
+ // --- Add channel: the stored channels the zone doesn't hold (raw r: channel r + 1) ---
+ static uint16_t zpick_raw_count(void)
+ {
+@@ -12020,6 +12139,7 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #endif
+ #if CONFIG_ZONE_EDIT
+ 	[SCR_ZCHANNEL] = &zchan_screen, [SCR_ZPICK] = &zpick_screen, [SCR_ZONEEDIT] = &zopt_screen,
++	[SCR_ZBULK] = &zbulk_screen,
+ 	[SCR_ZONEDEL] = &zdel_screen, [SCR_CHZONES] = &chz_screen,
+ #endif
+ #if CONFIG_DMR
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 5e685e2..60a6519 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -89,6 +89,9 @@ typedef enum {
+ #if CONFIG_MONITOR_SCAN
+ 	SCR_AUTO_SITE,
+ #endif
++#if CONFIG_ZONE_EDIT
++	SCR_ZBULK,
++#endif
+ #if CONFIG_DTMF_MEMORY && CONFIG_DTMF
+ 	SCR_DTMF_MEMORY,
+ #endif
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 9c5fe56..2cebeb1 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1563,6 +1563,13 @@ static const flow_t flows[] = {
+ 	{ "25 add channel 20 after the channel in use", "", "ok 4 ctx 2 ok 2 0 ok",
+ 	  "screen=zone writes=1 toast=Added_to focus=04_", 8, true },
+ 	{ "25 add channel offers only what the zone doesn't hold", "ok 4 ctx 2", "ok", "screen=zpick count=24", 1, false },
++	{ "25 bulk membership lists every memory", "ok 4 ctx 2", "long:ok", "screen=zbulk count=40 writes=0", 1, false },
++	{ "25 bulk membership stages changes and cancels", "ok 4 ctx 2 long:ok", "ok down ok expect:writes=0 back",
++	  "screen=zone writes=0", 4, false },
++	{ "25 bulk remove one and add two in one write", "ok 4 ctx 2 long:ok", "ok up ok up ok long:ok",
++	  "screen=zone writes=1 count=19", 6, true },
++	{ "25 unchanged bulk membership writes nothing", "ok 4 ctx 2 long:ok", "up ok ok long:ok",
++	  "screen=zone writes=0 count=18", 4, false },
+ 	{ "25 remove from zone", "ok 4 ctx ctx", ZC_REMOVE_KEY, "screen=zone writes=1 toast=Removed_from_Local", 1, true },
+ 	{ "26 copy the zone in use", "", "ok 4 ctx up up up up ok 2",
+ 	  "screen=zones count=6 writes=1 toast=Copied_as_Local_repeater_2", 9, true },
+diff --git a/tests/host/zoneEditTest.c b/tests/host/zoneEditTest.c
+index 02b6aba..8856b4e 100644
+--- a/tests/host/zoneEditTest.c
++++ b/tests/host/zoneEditTest.c
+@@ -156,6 +156,32 @@ static void test_codeplug(void)
+ 	boot_again();
+ 	CHECK(codeplug_zone(1, &z) && z.priority == 1);
+ 	CHECK(codeplug_zone(0, &z) && z.priority == 0);
++	zone_op_t members = { .kind = ZONE_OP_MEMBERS, .zone = 1,
++		.members = { .serial = codeplug_serial(), .count = 4, .channels = { 21, 1, 6, 2 } } };
++	CHECK(zone_edit_apply(&members, NULL) == ZONE_EDIT_OK);
++	CHECK(holds(1, (const uint16_t[]){ 21, 1, 6, 2 }, 4));
++	CHECK(codeplug_zone(1, &z) && z.priority == 1);
++	CHECK(codeplug_channel(20, &c) && codeplug_channel(3, &c));
++	CHECK(holds(0, (const uint16_t[]){ 1, 2, 3, 4, 5, 6, 20, 21 }, 8));
++	CHECK(zone_edit_apply(&members, NULL) == ZONE_EDIT_FAILED); // stale draft
++	members.members.serial = codeplug_serial();
++	members.members.channels[3] = 1;
++	CHECK(zone_edit_apply(&members, NULL) == ZONE_EDIT_IN_ZONE);
++	members.members.channels[3] = 99;
++	CHECK(zone_edit_apply(&members, NULL) == ZONE_EDIT_NO_CHANNEL);
++	members.members.count = CODEPLUG_ZONE_MAX + 1;
++	CHECK(zone_edit_apply(&members, NULL) == ZONE_EDIT_FULL);
++	CHECK(holds(1, (const uint16_t[]){ 21, 1, 6, 2 }, 4));
++	members.members.count = 0;
++	CHECK(zone_edit_apply(&members, NULL) == ZONE_EDIT_OK);
++	CHECK(codeplug_zone(1, &z) && !z.count && !z.priority);
++	members.members.serial = codeplug_serial();
++	members.members.count = 3;
++	memcpy(members.members.channels, (const uint16_t[]){ 20, 1, 3 }, 3 * sizeof(uint16_t));
++	CHECK(zone_edit_apply(&members, NULL) == ZONE_EDIT_OK);
++	CHECK(zone_edit_apply(&priority, NULL) == ZONE_EDIT_OK);
++	boot_again();
++	CHECK(holds(1, (const uint16_t[]){ 20, 1, 3 }, 3));
+ 	// Add, move, remove
+ 	uint32_t s0 = codeplug_serial();
+ 	CHECK(zone_edit_insert(1, 1, 21) == ZONE_EDIT_OK);

@@ -1,0 +1,2816 @@
+diff --git a/boards/dm32/board.c b/boards/dm32/board.c
+index b79365e..3667418 100644
+--- a/boards/dm32/board.c
++++ b/boards/dm32/board.c
+@@ -97,6 +97,9 @@ static uint8_t dmr_replay[AMBE_REPLAY_BYTES] __attribute__((section(".dmr_replay
+ 
+ const board_t board = {
+ 	.name = "DM-32UV",
++#if CONFIG_RTC
++	.rtc_read = hrc_rtc_read, .rtc_set = hrc_rtc_set,
++#endif
+ 	// CAP_DTMF_SIDE_ON_AIR: a digit takes the microphone off the analog FM path, and then what the codec plays goes on
+ 	// air too (radio_dm32.c, tx_tone_side; hardware-dm32.md 9)
+ 	.caps = CAP_KEYPAD | CAP_ENCODER | (CONFIG_GPS ? CAP_GPS : 0) | (CONFIG_DMR ? CAP_DMR | CAP_BEEP_NOT_ON_AIR : 0) |
+diff --git a/boards/dm32/config.mk b/boards/dm32/config.mk
+index 3ace6cd..ced0c1a 100644
+--- a/boards/dm32/config.mk
++++ b/boards/dm32/config.mk
+@@ -34,6 +34,7 @@ CONFIG_DIGITAL_RX_TRIM ?= $(CONFIG_DMR)
+ CONFIG_RX_EXT_ON ?= y
+ CONFIG_RSSI_GRAPH ?= y
+ # Frequency Scan and Morse are ordinary tools; explicit build switches can omit either.
++CONFIG_RTC ?= y
+ CONFIG_MONITOR_SCAN ?= $(if $(and $(filter y,$(CONFIG_FM)),$(filter y,$(CONFIG_VFO))),y,n)
+ CONFIG_CW ?= $(if $(and $(filter y,$(CONFIG_FM)),$(filter y,$(CONFIG_VFO)),$(filter y,$(CONFIG_BEEP))),y,n)
+ # Conventional P25 DES-OFB is available when both of its dependencies are enabled.
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index d35975b..6cd4d52 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -8,6 +8,7 @@
+ // interrupts off (the bus's crit_enter); a frame takes about 50 us.
+ #include "dm32.h"
+ #include "config.h"
++#include <string.h>
+ #include "pins.h"
+ #include "platform.h"
+ #include "hal_time.h"
+@@ -390,6 +391,9 @@ static void dmr_disarm(void)
+ }
+ 
+ #if CONFIG_MONITOR_SCAN
++static fd6818_freq_copy_snap_t copy_snapshot;
++static void css_words(bool dcs);
++
+ static bool monitor_rx_only(bool on)
+ {
+ 	if (on && (transmitting || dmr_keyed))
+@@ -402,52 +406,185 @@ static bool monitor_rx_only(bool on)
+ 	return true;
+ }
+ 
+-static bool frequency_copy(bool seek)
++static bool vhf_counter_active, counter_busy;
++static uint16_t counter_saved;
++static uint32_t counter_baseline, counter_previous, counter_started;
++
++static uint32_t counter_word(uint16_t high)
+ {
+-	if (seek && (!monitor_tx_blocked() || mode != RADIO_MODE_FM || !have_rx || rf_unlocked))
++	return ((uint32_t)(high & 0x07ffu) << 16) | fd6818_read(&fd, 0x0E);
++}
++
++static void counter_begin(void)
++{
++	// Stock NRFB 01.050 starts the frequency counter with this pair.
++	fd6818_write(&fd, 0x32, 0x0244u);
++	fd6818_write(&fd, 0x32, 0x0245u);
++	counter_busy = (fd6818_read(&fd, 0x0D) & 0x8000u) != 0;
++	counter_started = hal_millis();
++}
++
++static bool vhf_frequency_copy(bool seek)
++{
++	if (!seek) {
++		if (vhf_counter_active)
++			fd6818_write(&fd, 0x32, counter_saved & ~1u);
++		vhf_counter_active = false;
++		return true;
++	}
++	if (!rf_b || !monitor_tx_blocked() || mode != RADIO_MODE_FM || !have_rx || rf_unlocked)
+ 		return false;
+-	// FD6818 REG_32 controls its frequency search. Keep the board's configured search interval.
+-	uint16_t control = fd6818_read(&fd, 0x32);
+-	fd6818_write(&fd, 0x32, (control & ~1u) | seek);
++	counter_saved = fd6818_read(&fd, 0x32);
++	counter_baseline = counter_word(fd6818_read(&fd, 0x0D));
++	counter_previous = 0;
++	vhf_counter_active = true;
++	counter_begin();
+ 	return true;
+ }
+ 
++static uint32_t vhf_frequency_copy_hz(void)
++{
++	if (!vhf_counter_active)
++		return 0;
++	uint16_t hi = fd6818_read(&fd, 0x0D);
++	counter_busy |= (hi & 0x8000u) != 0;
++	if ((hi & 0x8000u) || hal_millis() - counter_started < 200u)
++		return 0;
++	uint32_t word = counter_word(hi);
++	if (hi != fd6818_read(&fd, 0x0D))
++		return 0;
++	if (!counter_busy && word == counter_baseline)
++		return 0;
++	uint32_t diff = word > counter_previous ? word - counter_previous : counter_previous - word;
++	if (counter_previous && diff < 500u)
++		return (word + 62u) * 10u; // Stock NRFB 01.050 VHF correction.
++	counter_previous = word;
++	counter_baseline = word;
++	counter_begin();
++	return 0;
++}
++
++static bool frequency_copy(bool seek)
++{
++	if (seek && (!monitor_tx_blocked() || mode != RADIO_MODE_FM || !have_rx || rf_unlocked || asleep))
++		return false;
++	if (!seek)
++		fd6818_freq_copy_end(&fd, &copy_snapshot);
++	if (vhf_counter_active || (rf_b && have_rx && rx_hz < 200000000u))
++		return vhf_frequency_copy(seek);
++	return !seek || fd6818_freq_copy_begin(&fd, &copy_snapshot);
++}
++
+ static uint32_t frequency_copy_hz(void)
+ {
+-	uint16_t high = fd6818_read(&fd, 0x0D);
+-	if (high & 0x8000u)
++	if (vhf_counter_active)
++		return vhf_frequency_copy_hz();
++	return fd6818_freq_copy_poll_hz(&fd);
++}
++
++#if CONFIG_SUBTONE
++static uint16_t copy_ctcss_window[5];
++static uint8_t copy_ctcss_count, copy_ctcss_pos;
++static uint16_t copy_ctcss_previous, copy_ctcss_candidate;
++static uint32_t copy_subaudio_ms;
++static bool copy_subaudio_armed;
++
++static void copy_subaudio_arm(void)
++{
++	css_words(true);
++	(void)fd6818_freq_copy_tone_begin(&fd, &copy_snapshot);
++	copy_subaudio_ms = hal_millis();
++	copy_subaudio_armed = true;
++}
++
++static uint16_t copy_ctcss_match(int hz_x10, int tolerance)
++{
++	for (unsigned i = 0; i < TONES_CTCSS_COUNT; ++i) {
++		int diff = hz_x10 - tones_ctcss[i];
++		if (diff >= -tolerance && diff <= tolerance)
++			return tones_ctcss[i];
++	}
++	return 0;
++}
++
++static uint16_t copy_ctcss_median(uint16_t count)
++{
++	copy_ctcss_window[copy_ctcss_pos] = count;
++	copy_ctcss_pos = (copy_ctcss_pos + 1u) % 5u;
++	if (copy_ctcss_count < 5u && ++copy_ctcss_count < 5u)
+ 		return 0;
+-	return (((uint32_t)(high & 0x07FFu) << 16) | fd6818_read(&fd, 0x0E)) * 10u;
++	uint16_t sorted[5];
++	memcpy(sorted, copy_ctcss_window, sizeof sorted);
++	for (unsigned i = 1; i < 5u; ++i) {
++		uint16_t sample = sorted[i];
++		unsigned j = i;
++		while (j && sorted[j - 1u] > sample) {
++			sorted[j] = sorted[j - 1u];
++			--j;
++		}
++		sorted[j] = sample;
++	}
++	return sorted[2];
+ }
++#endif
+ 
+ static subtone_t frequency_copy_tone(bool start)
+ {
+ #if CONFIG_SUBTONE
+ 	if (start) {
+-		// Start broadband sub-audio detection on the newly tuned FM channel.
+-		fd6818_set_state(&fd, FD6818_STATE_IDLE);
+-		fd6818_write(&fd, FD6818_REG_SUBAUDIO, 0x0300);
+-		fd6818_set_state(&fd, FD6818_STATE_RX);
++		copy_ctcss_count = copy_ctcss_pos = 0;
++		copy_ctcss_candidate = 0;
++		copy_subaudio_ms = hal_millis();
++		copy_subaudio_armed = false;
++		if (!rf_b)
++			copy_subaudio_arm();
+ 		return (subtone_t){0};
+ 	}
++	if (rf_b) {
++		uint32_t age = hal_millis() - copy_subaudio_ms;
++		if (!copy_subaudio_armed) {
++			if (age >= 100u)
++				copy_subaudio_arm();
++			return (subtone_t){0};
++		}
++		if (age < 500u)
++			return (subtone_t){0};
++	}
+ 	uint16_t dcs_value;
+ 	fd6818_tone_t dcs = fd6818_scan_dcs(&fd, tones_dcs, TONES_DCS_COUNT, &dcs_value);
+ 	if (dcs != FD6818_TONE_NONE)
+ 		return (subtone_t){ dcs == FD6818_TONE_DCS ? TONE_DCS : TONE_DCS_INV, dcs_value };
+ 	uint16_t code = fd6818_read(&fd, 0x68);
+-	if (!(code & 0x8000u)) {
+-		int value = ((code & 0x1FFFu) * 125000u + 129055u) / 258111u;
+-		for (unsigned i = 0; i < TONES_CTCSS_COUNT; ++i) {
+-			int diff = value - tones_ctcss[i];
+-			if (diff >= -8 && diff <= 8)
+-				return (subtone_t){ TONE_CTCSS, tones_ctcss[i] };
+-		}
++	if (code & 0x8000u) {
++		copy_ctcss_candidate = 0;
++		copy_ctcss_count = copy_ctcss_pos = 0;
++		return (subtone_t){0};
++	}
++	uint16_t count = code & 0x1fffu;
++	if (!rf_b) {
++		uint16_t tone = copy_ctcss_match((count * 125000u + 129055u) / 258111u, 8);
++		return tone ? (subtone_t){ TONE_CTCSS, tone } : (subtone_t){0};
++	}
++	// The factory truncates the frequency in tenths of a Hz before matching.
++	int value = count * 125000u / 258111u;
++	uint16_t median = copy_ctcss_median(count);
++	uint16_t tone = copy_ctcss_match(value, 6);
++	if (!tone && median) {
++		// RF-B calibration from the 192.8, 199.5 and 203.5 Hz bench readings.
++		tone = copy_ctcss_match((median * 125000u + 129460u) / 258920u, 6);
+ 	}
++	int diff = value - copy_ctcss_previous;
++	bool confirmed = tone && tone == copy_ctcss_candidate && diff > -50 && diff < 50;
++	copy_ctcss_previous = value;
++	copy_ctcss_candidate = tone;
++	if (confirmed)
++		return (subtone_t){ TONE_CTCSS, tone };
+ #else
+ 	(void)start;
+ #endif
+ 	return (subtone_t){0};
+ }
++
+ #endif
+ 
+ #if CONFIG_APRS_AFSK
+@@ -1148,6 +1285,10 @@ static bool rx_tone_test(const subtone_t *tone)
+ {
+ 	if (mode != RADIO_MODE_FM || !have_rx || asleep || transmitting)
+ 		return false;
++#if CONFIG_MONITOR_SCAN
++	if (copy_snapshot.tone_active)
++		fd6818_freq_copy_end(&fd, &copy_snapshot);
++#endif
+ 	fd6818_write(&fd, FD6818_REG_SUBAUDIO, 0);	// clear the old detector before changing its candidate
+ 	fd6818_set_rx_tone(&fd, fd_tone(tone->type), tone->value);
+ 	css_words(tone->type == TONE_DCS || tone->type == TONE_DCS_INV);
+diff --git a/config/features.mk b/config/features.mk
+index c49c270..5ca627a 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -378,7 +378,9 @@ CONFIG_GPS_SKY ?= $(CONFIG_GPS)
+ CONFIG_GPS_UTM ?= $(CONFIG_GPS_SKY)
+ 
+ 
+-FEATURES := USB_SERIAL_REQUEST FM SUBTONE TONE_SCAN DMR DMR_CRC_DIAG DMR_PRIVACY DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_REPLAY DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
++CONFIG_RTC ?= n
++CONFIG_AIR_RX_ADAPT ?= n
++FEATURES := AIR_RX_ADAPT RTC USB_SERIAL_REQUEST FM SUBTONE TONE_SCAN DMR DMR_CRC_DIAG DMR_PRIVACY DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_REPLAY DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
+ 	USB HOSTLINK USB_NETWORK NET_PPP HOTSPOT HOTSPOT_SPLIT DEBUGLINK CPS_OPENFW CPS_FAST VFO VFO_FM VFO_DMR DIAG BACKLIGHT_TEST FONT_XL FONT_AA FONT_BIG LANG_ES LANG_IT LANG_FR LANG_ZH LANG_DEFAULT_ES LANG_DEFAULT_IT LANG_DEFAULT_FR LANG_DEFAULT_ZH UI_COLOR UI_SETTINGS STARTUP_PIN SCAN DUAL_WATCH BEEP DIGITAL_RX_TRIM FM_TX_TONES DTMF \
+ 	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_DES NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200
+ 
+diff --git a/core/config.h b/core/config.h
+index 3d4ea50..4ea9be6 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -7,6 +7,12 @@
+ #ifndef RFOUNDRY_CONFIG_H
+ #define RFOUNDRY_CONFIG_H
+ 
++#ifndef CONFIG_AIR_RX_ADAPT
++#define CONFIG_AIR_RX_ADAPT 0
++#endif
++#ifndef CONFIG_RTC
++#define CONFIG_RTC 0
++#endif
+ #ifndef CONFIG_FM
+ #define CONFIG_FM			1
+ #endif
+diff --git a/core/debuglink/debuglink_view.c b/core/debuglink/debuglink_view.c
+index cfd3fad..e021355 100644
+--- a/core/debuglink/debuglink_view.c
++++ b/core/debuglink/debuglink_view.c
+@@ -383,6 +383,9 @@ static void link_section(dl_text_t *t)
+ 	dl_text(t, "ui.screen=%s\n", ui_screen_name());
+ 	ui_app_status_t u;
+ 	ui_get_status(&u);
++#if CONFIG_RTC
++	dl_text(t, "rtc.local_minute=%d\n", (int)u.clock_minute);
++#endif
+ 	dl_text(t, "ui.depth=%u\nui.focus=%u\nui.count=%u\nui.locked=%u\nui.unlock_key=%s\n", (unsigned)u.depth,
+ 		(unsigned)u.focus, (unsigned)u.count, (unsigned)u.locked, u.unlock_key);
+ 	dl_text(t, "ui.banner=%s\nui.toast=%s\nui.query=%s\nui.draws=%u\nui.dual=%u\n", u.banner, u.toast, u.query,
+diff --git a/core/dstar/radio_dstar.c b/core/dstar/radio_dstar.c
+index 0ee30d7..d0f334d 100644
+--- a/core/dstar/radio_dstar.c
++++ b/core/dstar/radio_dstar.c
+@@ -507,9 +507,38 @@ void radio_dstar_end(void)
+ #endif
+ }
+ 
++// Written from the UI task, read when the radio task prepares PTT.
++static uint32_t shortcut_seq, shortcut_rx, shortcut_tx;
++static uint16_t shortcut_channel;
++static uint8_t shortcut_ur[8];
++
++void radio_dstar_shortcut(uint32_t rx, uint32_t tx, uint16_t number, const char *ur)
++{
++	STORE(shortcut_seq, LOAD(shortcut_seq) + 1u);
++	STORE(shortcut_rx, ur ? rx : 0u);
++	if (ur) {
++		STORE(shortcut_tx, tx);
++		STORE(shortcut_channel, number);
++		for (unsigned i = 0; i < sizeof shortcut_ur; i++)
++			STORE(shortcut_ur[i], (uint8_t)ur[i]);
++	}
++	STORE(shortcut_seq, LOAD(shortcut_seq) + 1u);
++}
++
+ bool radio_dstar_set_tx_route(const channel_t *channel, uint16_t number)
+ {
+-	return radio && dstar_channel_route(number, channel, &radio->header);
++	if (!radio || !dstar_channel_route(number, channel, &radio->header))
++		return false;
++	uint32_t seq = LOAD(shortcut_seq);
++	if (!(seq & 1u) && LOAD(shortcut_rx) == channel->rx_hz &&
++	    LOAD(shortcut_tx) == channel->tx_hz && LOAD(shortcut_channel) == number) {
++		uint8_t ur[sizeof shortcut_ur];
++		for (unsigned i = 0; i < sizeof ur; i++)
++			ur[i] = LOAD(shortcut_ur[i]);
++		if (seq == LOAD(shortcut_seq))
++			memcpy(radio->header.ur, ur, sizeof ur);
++	}
++	return true;
+ }
+ 
+ bool radio_dstar_poll(radio_dstar_view_t *view)
+diff --git a/core/dstar/radio_dstar.h b/core/dstar/radio_dstar.h
+index d334efb..f116056 100644
+--- a/core/dstar/radio_dstar.h
++++ b/core/dstar/radio_dstar.h
+@@ -31,6 +31,7 @@ bool radio_dstar_running(void);
+ bool radio_dstar_streaming(void);
+ void radio_dstar_begin(void);
+ bool radio_dstar_set_tx_route(const channel_t *channel, uint16_t number);
++void radio_dstar_shortcut(uint32_t rx, uint32_t tx, uint16_t number, const char *ur);
+ void radio_dstar_end(void);
+ bool radio_dstar_poll(radio_dstar_view_t *view);
+ extern const radio_air_ops_t radio_dstar_air;
+diff --git a/core/position/position.c b/core/position/position.c
+index 877d19b..053807b 100644
+--- a/core/position/position.c
++++ b/core/position/position.c
+@@ -27,6 +27,10 @@ static struct {
+ #endif
+ #if CONFIG_GPS
+ 	fix_t gps;
++#if CONFIG_RTC
++	uint32_t rtc_date, rtc_hms, rtc_fix_ms;
++	bool rtc_sample;
++#endif
+ 	bool gps_off;		// Settings > Location > GPS is off: the board's fix doesn't count (position_gps_enable)
+ 	bool gps_heard;		// the board GPS has sent a valid sentence (fix or not), last at gps_heard_ms
+ 	bool gps_motion;	// speed belongs to a valid RMC received since the last loss of fix
+@@ -371,6 +375,15 @@ void position_nmea(const char *s, size_t n, bool gps, uint32_t now_ms)
+ 	}
+ #endif
+ 	if (gps && pos) {
++#if CONFIG_RTC
++		// Prefer a fresh dated RMC when the receiver emits GGA in the same burst.
++		if (x.fix && x.utc_valid && (x.kind == NMEA_RMC || !p.rtc_date || now_ms - p.rtc_fix_ms >= 1500u)) {
++			p.rtc_date = x.kind == NMEA_RMC && x.date_valid ? x.date : 0;
++			p.rtc_hms = x.utc_hms;
++			p.rtc_fix_ms = now_ms;
++			p.rtc_sample = true;
++		}
++#endif
+ 		p.gps_heard = true;
+ 		p.gps_heard_ms = now_ms;
+ 		if (!x.fix) {
+@@ -445,6 +458,20 @@ void position_gps_enable(bool on)
+ 	UNLOCK();
+ }
+ 
++#if CONFIG_RTC
++bool position_gps_clock(uint32_t *date, uint32_t *hms, uint32_t now)
++{
++	LOCK();
++	bool ok = !p.gps_off && p.gps.valid && p.rtc_sample && now - p.rtc_fix_ms < 1500u;
++	if (ok) {
++		*date = p.rtc_date;
++		*hms = p.rtc_hms;
++	}
++	UNLOCK();
++	return ok;
++}
++#endif
++
+ bool position_gps(position_gps_t *out, uint32_t now_ms)
+ {
+ 	LOCK();
+diff --git a/core/position/position.h b/core/position/position.h
+index d5f0f23..f5c65c2 100644
+--- a/core/position/position.h
++++ b/core/position/position.h
+@@ -104,6 +104,9 @@ typedef struct {
+ 	uint8_t mode;		// GSA (CONFIG_GPS_SKY): 1 no fix, 2 2D, 3 3D, 0 unknown
+ 	uint8_t in_view;	// satellites in the table (position_gps_sat)
+ } position_gps_t;
++#if CONFIG_RTC
++bool position_gps_clock(uint32_t *date, uint32_t *hms, uint32_t now);
++#endif
+ bool position_gps(position_gps_t *out, uint32_t now_ms);
+ #if CONFIG_GPS_SKY
+ // Satellite i of the board GPS's table (0 .. in_view - 1) and whether the fix uses it; false past the end
+diff --git a/core/radio/freq_copy.c b/core/radio/freq_copy.c
+new file mode 100644
+index 0000000..81f30d6
+--- /dev/null
++++ b/core/radio/freq_copy.c
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
++// Pure hardware-assisted Frequency Copy stabilization & grid-snapping engine.
++#include <stddef.h>
++#include <string.h>
++#include "freq_copy.h"
++
++bool freq_copy_in_band(uint32_t hz, freq_copy_band_t band)
++{
++	if (band == FREQ_COPY_BAND_VHF)
++		return hz >= FREQ_COPY_VHF_LO_HZ && hz <= FREQ_COPY_VHF_HI_HZ;
++	if (band == FREQ_COPY_BAND_UHF)
++		return hz >= FREQ_COPY_UHF_LO_HZ && hz <= FREQ_COPY_UHF_HI_HZ;
++	return false;
++}
++
++bool freq_copy_in_any_band(uint32_t hz)
++{
++	return freq_copy_in_band(hz, FREQ_COPY_BAND_VHF) || freq_copy_in_band(hz, FREQ_COPY_BAND_UHF);
++}
++
++uint32_t freq_copy_anchor_hz(freq_copy_band_t band)
++{
++	return band == FREQ_COPY_BAND_VHF ? FREQ_COPY_VHF_ANCHOR_HZ : FREQ_COPY_UHF_ANCHOR_HZ;
++}
++
++freq_copy_band_t freq_copy_band_for_hz(uint32_t hz)
++{
++	return hz < 300000000u ? FREQ_COPY_BAND_VHF : FREQ_COPY_BAND_UHF;
++}
++
++static bool snap_to_step(uint32_t raw_hz, uint32_t step_hz, uint32_t tol_hz, uint32_t *out_hz, int32_t *delta_hz)
++{
++	uint32_t rem = raw_hz % step_hz;
++	uint32_t nearest = rem * 2u >= step_hz ? raw_hz + (step_hz - rem) : raw_hz - rem;
++	uint32_t dist = nearest >= raw_hz ? nearest - raw_hz : raw_hz - nearest;
++	if (dist > tol_hz)
++		return false;
++	*out_hz = nearest;
++	if (delta_hz)
++		*delta_hz = (int32_t)raw_hz - (int32_t)nearest;
++	return true;
++}
++
++uint32_t freq_copy_snap(uint32_t raw_hz, int32_t *delta_hz, bool *snapped)
++{
++	uint32_t out = raw_hz;
++	int32_t delta = 0;
++	bool did = false;
++
++	// 12.5 kHz raster includes all 25 kHz channels; 6.25 kHz covers PMR446/dPMR446.
++	// With +/-3000 Hz tolerance (< 3125 Hz half-spacing), the two sets never overlap.
++	if (snap_to_step(raw_hz, 12500u, FREQ_COPY_SNAP_TOL_HZ, &out, &delta) ||
++	    snap_to_step(raw_hz, 6250u, FREQ_COPY_SNAP_TOL_HZ, &out, &delta)) {
++		did = true;
++	}
++	if (delta_hz)
++		*delta_hz = delta;
++	if (snapped)
++		*snapped = did;
++	return out;
++}
++
++void freq_copy_init(freq_copy_t *fc, freq_copy_band_t band)
++{
++	memset(fc, 0, sizeof *fc);
++	fc->band = (uint8_t)band;
++}
++
++void freq_copy_reset(freq_copy_t *fc)
++{
++	uint8_t band = fc->band;
++	memset(fc, 0, sizeof *fc);
++	fc->band = band;
++}
++
++static void sort_u32(uint32_t *a, uint8_t n)
++{
++	for (uint8_t i = 1; i < n; ++i) {
++		uint32_t v = a[i];
++		uint8_t j = i;
++		while (j > 0 && a[j - 1] > v) {
++			a[j] = a[j - 1];
++			--j;
++		}
++		a[j] = v;
++	}
++}
++
++bool freq_copy_push(freq_copy_t *fc, uint32_t hz, uint32_t now_ms)
++{
++	if (!fc)
++		return false;
++	if (fc->locked)
++		return true;
++	if (!freq_copy_in_band(hz, (freq_copy_band_t)fc->band)) {
++		if (fc->count > 0 && now_ms - fc->last_ms > FREQ_COPY_STALE_MS)
++			freq_copy_reset(fc);
++		return false;
++	}
++	if (fc->count > 0 && now_ms - fc->last_ms > FREQ_COPY_STALE_MS)
++		freq_copy_reset(fc);
++
++	fc->samples[fc->head] = hz;
++	fc->head = (uint8_t)((fc->head + 1u) % FREQ_COPY_BUF_MAX);
++	if (fc->count < FREQ_COPY_BUF_MAX)
++		fc->count++;
++	fc->last_ms = now_ms;
++
++	if (fc->count < FREQ_COPY_WINDOW_SAMPLES)
++		return false;
++
++	uint32_t sorted[FREQ_COPY_BUF_MAX];
++	for (uint8_t i = 0; i < fc->count; ++i)
++		sorted[i] = fc->samples[i];
++	sort_u32(sorted, fc->count);
++
++	uint32_t best_spread = UINT32_MAX;
++	uint8_t best_idx = 0;
++	for (uint8_t i = 0; i + FREQ_COPY_WINDOW_SAMPLES <= fc->count; ++i) {
++		uint32_t spread = sorted[i + FREQ_COPY_WINDOW_SAMPLES - 1u] - sorted[i];
++		if (spread < best_spread) {
++			best_spread = spread;
++			best_idx = i;
++		}
++	}
++	if (best_spread > FREQ_COPY_MAX_SPREAD_HZ)
++		return false;
++
++	uint32_t median = sorted[best_idx + (FREQ_COPY_WINDOW_SAMPLES / 2u)];
++	int32_t delta = 0;
++	bool snapped = false;
++	uint32_t final_hz = freq_copy_snap(median, &delta, &snapped);
++	if (!freq_copy_in_band(final_hz, (freq_copy_band_t)fc->band)) {
++		final_hz = median;
++		delta = 0;
++		snapped = false;
++	}
++	fc->raw_hz = median;
++	fc->snapped_hz = final_hz;
++	fc->delta_hz = delta;
++	fc->snapped = snapped;
++	fc->locked = true;
++	return true;
++}
+diff --git a/core/radio/freq_copy.h b/core/radio/freq_copy.h
+new file mode 100644
+index 0000000..372c373
+--- /dev/null
++++ b/core/radio/freq_copy.h
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
++// Hardware-assisted Frequency Copy pure engine: strict VHF/UHF band guard, coherent median stabilization
++// window for +/-2.5 kHz FM deviation/counter jitter, and +/-3 kHz channel grid snapping (12.5/25/6.25 kHz).
++#ifndef FREQ_COPY_H
++#define FREQ_COPY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define FREQ_COPY_VHF_LO_HZ		136000000u
++#define FREQ_COPY_VHF_HI_HZ		174000000u
++#define FREQ_COPY_VHF_ANCHOR_HZ		145000000u
++
++#define FREQ_COPY_UHF_LO_HZ		400000000u
++#define FREQ_COPY_UHF_HI_HZ		480000000u
++#define FREQ_COPY_UHF_ANCHOR_HZ		435000000u
++
++#define FREQ_COPY_WINDOW_SAMPLES	5u	// coherent samples required for median lock (~250 ms at 50 ms poll)
++#define FREQ_COPY_BUF_MAX		7u	// sliding ring capacity to absorb 1-2 PTT/spike outliers
++#define FREQ_COPY_MAX_SPREAD_HZ		6000u	// max (max-min) across coherent cluster (+/-2.5 kHz FM + jitter)
++#define FREQ_COPY_SNAP_TOL_HZ		3000u	// +/-3 kHz grid snapping tolerance
++#define FREQ_COPY_STALE_MS		350u	// gap after which buffered samples expire
++
++typedef enum {
++	FREQ_COPY_BAND_VHF = 0,
++	FREQ_COPY_BAND_UHF = 1,
++} freq_copy_band_t;
++
++typedef struct {
++	uint32_t samples[FREQ_COPY_BUF_MAX];
++	uint32_t last_ms;
++	uint32_t raw_hz;	// stabilized median before grid snapping
++	uint32_t snapped_hz;	// final snapped frequency (or raw_hz if outside +/-3 kHz of grid)
++	int32_t delta_hz;	// raw_hz - snapped_hz (signed diagnostic offset)
++	uint8_t count;		// valid entries in samples[] (0..FREQ_COPY_BUF_MAX)
++	uint8_t head;		// next ring write index
++	uint8_t band;		// freq_copy_band_t
++	bool locked;
++	bool snapped;
++} freq_copy_t;
++
++// Strict VHF (136-174 MHz) and UHF (400-480 MHz) guards; never admits harmonics/spurious outside band.
++bool freq_copy_in_band(uint32_t hz, freq_copy_band_t band);
++bool freq_copy_in_any_band(uint32_t hz);
++uint32_t freq_copy_anchor_hz(freq_copy_band_t band);
++freq_copy_band_t freq_copy_band_for_hz(uint32_t hz);
++
++// Snap raw_hz to 12.5 kHz (includes 25 kHz) or 6.25 kHz grid within +/-FREQ_COPY_SNAP_TOL_HZ.
++// Sets *delta_hz = (int32_t)(raw_hz - snapped_hz) and *snapped = true if snapped.
++uint32_t freq_copy_snap(uint32_t raw_hz, int32_t *delta_hz, bool *snapped);
++
++// Initialize or reset the stabilization state machine for the selected band.
++void freq_copy_init(freq_copy_t *fc, freq_copy_band_t band);
++void freq_copy_reset(freq_copy_t *fc);
++
++// Feed one raw hardware counter reading (Hz) at timestamp now_ms.
++// Returns true once a coherent median cluster locks; fc->snapped_hz, fc->raw_hz, fc->delta_hz are populated.
++bool freq_copy_push(freq_copy_t *fc, uint32_t hz, uint32_t now_ms);
++
++#endif
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 6f99eb2..8987bc8 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -508,7 +510,7 @@ typedef struct {
+ 	uint16_t temp;		// which settings are temporary changes: RADIO_TEMP_* bits (temporary == (temp != 0))
+ 	uint8_t squelch;	// 0 = open .. 9 = tight
+ 	bool monitor;		// squelch held open by the user
+-	bool talkaround;	// transmit on the RX frequency for this conventional channel or VFO
++	bool talkaround;	// FM repeater reverse or DMR simplex on the programmed RX frequency
+ #if CONFIG_MONITOR_SCAN
+ 	radio_monitor_view_t monitor_scan;
+ #endif
+@@ -641,6 +643,21 @@ typedef struct {
+ } radio_view_t;
+ 
+ // The frequency actually used for channel transmit. The VFO and codeplug keep their programmed split.
++static inline bool radio_fm_reverse(const radio_view_t *v)
++{
++	return CONFIG_TALKAROUND && v->talkaround && v->ch.mode == RADIO_MODE_FM;
++}
++
++static inline uint32_t radio_rx_frequency(const radio_view_t *v)
++{
++	return radio_fm_reverse(v) ? v->ch.tx_hz : v->ch.rx_hz;
++}
++
++static inline const subtone_t *radio_rx_tone(const radio_view_t *v)
++{
++	return radio_fm_reverse(v) ? &v->ch.tx_tone : &v->ch.rx_tone;
++}
++
+ static inline uint32_t radio_tx_frequency(const radio_view_t *v)
+ {
+ 	return CONFIG_TALKAROUND && v->talkaround ? v->ch.rx_hz : v->ch.tx_hz;
+@@ -662,7 +679,8 @@ static inline uint32_t radio_tx_frequency(const radio_view_t *v)
+ #define RADIO_TONE_RX		0x02u
+ #define RADIO_TONE_BOTH		(RADIO_TONE_TX | RADIO_TONE_RX)
+ 
+-typedef enum { RADIO_TSCAN_CANCEL, RADIO_TSCAN_CTCSS, RADIO_TSCAN_DCS, RADIO_TSCAN_APPLY } radio_tscan_cmd_t;
++typedef enum { RADIO_TSCAN_CANCEL, RADIO_TSCAN_CTCSS, RADIO_TSCAN_DCS, RADIO_TSCAN_APPLY,
++               RADIO_TSCAN_AUTO, RADIO_TSCAN_APPLY_TX, RADIO_TSCAN_APPLY_BOTH } radio_tscan_cmd_t;
+ typedef enum { RADIO_TSCAN_IDLE, RADIO_TSCAN_WAIT, RADIO_TSCAN_CHECK, RADIO_TSCAN_FOUND, RADIO_TSCAN_NONE } radio_tscan_phase_t;
+ 
+ void radio_core_start(void);
+@@ -749,7 +767,7 @@ void radio_req_monitor_scan(uint8_t cmd);
+ void radio_req_monitor_held_up(void);
+ void radio_req_power(int8_t dir);		// temporary change of power level, wraps
+ void radio_req_squelch(int8_t dir);
+-void radio_req_talkaround(bool on);		// temporary simplex on a split FM or DMR channel
++void radio_req_talkaround(bool on);		// temporary FM reverse or DMR simplex on a split channel
+ void radio_req_clear_temporary(void);		// BACK on Home: revert temporary changes
+ void radio_req_retune(void);			// tune again now, or after the transmission (the reference trim changed)
+ void radio_req_reload(void);			// the settings' preferences changed (squelch, master power, DMR ID)
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 4201e21..fd42d72 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -652,7 +652,7 @@ static bool tone_needed(const radio_sm_t *sm)
+ 	if (sm->view.am || sm->view.bcast) {
+ 		return false;	// AM and broadcast: sub-audio ignored
+ 	}
+-	return sm->view.ch.rx_tone.type != TONE_NONE && sm->view.ch.mode == RADIO_MODE_FM;
++	return radio_rx_tone(&sm->view)->type != TONE_NONE && sm->view.ch.mode == RADIO_MODE_FM;
+ }
+ 
+ static void follow_tone(radio_sm_t *sm, bool raw, bool dcs_turnoff)
+@@ -1132,7 +1132,7 @@ static bool tone_scan_active(const radio_sm_t *sm)
+ static void tone_scan_end(radio_sm_t *sm, uint8_t phase)
+ {
+ 	if (tone_scan_active(sm)) {
+-		board.radio->rx_tone_test(&sm->view.ch.rx_tone);
++		board.radio->rx_tone_test(radio_rx_tone(&sm->view));
+ 		reset_tone(sm);
+ 	}
+ 	if (sm->view.tone_scan_phase != phase) {
+@@ -1923,17 +1923,41 @@ static void tone_scan_poll(radio_sm_t *sm, const radio_status_t *st, uint32_t no
+ 	}
+ 	if (!carrier_heard(sm, st->noise)) {
+ 		if (sm->view.tone_scan_phase != RADIO_TSCAN_WAIT) {
++#if CONFIG_MONITOR_SCAN
++			if (board.radio->frequency_copy_tone)
++				board.radio->rx_tone_test(radio_rx_tone(&sm->view));
++#endif
+ 			sm->view.tone_scan_phase = RADIO_TSCAN_WAIT;
+ 			changed(sm);
+ 		}
+ 		return;
+ 	}
++#if CONFIG_MONITOR_SCAN
++	if (board.radio->frequency_copy_tone) {
++		if (sm->view.tone_scan_phase == RADIO_TSCAN_WAIT) {
++			board.radio->frequency_copy_tone(true);
++			sm->view.tone_scan_phase = RADIO_TSCAN_CHECK;
++			changed(sm);
++			return;
++		}
++		subtone_t tone = board.radio->frequency_copy_tone(false);
++		bool dcs = tone.type == TONE_DCS || tone.type == TONE_DCS_INV;
++		bool ctcss = tone.type == TONE_CTCSS;
++		if ((dcs && sm->tone_scan_kind != RADIO_TSCAN_CTCSS) ||
++		    (ctcss && sm->tone_scan_kind != RADIO_TSCAN_DCS)) {
++			sm->view.tone_scan_tone = tone;
++			tone_scan_end(sm, RADIO_TSCAN_FOUND);
++		}
++		return;
++	}
++#endif
+ 	if (sm->view.tone_scan_phase == RADIO_TSCAN_WAIT) {
+ 		tone_scan_trial(sm, now_ms);
+ 		return;
+ 	}
+ 	uint32_t age = now_ms - sm->tone_trial_ms;
+-	uint32_t settle_ms = sm->tone_scan_dcs ? 250u : 150u;
++	bool dcs_trial = sm->tone_trial > TONES_CTCSS_COUNT;
++	uint32_t settle_ms = dcs_trial ? 250u : 150u;
+ 	if (age >= settle_ms) {
+ 		sm->tone_matches = st->tone_ok ? (uint8_t)(sm->tone_matches + 1u) : 0;
+ 		if (sm->tone_matches == 3) {
+@@ -1942,8 +1966,8 @@ static void tone_scan_poll(radio_sm_t *sm, const radio_status_t *st, uint32_t no
+ 			return;
+ 		}
+ 	}
+-	if (age >= (sm->tone_scan_dcs ? TONE_SCAN_DCS_MS : TONE_SCAN_CTCSS_MS)) {
+-		uint16_t end = sm->tone_scan_dcs ? TONES_PICKER_COUNT : 1u + TONES_CTCSS_COUNT;
++	if (age >= (dcs_trial ? TONE_SCAN_DCS_MS : TONE_SCAN_CTCSS_MS)) {
++		uint16_t end = sm->tone_scan_kind == RADIO_TSCAN_CTCSS ? 1u + TONES_CTCSS_COUNT : TONES_PICKER_COUNT;
+ 		if (++sm->tone_trial == end) {
+ 			tone_scan_end(sm, RADIO_TSCAN_NONE);
+ 		} else {
+@@ -7291,7 +7315,7 @@ static void dtmf_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ 	// Let a repeater acquire the carrier and any sub-audio before the first
+ 	// digit. Queue taps during this interval, without extending PTT.
+-	bool split = radio_tx_frequency(&sm->view) != sm->view.ch.rx_hz;
++	bool split = radio_tx_frequency(&sm->view) != radio_rx_frequency(&sm->view);
+ 	if (split && now_ms - sm->tx_start_ms < RADIO_DTMF_LEAD_MS)
+ 		return;
+ 	uint32_t tone_ms = split ? RADIO_DTMF_RPT_MS : RADIO_DTMF_MIN_MS;
+@@ -10312,9 +10336,9 @@ static void set_subtone(radio_sm_t *sm, uint32_t arg, bool busy, uint32_t now_ms
+ 		sm->vfo_ch.rx_tone = sm->view.ch.rx_tone;
+ 	}
+ 	set_temporary(sm);
+-	if (rx_changed) {
++	if (radio_fm_reverse(&sm->view) ? tx_changed : rx_changed) {
+ 		tune(sm, now_ms);	// the receiver's tone detector
+-	} else if (tx_changed) {
++	} else if (rx_changed || tx_changed) {
+ 		changed(sm);		// used on the next PTT
+ 	}
+ }
+@@ -10333,20 +10357,22 @@ static void tone_scan_request(radio_sm_t *sm, int32_t cmd, bool busy, uint32_t n
+ 	if (scan_on(&sm->scan))
+ 		return;
+ #endif
+-	if (cmd == RADIO_TSCAN_APPLY) {
++	if (cmd == RADIO_TSCAN_APPLY || cmd == RADIO_TSCAN_APPLY_TX || cmd == RADIO_TSCAN_APPLY_BOTH) {
+ 		if (sm->view.tone_scan_phase == RADIO_TSCAN_FOUND) {
+-			uint32_t arg = (uint32_t)radio_tone_arg(RADIO_TONE_RX, sm->view.tone_scan_tone);
++			uint8_t which = cmd == RADIO_TSCAN_APPLY_TX ? RADIO_TONE_TX :
++				cmd == RADIO_TSCAN_APPLY_BOTH ? RADIO_TONE_BOTH : RADIO_TONE_RX;
++			uint32_t arg = (uint32_t)radio_tone_arg(which, sm->view.tone_scan_tone);
+ 			tone_scan_end(sm, RADIO_TSCAN_IDLE);
+ 			set_subtone(sm, arg, false, now_ms);
+ 		}
+ 		return;
+ 	}
+-	if (cmd != RADIO_TSCAN_CTCSS && cmd != RADIO_TSCAN_DCS)
++	if (cmd != RADIO_TSCAN_CTCSS && cmd != RADIO_TSCAN_DCS && cmd != RADIO_TSCAN_AUTO)
+ 		return;
+ 	tone_scan_end(sm, RADIO_TSCAN_IDLE);
+ 	end_reception(sm, now_ms);
+-	sm->tone_scan_dcs = cmd == RADIO_TSCAN_DCS;
+-	sm->tone_trial = sm->tone_scan_dcs ? TONES_CTCSS_COUNT + 1u : 1u;
++	sm->tone_scan_kind = (uint8_t)cmd;
++	sm->tone_trial = cmd == RADIO_TSCAN_DCS ? TONES_CTCSS_COUNT + 1u : 1u;
+ 	sm->tone_scan_ms = now_ms;
+ 	sm->tone_matches = 0;
+ 	sm->view.tone_scan_phase = RADIO_TSCAN_WAIT;
+@@ -10896,8 +10926,10 @@ static bool monitor_tune_rx(void *ctx, uint32_t hz, uint32_t generation)
+ 		sm->monitor_session.scan.state = MC_VERIFY;
+ 		return monitor_pick_probe(sm);
+ 	}
+-	if (sm->monitor_session.scan.cfg.filter == MC_FREQ_COPY)
++	if (sm->monitor_session.scan.cfg.filter == MC_FREQ_COPY) {
++		freq_copy_init(&sm->freq_copy, freq_copy_band_for_hz(hz));
+ 		board.radio->frequency_copy(false);
++	}
+ 	if (!monitor_tune_profile(sm, hz, NULL))
+ 		return false;
+ 	sm->monitor_session.scan.since = sm->monitor_probe_ms;
+@@ -11057,6 +11089,44 @@ static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
+ 			mc_session_pause(s);
+ 		monitor_close_audio(sm);
+ 		(void)mc_session_resume(s, now_ms, &monitor_ops, sm);
++	} else if (cmd == RADIO_MONITOR_BAND_TOGGLE && s->scan.cfg.filter == MC_FREQ_COPY) {
++		freq_copy_band_t next = sm->freq_copy.band == FREQ_COPY_BAND_UHF ?
++			FREQ_COPY_BAND_VHF : FREQ_COPY_BAND_UHF;
++		uint32_t anchor = freq_copy_anchor_hz(next);
++		s->scan.cfg.lo = anchor;
++		s->scan.cfg.hi = anchor;
++		monitor_close_audio(sm);
++		monitor_audio(sm, false);
++		mc_session_pause(s);
++		(void)mc_session_resume(s, now_ms, &monitor_ops, sm);
++	} else if (cmd == RADIO_MONITOR_TO_VFO && s->scan.cfg.filter == MC_FREQ_COPY &&
++		   (s->scan.state == MC_HELD || s->scan.state == MC_VERIFY) && freq_copy_in_any_band(s->scan.hz)) {
++		uint32_t hz = s->scan.hz;
++		subtone_t tone = sm->view.monitor_scan.copied_tone;
++		if (!monitor_stop(sm, now_ms))
++			return;
++#if CONFIG_VFO
++		channel_t *v = &sm->vfo_ch;
++		v->rx_hz = hz;
++		v->tx_hz = hz;
++		v->mode = RADIO_MODE_FM;
++		v->bw = RADIO_BW_12K5;
++		v->power = board.power_default < board.power_count ? board.power_default : 0u;
++		v->rx_only = !board_in_band(hz, true);
++		v->rx_tone = tone;
++		v->tx_tone = tone;
++		v->kind = CODEPLUG_KIND_NONE;
++#if CONFIG_AM_RX
++		sm->vfo_am_mask &= (uint8_t)~(1u << sm->view.vfo_index);
++#endif
++		vfo_sfr_set(v, 0);
++		sm->vfo_seeded = true;
++		enter_vfo(sm, now_ms);
++#else
++		(void)hz;
++		(void)tone;
++#endif
++		return;
+ 	}
+ 	monitor_view_update(sm);
+ }
+@@ -11265,18 +11335,23 @@ static uint8_t monitor_evidence(radio_sm_t *sm, const radio_status_t *st, uint32
+ static void monitor_copy_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	struct mc_scan *scan = &sm->monitor_session.scan;
+-	if (scan->state == MC_HELD || now_ms - sm->monitor_clock < 50u)
++	if (now_ms - sm->monitor_clock < 50u)
+ 		return;
+ 	sm->monitor_clock = now_ms;
+ 	uint32_t age = now_ms - scan->since;
+ 	if (scan->state == MC_SETTLE) {
+ 		if (age < 200u)
+ 			return;
+-		uint32_t hz = board.radio->frequency_copy_hz();
+-		bool matching_band = scan->cfg.lo < 300000000u ? hz >= 136000000u && hz <= 174000000u :
+-								hz >= 400000000u && hz <= 480000000u;
+-		if (!matching_band || !monitor_allowed(hz, NULL)) {
+-			if (age >= 1000u)
++		uint32_t raw = board.radio->frequency_copy_hz();
++		if (!freq_copy_push(&sm->freq_copy, raw, now_ms)) {
++			if (age >= 1500u)
++				monitor_command(sm, RADIO_MONITOR_SKIP, now_ms);
++			return;
++		}
++		uint32_t hz = sm->freq_copy.snapped_hz;
++		if (!monitor_allowed(hz, NULL)) {
++			freq_copy_reset(&sm->freq_copy);
++			if (age >= 1500u)
+ 				monitor_command(sm, RADIO_MONITOR_SKIP, now_ms);
+ 			return;
+ 		}
+@@ -11292,24 +11367,36 @@ static void monitor_copy_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		monitor_view_update(sm);
+ 		return;
+ 	}
+-	if (age < 250u)
+-		return;
+-	radio_status_t st;
++	radio_status_t st = { .rssi_dbm = -160 };
+ 	board.radio->status(&st);
+-	if (st.rssi_dbm < 0 && st.rssi_dbm > scan->peak)
++	bool present = st.rssi_dbm > -160 && st.rssi_dbm >= scan->cfg.threshold;
++	if (st.rssi_dbm > scan->peak)
+ 		scan->peak = st.rssi_dbm;
++	if (scan->state == MC_HELD) {
++		monitor_audio(sm, present);
++		if (present && sm->view.monitor_scan.copied_tone.type == TONE_NONE) {
++			subtone_t tone = board.radio->frequency_copy_tone(false);
++			if (tone.type != TONE_NONE) {
++				sm->view.monitor_scan.copied_tone = tone;
++				monitor_view_update(sm);
++			}
++		}
++		return;
++	}
++	if (age < 250u)
++		return;
+ 	if (scan->peak < scan->cfg.threshold) {
+ 		if (age >= 1000u)
+ 			monitor_command(sm, RADIO_MONITOR_SKIP, now_ms);
+ 		return;
+ 	}
+-	subtone_t tone = board.radio->frequency_copy_tone(false);
+-	if (tone.type == TONE_NONE && age < 1000u)
++	subtone_t tone = present ? board.radio->frequency_copy_tone(false) : (subtone_t){0};
++	if (tone.type == TONE_NONE && present && age < 1500u)
+ 		return;
+ 	sm->view.monitor_scan.copied_tone = tone;
+ 	scan->mode = MC_FM;
+ 	scan->state = MC_HELD;
+-	monitor_audio(sm, true);
++	monitor_audio(sm, present);
+ 	monitor_view_update(sm);
+ }
+ 
+@@ -12260,7 +12347,12 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		}
+ 		sm->vfo_ch.tx_hz = tx;
+ 		sm->view.ch.tx_hz = tx;
++		bool reverse_was_on = radio_fm_reverse(&sm->view);
+ 		sm->view.talkaround = false;
++		if (reverse_was_on) {
++			tune(sm, now_ms);
++			break;
++		}
+ #if CONFIG_DMR
+ 		dmr_reconfigure_sfr(sm);
+ #else
+@@ -12422,6 +12514,9 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		    (ch->mode != RADIO_MODE_FM && ch->mode != RADIO_MODE_DMR) || ch->tx_hz == 0 ||
+ 		    ch->tx_hz == ch->rx_hz || !board_in_band(ch->rx_hz, true) || board_manual_fm_tx_only(ch->rx_hz)))
+ 			break;
++		if (on && ch->mode == RADIO_MODE_FM &&
++		    (!board_in_band(ch->tx_hz, false) || radio_listen_band(ch->tx_hz)))
++			break;
+ #if CONFIG_DMR
+ 		if (sm->dmr_keyed || (sm->dmr_running && dmr_call_view()->state != DMR_CALL_STATE_IDLE))
+ 			break;
+@@ -12435,6 +12530,13 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 			break;
+ #endif
+ 		sm->view.talkaround = on;
++		if (ch->mode == RADIO_MODE_FM) {
++			if (!tune(sm, now_ms) && on) {
++				sm->view.talkaround = false;
++				(void)tune(sm, now_ms);
++			}
++			break;
++		}
+ #if CONFIG_DMR_ROAMING
+ 		sm->roam_dirty = true;
+ #endif
+@@ -12953,7 +13055,7 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		break;
+ 	case RREQ_YSF_SET:
+ 		// The same for YSF; a new data type or deviation starts the engine over (radio_ysf_apply)
+-		if (sm->view.vfo && sm->view.ch.mode == RADIO_MODE_YSF && (req->arg & RADIO_YSF_QUICK_DT)) {
++		if (sm->view.vfo && sm->view.ch.mode == RADIO_MODE_YSF && (req->arg & RADIO_YSF_QUICK_NARROW)) {
+ 			sm->vfo_ch.vfo_digital &= (uint8_t)~VFO_DIG_YSF_MASK;
+ 			sm->view.ch.vfo_digital = sm->vfo_ch.vfo_digital;
+ 		}
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index f13c02d..a7efff4 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -12,6 +12,7 @@
+ #include "radio/radio.h"
+ #if CONFIG_MONITOR_SCAN
+ #include "radio/monitor_session.h"
++#include "radio/freq_copy.h"
+ #include "radio/auto_channels.h"
+ #if CONFIG_CW
+ #include "radio/cw_rx.h"
+@@ -373,7 +375,7 @@ typedef struct {
+ 	uint32_t tone_scan_ms, tone_trial_ms;
+ 	uint16_t tone_trial;
+ 	uint8_t tone_matches;
+-	bool tone_scan_dcs;
++	uint8_t tone_scan_kind;
+ #endif
+ 	uint32_t serial;		// bumped on every visible change
+ 
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index a34eea6..b17ea69 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -372,6 +372,9 @@ static void radio_task(void *arg)
+ 					xSemaphoreGive(view_lock);
+ 					radio_sm_request(&sm, &req, hal_millis());
+ 				} else if (req.type == RREQ_YSF_SET) {
++					if ((req.arg & RADIO_YSF_QUICK_NARROW) &&
++					    (!sm.view.vfo || sm.view.ch.mode != RADIO_MODE_YSF || sm.view.hotspot))
++						continue;
+ 					radio_ysf_settings_t y;
+ 					xSemaphoreTake(view_lock, portMAX_DELAY);
+ 					y = pending_ysf;
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 6b0ef3c..40b9ce7 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -63,6 +63,10 @@ static struct {
+ // Keep a full four-block reply in main RAM, outside the modem's small mailbox.
+ static ysf_wx_rx_t wx_rx;
+ static uint32_t wx_reply_prefix, wx_reply_detail;
++// Provider writes during an exchange; the UI reads an atomic snapshot.
++static uint32_t wx_seen, wx_covered, wx_dch1_fail, wx_dch2_fail;
++static uint16_t wx_fich_fail;
++static bool wx_header_seen;
+ static char wx_query[YSF_WX_QUERY + 1];
+ 
+ #define YSF_PATH_NONE	0u
+@@ -120,11 +124,11 @@ void radio_ysf_set_quick(const radio_ysf_settings_t *s, uint8_t mask, bool vfo)
+ 		if (to->dest[0] == '\0')
+ 			strcpy(to->dest, YSF_CP_DEST_ALL);
+ 	}
+-	if ((mask & RADIO_YSF_QUICK_DT) && vfo) {
++	if ((mask & RADIO_YSF_QUICK_DT) && vfo)
+ 		set.dt = s->dt;
+-		set.narrow = false;
+-	}
+-	quick_mask = vfo ? 0 : (uint8_t)(quick_mask | (mask & ~RADIO_YSF_QUICK_DT));
++	if ((mask & RADIO_YSF_QUICK_NARROW) && vfo)
++		set.narrow = s->narrow;
++	quick_mask = vfo ? 0 : (uint8_t)(quick_mask | (mask & ~(RADIO_YSF_QUICK_DT | RADIO_YSF_QUICK_NARROW)));
+ }
+ 
+ bool radio_ysf_quick_room(uint32_t room)
+@@ -389,7 +393,7 @@ static void wx_rejected(uint8_t reason)
+ 	const uint8_t *d = wx_rx.data;
+ 	uint32_t prefix = ((uint32_t)d[1] << 24) | ((uint32_t)d[2] << 16) |
+ 			  ((uint32_t)d[3] << 8) | d[4];
+-	unsigned offset = ysf_wx_state_offset(d[2]);
++	unsigned offset = d[2] == 0x46 ? 5u : ysf_wx_state_offset(d[2]);
+ 	uint8_t state = wx.reply.end > offset ? d[offset] : 0;
+ 	uint32_t detail = ((uint32_t)reason << 28) | ((uint32_t)d[0] << 20) |
+ 			  ((uint32_t)state << 12) | wx.reply.end;
+@@ -397,6 +401,38 @@ static void wx_rejected(uint8_t reason)
+ 	__atomic_store_n(&wx_reply_detail, detail, __ATOMIC_RELEASE);
+ }
+ 
++static void wx_data_diag(const ysf_fich *f, bool dch1, bool dch2, void *ctx)
++{
++	(void)ctx;
++	if (!__atomic_load_n(&wx.expected, __ATOMIC_ACQUIRE) ||
++	    __atomic_load_n(&wx.ready, __ATOMIC_ACQUIRE))
++		return;
++	if (!f) {
++		uint16_t count = __atomic_load_n(&wx_fich_fail, __ATOMIC_RELAXED);
++		if (count != UINT16_MAX)
++			__atomic_store_n(&wx_fich_fail, (uint16_t)(count + 1u), __ATOMIC_RELAXED);
++		return;
++	}
++	if (f->fi == YSF_FI_HEADER) {
++		__atomic_store_n(&wx_header_seen, true, __ATOMIC_RELAXED);
++		return;
++	}
++	if (f->fi != YSF_FI_COMMUNICATION || f->bn > 3 || f->fn < 1 ||
++	    f->fn > 7 || f->fn > f->ft)
++		return;
++	unsigned base = f->bn * 8u;
++	uint32_t bit = UINT32_C(1) << (base + f->fn);
++	uint32_t covered = ((UINT32_C(2) << f->fn) - 2u) << base;
++	for (unsigned block = 0; block < f->bn; block++)
++		covered |= UINT32_C(0xfe) << (8u * block);
++	__atomic_store_n(&wx_seen, __atomic_load_n(&wx_seen, __ATOMIC_RELAXED) | bit, __ATOMIC_RELAXED);
++	__atomic_store_n(&wx_covered, __atomic_load_n(&wx_covered, __ATOMIC_RELAXED) | covered, __ATOMIC_RELAXED);
++	if (!dch1)
++		__atomic_store_n(&wx_dch1_fail, __atomic_load_n(&wx_dch1_fail, __ATOMIC_RELAXED) | bit, __ATOMIC_RELAXED);
++	if (!dch2)
++		__atomic_store_n(&wx_dch2_fail, __atomic_load_n(&wx_dch2_fail, __ATOMIC_RELAXED) | bit, __ATOMIC_RELAXED);
++}
++
+ static void wx_frame(const ysf_rx_frame_t *f, void *ctx)
+ {
+ 	(void)ctx;
+@@ -423,14 +459,17 @@ static void wx_frame(const ysf_rx_frame_t *f, void *ctx)
+ 	if (!valid)
+ 		return;
+ 	if (wx.reply.reject) {
+-		if ((expected == YSF_WX_DX && wx.reply.command == YSF_WX_DX) ||
++		if (((expected == YSF_WX_LIST || expected == YSF_WX_SEARCH) &&
++		     (wx.reply.command == YSF_WX_LIST || wx.reply.command == YSF_WX_SEARCH)) ||
++		    (expected == YSF_WX_DX && wx.reply.command == YSF_WX_DX) ||
+ 		    ((expected == YSF_WX_LINK || expected == YSF_WX_UNLINK) &&
+ 		     (wx.reply.command == YSF_WX_LINK || wx.reply.command == YSF_WX_DX)))
+ 			wx_rejected(wx.reply.reject);
+ 		return; // A supported reply can still arrive.
+ 	}
+ 	if (expected == YSF_WX_LIST || expected == YSF_WX_SEARCH) {
+-		if (wx.reply.command == expected)
++		// A directory reply can use either subtype, even during a keyword search.
++		if (wx.reply.command == YSF_WX_LIST || wx.reply.command == YSF_WX_SEARCH)
+ 			__atomic_store_n(&wx.ready, true, __ATOMIC_RELEASE);
+ 		return;
+ 	}
+@@ -487,6 +526,12 @@ bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms, uint32_
+ 	wx.room = room;
+ 	wx.started_ms = now_ms;
+ 	memset(&wx.view, 0, sizeof(wx.view));
++	__atomic_store_n(&wx_seen, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&wx_covered, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&wx_dch1_fail, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&wx_dch2_fail, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&wx_fich_fail, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&wx_header_seen, false, __ATOMIC_RELAXED);
+ 	__atomic_store_n(&wx.progress, 0, __ATOMIC_RELAXED);
+ 	__atomic_store_n(&wx_reply_detail, 0, __ATOMIC_RELAXED);
+ 	wx.view.sequence = wx.sequence;
+@@ -501,6 +546,12 @@ bool radio_ysf_wx_transmitting(void) { return wx.transmitting; }
+ void radio_ysf_wx_snapshot(radio_ysf_wx_view_t *out)
+ {
+ 	*out = wx.view;
++	out->missed_fn = __atomic_load_n(&wx_covered, __ATOMIC_RELAXED) &
++	                 ~__atomic_load_n(&wx_seen, __ATOMIC_RELAXED);
++	out->dch1_fail_fn = __atomic_load_n(&wx_dch1_fail, __ATOMIC_RELAXED);
++	out->dch2_fail_fn = __atomic_load_n(&wx_dch2_fail, __ATOMIC_RELAXED);
++	out->fich_fail = __atomic_load_n(&wx_fich_fail, __ATOMIC_RELAXED);
++	out->header_seen = __atomic_load_n(&wx_header_seen, __ATOMIC_RELAXED);
+ }
+ 
+ void radio_ysf_wx_refused(void)
+@@ -536,7 +587,8 @@ bool radio_ysf_wx_tick(uint32_t now_ms, uint32_t tx_hz)
+ 		__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+ 		__atomic_store_n(&wx.ready, false, __ATOMIC_RELEASE);
+ 	}
+-	if (wx.view.state == RADIO_WX_WAITING && now_ms - wx.started_ms >= 6000u) {
++	uint32_t reply_ms = wx.command == YSF_WX_LIST || wx.command == YSF_WX_SEARCH ? 8000u : 6000u;
++	if (wx.view.state == RADIO_WX_WAITING && now_ms - wx.started_ms >= reply_ms) {
+ 		__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+ 		uint8_t progress = __atomic_load_n(&wx.progress, __ATOMIC_RELAXED);
+ 		if (progress) {
+@@ -573,7 +625,7 @@ bool radio_ysf_wx_verify(uint32_t now_ms)
+ }
+ 
+ static const ysf_engine_hooks_t voice_hooks = {
+-	.rx_fr = wx_frame,
++	.rx_fr = wx_frame, .rx_data_diag = wx_data_diag,
+ 	.rx_start = v_start, .rx_voice = v_voice, .rx_end = v_end, .tx_voice = v_tx,
+ #if CONFIG_P25 && CONFIG_IMBE
+ 	.rx_vw = vw_voice, .tx_vw = vw_next,
+diff --git a/core/radio/radio_ysf.h b/core/radio/radio_ysf.h
+index 68ad797..8c12940 100644
+--- a/core/radio/radio_ysf.h
++++ b/core/radio/radio_ysf.h
+@@ -56,6 +56,9 @@ typedef struct {
+ 	uint8_t rx_kind, received, total;
+ 	uint32_t reply_prefix;
+ 	uint32_t reply_detail; // reject, sequence, raw state and ETX offset
++	uint32_t missed_fn, dch1_fail_fn, dch2_fail_fn;
++	uint16_t fich_fail;
++	bool header_seen;
+ 	uint16_t room_total;
+ 	uint8_t rooms, sequence;
+ } radio_ysf_wx_view_t;
+@@ -112,6 +115,7 @@ void radio_ysf_set_settings(const radio_ysf_settings_t *s);	// radio task (RREQ_
+ #define RADIO_YSF_QUICK_DEST	0x02u	// the destination call sign PTT calls
+ #define RADIO_YSF_QUICK_DT	0x04u	// voice data type in the VFO
+ #define RADIO_YSF_QUICK_ROOM	0x08u	// WIRES-X ID to keep with Save channel
++#define RADIO_YSF_QUICK_NARROW	0x10u	// half deviation in the VFO
+ void radio_ysf_set_quick(const radio_ysf_settings_t *s, uint8_t mask, bool vfo);	// radio task
+ uint8_t radio_ysf_quick_settings(radio_ysf_settings_t *out);	// the mask in force, the values in out (any task)
+ void radio_ysf_clear_quick(void);
+diff --git a/core/rtc_calendar.h b/core/rtc_calendar.h
+new file mode 100644
+index 0000000..48afcfd
+--- /dev/null
++++ b/core/rtc_calendar.h
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++#ifndef RFOUNDRY_RTC_CALENDAR_H
++#define RFOUNDRY_RTC_CALENDAR_H
++#include <stdbool.h>
++#include <stdint.h>
++
++static inline int rtc_local_minute(uint32_t seconds, int offset)
++{
++	return ((int)(seconds / 60) + offset + 1440) % 1440;
++}
++
++static inline bool rtc_time_of_day(uint32_t hms, uint32_t *seconds)
++{
++	unsigned h = hms / 10000, m = hms / 100 % 100, s = hms % 100;
++	if (h >= 24 || m >= 60 || s >= 60)
++		return false;
++	*seconds = h * 3600 + m * 60 + s;
++	return true;
++}
++
++// NMEA's two-digit year is interpreted as 2000..2099.
++static inline bool rtc_from_nmea(uint32_t date, uint32_t hms, uint16_t *day, uint32_t *seconds)
++{
++	static const uint8_t lengths[] = {31,28,31,30,31,30,31,31,30,31,30,31};
++	unsigned y = date % 100, m = date / 100 % 100, d = date / 10000;
++	if (!m || m > 12 || !d || d > lengths[m-1] + (unsigned)(m == 2 && y % 4 == 0) ||
++	    !rtc_time_of_day(hms, seconds))
++		return false;
++	unsigned days = 10957 + 365*y + (y+3)/4 + d-1;
++	for (unsigned i = 1; i < m; i++)
++		days += lengths[i-1] + (i == 2 && y % 4 == 0);
++	*day = days;
++	return true;
++}
++#endif
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index e327f45..6f9c2d5 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -279,7 +279,8 @@ typedef struct {
+ 	int8_t digital_bass_db, digital_treble_db; // previously zero-filled padding
+ 	uint8_t rs_airband_step;	// radio_settings_t.airband_step + 1, 0 = the default (25 kHz); appended
+ 	uint8_t rs_scan_start;	// 0 low, 1 current, 2 last, formerly zero padding
+-	uint8_t reserved_airband[2];	// keeps the record free of padding (settings-store.md 3)
++	int8_t utc_quarters;	// local offset east of UTC in quarter hours
++	uint8_t reserved_airband;	// keeps the record free of padding (settings-store.md 3)
+ } settings_t;
+ 
+ // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index f624cc0..ef35dd5 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -554,6 +554,24 @@ static void cu_strip(const radio_view_t *v, const ui_state_t *s, radio_state_t s
+ 	// The mode comes first and always shows (shrunk to what is left); the GPS pin and the tags take what remains
+ 	if (x + 8 < room_end)
+ 		x += cu_text(f, x, cy, mw, CU_TAN, CU_LEFT, room_end - x) + 8;
++	if (idle && mode == NULL && !v->hotspot && !v->aprs_tx &&
++	    x + voice_lock_width(f) <= room_end && status_voice_lock(v, s))
++		x = draw_voice_lock(f, x, cy - f->h / 2, CU_WARN);
++#if CONFIG_RTC
++	if (s->clock_home && s->clock_minute >= 0) {
++		char clock[6];
++		sbuf_t time;
++		sb_init(&time, clock, sizeof clock);
++		sb_u32(&time, s->clock_minute / 60, 2);
++		sb_chr(&time, ':');
++		sb_u32(&time, s->clock_minute % 60, 2);
++		int left = room_end - cu_tw(f, clock);
++		if (left >= x) {
++			cu_text(f, left, cy, clock, CU_TAN, CU_LEFT, 999);
++			room_end = left - 4;
++		}
++	}
++#endif
+ 	if (!s->locked && s->gps_status != UI_GPS_OFF && x + 16 <= room_end) {
+ 		cu_pin(x, cy, s->gps_status == UI_GPS_FIX ? CU_TAN : CU_LINE);
+ 		x += 18;
+@@ -573,13 +591,6 @@ static void cu_strip(const radio_view_t *v, const ui_state_t *s, radio_state_t s
+ 		if (x + cu_tw(tn, tag) <= room_end)
+ 			x += cu_text(tn, x, cy, tag, CU_WARN, CU_LEFT, 999) + 6;
+ 	}
+-#if CONFIG_DMR
+-	if ((v->dmr.hear_all_latch || (!s->scanning && (v->dmr.hear_all || s->hear_all))) && !v->hotspot) {
+-		const char *t = TR(HOME_CHIP_DMON, "DMon");
+-		if (x + cu_tw(tn, t) <= room_end)
+-			cu_text(tn, x, cy, t, CU_WARN, CU_LEFT, 999);
+-	}
+-#endif
+ }
+ 
+ #if !CONFIG_UI_BUBBLE_FONT
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 09d2495..1906f3d 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -17,6 +17,10 @@
+ #include "board.h"
+ #include "radio/radio_bcast.h"
+ #include "ui_app.h"
++#if CONFIG_RTC
++#include "rtc_calendar.h"
++#include "position/position.h"
++#endif
+ #include "ui_nav.h"
+ #include "ui_svc.h"
+ #include "ui_svc_aprs.h"
+@@ -2437,7 +2447,7 @@ static void quick_activate(int tile)
+ 		break;
+ #if CONFIG_DSTAR
+ 	case QT_DSTAR_RX:
+-		ui_push(SCR_DSTAR_RX, 0);
++		ui_push(SCR_DSTAR_LINK, 0);
+ 		break;
+ #endif
+ 	case QT_POWER: {
+@@ -3436,6 +3446,9 @@ void ui_app_key(const input_event_t *ev)
+ 	const ui_scr_def_t *d = ui_scr[stack[sp].scr];
+ 	if (ev->action == ACT_QUICK && ev->gesture == GESTURE_PRESS && stack[sp].scr != SCR_QUICK &&
+ 			stack[sp].scr != SCR_DIAG && stack[sp].scr != SCR_HOME && !typing &&
++#if CONFIG_MONITOR_SCAN
++			!(stack[sp].scr == SCR_MONITOR_SCAN && view->monitor_scan.freq_copy) &&
++#endif
+ #if CONFIG_CHANNEL_EDIT
+ 			!(stack[sp].scr == SCR_CHANNEL && ui_channel_wants_star()) &&	// * types the row's key
+ #endif
+@@ -3980,6 +4054,9 @@ void ui_app_status(ui_app_status_t *s)
+ 	}
+ 	s->query = (d->flags & SF_FIND) ? ui_find_query() : (d->flags & SF_FILTER) ? filter_keys : "";
+ 	s->draws = draws;
++#if CONFIG_RTC
++	s->clock_minute = ui_st.clock_minute;
++#endif
+ 	s->strip_drawn = strip_ok;
+ #if CONFIG_DUAL_WATCH
+ 	s->dual = ui_st.dual.on;
+diff --git a/core/ui/ui_app.h b/core/ui/ui_app.h
+index 838b30a..5ef462f 100644
+--- a/core/ui/ui_app.h
++++ b/core/ui/ui_app.h
+@@ -53,6 +53,9 @@ typedef struct {
+ 	const char *toast;	// "" = none
+ 	const char *query;	// Find text so far, "" = none
+ 	uint32_t draws;		// frames drawn so far
++#if CONFIG_RTC
++	int16_t clock_minute;
++#endif
+ 	bool strip_drawn;	// the last frame drew the status strip with the state pill or a merged title (P2)
+ 	bool dual;		// the UI runs dual watch: it has taken over a watch the debug link started
+ 	int8_t volbar;		// the knob's volume bar shows this step, -1 = not shown
+diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
+index 46c667c..f286db1 100644
+--- a/core/ui/ui_dual.c
++++ b/core/ui/ui_dual.c
+@@ -67,7 +67,7 @@ static uint32_t off_ms;		// the UI stopped the watch (the radio view may still s
+ // quick settings show it (its changes for now included) while the receiver is on the other one
+ typedef struct {
+ 	bool valid;
+-	bool vfo, temporary, am, vfo_am, vox_on, tx_voice_lock, tx_voice_clear;
++	bool vfo, temporary, am, vfo_am, vox_on, tx_voice_lock;
+ 	uint16_t zone_index, zone_pos, zone_size, channel_number, tot_s;
+ 	char zone_name[CODEPLUG_NAME_LEN + 1];
+ 	channel_t ch;
+@@ -305,7 +305,6 @@ static void pane_fill(uint8_t i)
+ 	p->tx_hz = ch.rx_only ? 0 : ch.tx_hz;
+ 	p->power = s->valid ? s->power : ch.power == CODEPLUG_POWER_DEFAULT ? board.power_default : ch.power;
+ 	p->tx_voice_lock = s->valid && s->tx_voice_lock;
+-	p->tx_voice_clear = s->valid && s->tx_voice_clear;
+ 	if (p->mode == RADIO_MODE_P25 || p->mode == RADIO_MODE_NXDN || p->mode == RADIO_MODE_YSF || p->mode == RADIO_MODE_M17 ||
+ 	    p->mode == RADIO_MODE_DSTAR)
+ 		return;	// no tone or slot: the engine's own squelch (the channel's settings say which)
+@@ -366,7 +365,7 @@ static void snap_take(uint8_t i, const radio_view_t *v)
+ {
+ 	snap_t *s = &snap[i];
+ 	bool was = s->valid;
+-	bool lock = s->tx_voice_lock, clear = s->tx_voice_clear;
++	bool lock = s->tx_voice_lock;
+ 	uint8_t power = s->power;
+ 	static channel_t ch;
+ 	ch = s->ch;
+@@ -392,7 +391,6 @@ static void snap_take(uint8_t i, const radio_view_t *v)
+ 	s->squelch = v->squelch;
+ 	if (v->state != RS_TX) {
+ 		s->tx_voice_lock = ui_voice_lock_for_tx(v);
+-		s->tx_voice_clear = ui_voice_clear_for_tx(v);
+ 	}
+ #if CONFIG_DMR
+ 	s->active = v->dmr.active;
+@@ -420,7 +418,7 @@ static void snap_take(uint8_t i, const radio_view_t *v)
+ 	if (target != s->target_id || ts != s->ts)
+ 		refill[i] = true;
+ #endif
+-	if (!was || power != s->power || lock != s->tx_voice_lock || clear != s->tx_voice_clear ||
++	if (!was || power != s->power || lock != s->tx_voice_lock ||
+ 	    memcmp(&ch, &s->ch, sizeof ch) != 0)
+ 		refill[i] = true;
+ }
+@@ -1091,7 +1089,6 @@ static bool find_again(ui_dual_t *d)
+ 	cp_serial = codeplug_serial();
+ 	for (uint8_t i = 0; i < 2; i++) {
+ 		snap[i].tx_voice_lock = d->pane[i].tx_voice_lock = false;
+-		snap[i].tx_voice_clear = d->pane[i].tx_voice_clear = false;
+ 		if (ref[i].vfo)
+ 			continue;
+ 		ui_dual_ref_t r;
+diff --git a/core/ui/ui_gps.c b/core/ui/ui_gps.c
+index 7d523d5..cd472f4 100644
+--- a/core/ui/ui_gps.c
++++ b/core/ui/ui_gps.c
+@@ -575,12 +575,36 @@ static void draw_clock(const ui_position_t *p, int y)
+ 	row(&y, TR(GPS_LABEL_DATE, "Date"), text, ui_col.fg);
+ }
+ 
++#if CONFIG_RTC
++static void draw_rtc(int *y)
++{
++	if (!ui_st.rtc_verified) {
++		row(y, "RTC", TR(GPS_RTC_UNVERIFIED, "Unverified"), ui_col.warn);
++		return;
++	}
++	char text[9];
++	sbuf_t b;
++	uint32_t sec = ui_st.rtc_seconds;
++	sb_init(&b, text, sizeof text);
++	sb_u32(&b, sec / 3600u, 2);
++	sb_chr(&b, ':');
++	sb_u32(&b, sec / 60u % 60u, 2);
++	sb_chr(&b, ':');
++	sb_u32(&b, sec % 60u, 2);
++	row(y, "RTC UTC", text, ui_col.fg);
++}
++#endif
++
+ static void gps_draw(void)
+ {
+ 	ui_position_t p;
+ 	gfx_clear(ui_col.bg);
+ 	uint8_t current = gfx_height() >= UI_TALL_PX && page == PG_GRID ? PG_CLOCK : page;
+ 	int y = ui_draw_top(ui_view(), &ui_st, "GPS", tr(page_names[current])) + 2;
++#if CONFIG_RTC
++	if (current == PG_CLOCK)
++		draw_rtc(&y);
++#endif
+ 	if (!ui_svc_position(&p)) {
+ 		gfx_text(ui_layout.small, 0, y, TR(GPS_WHY_NO_GPS_OR_OFF, "No GPS, or it is off"), ui_col.warn);
+ 		gfx_text(ui_layout.small, 0, y + ui_layout.small->h + 2,
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index d1f630b..9cfa7da 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -1,3 +1,4 @@
++#include "radio/freq_copy.h"
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
+@@ -44,6 +45,7 @@
+ #include "config.h"
+ #if CONFIG_DSTAR
+ #include "dstar/dstar_codeplug.h"
++#include "dstar/radio_dstar.h"
+ #endif
+ #include "hal_time.h"
+ #include "radio/tones.h"
+@@ -8476,10 +8478,10 @@ static void tools_select(uint16_t row, bool hold)
+ 	case T_MONITOR_SCAN: ui_push(SCR_MONITOR_SCAN, 0); break;
+ 	case T_FREQ_COPY: {
+ 		const radio_view_t *v = ui_view();
+-		uint32_t hz = v->ch.rx_hz < 300000000u ? 145000000u : 435000000u;
++		uint32_t hz = freq_copy_anchor_hz(freq_copy_band_for_hz(v->ch.rx_hz));
+ 		if (v->monitor_scan.state == MC_OFF && v->state == RS_IDLE && !v->scan && !v->hotspot &&
+-		    radio_req_monitor_scan_start(hz, hz, 6250, -100, MC_FREQ_COPY))
+-			ui_push(SCR_MONITOR_SCAN, 0);
++		    radio_req_monitor_scan_start(hz, hz, 6250, -55, MC_FREQ_COPY))
++			ui_push(SCR_MONITOR_SCAN, 1);
+ 		else
+ 			ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
+ 		break;
+@@ -8547,8 +8549,11 @@ static const ui_scr_def_t tools_screen = {
+ enum { MS_START, MS_BAND, MS_LO, MS_HI, MS_STEP, MS_RSSI, MS_FILTER, MS_SKIP_UNKNOWN, MS_CONFIG_COUNT };
+ enum { MS_PAUSE, MS_SKIP, MS_SAVE, MS_STOP, MS_FREQ, MS_SIGNAL, MS_MODE, MS_CC, MS_TS, MS_TG, MS_ID,
+        MS_SOURCE, MS_VOICE, MS_NET, MS_SYS, MS_SITE, MS_UNMAPPED, MS_SRC_ID, MS_ACTIVE_COUNT };
++enum { MCOPY_TO_VFO, MCOPY_BAND, MCOPY_SAVE, MCOPY_STOP, MCOPY_RETRY,
++       MCOPY_FREQ, MCOPY_TONE, MCOPY_DELTA, MCOPY_SIGNAL, MCOPY_COUNT };
+ static const uint32_t monitor_steps[] = { 6250, 12500, 25000, 50000, 100000 };
+ static uint32_t monitor_lo, monitor_hi;
++static bool monitor_leaving_to_vfo;
+ #define MONITOR_ALL_BANDS UINT8_MAX
+ static uint8_t monitor_band = MONITOR_ALL_BANDS, monitor_step = 1, monitor_filter, monitor_edit, monitor_length;
+ static uint32_t monitor_band_lo, monitor_band_hi;
+@@ -8665,6 +8670,18 @@ static const char *monitor_body(void)
+ 	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
+ 	if (m->restore_fault)
+ 		return TR(MSCAN_RESTORE_FAULT, "Restore failed. TX locked.");
++	if (m->freq_copy) {
++		switch (m->state) {
++		case MC_HELD: return TR(MSCAN_COPY_HELD, "Copied. TX locked.");
++		case MC_PAUSED: return TR(MSCAN_PAUSED, "Paused. TX locked.");
++		case MC_VERIFY: return TR(MSCAN_VERIFYING, "Checking the signal");
++		case MC_LISTEN:
++		case MC_SETTLE: return m->copy_uhf ?
++			TR(MSCAN_COPY_UHF, "UHF 400-480 (* band)") :
++			TR(MSCAN_COPY_VHF, "VHF 136-174 (* band)");
++		default: return NULL;
++		}
++	}
+ 	if (m->manual_audio)
+ 		return TR(MSCAN_MANUAL_FM, "Listening in analog");
+ 	switch (m->state) {
+@@ -8679,6 +8696,8 @@ static const char *monitor_body(void)
+ 
+ static uint16_t monitor_count(void)
+ {
++	if (monitor_active() && ui_view()->monitor_scan.freq_copy)
++		return MCOPY_COUNT;
+ 	return monitor_active() ? (ui_view()->monitor_scan.auto_digital ? MS_ACTIVE_COUNT : MS_VOICE) : MS_CONFIG_COUNT;
+ }
+ 
+@@ -8740,6 +8759,64 @@ static void monitor_item(uint16_t i, ui_item_t *it)
+ 	sbuf_t b;
+ 	sb_init(&b, it->value, sizeof it->value);
+ 	const char *label;
++	if (m->freq_copy) {
++		bool ready = m->hz != 0 && (m->state == MC_HELD || m->state == MC_VERIFY);
++		switch (i) {
++		case MCOPY_TO_VFO:
++			label = TR(MSCAN_COPY_TO_VFO, "Send to VFO");
++			if (!ready)
++				it->flags |= UI_ITEM_DIM;
++			break;
++		case MCOPY_BAND:
++			label = TR(MSCAN_COPY_BAND, "Band (*)");
++			sb_str(&b, m->copy_uhf ? "UHF 435" : "VHF 145");
++			break;
++		case MCOPY_SAVE:
++			label = TR(MSCAN_COPY_SAVE, "Save channel");
++			if (!ready)
++				it->flags |= UI_ITEM_DIM;
++			break;
++		case MCOPY_STOP:
++			label = TR(MSCAN_COPY_STOP, "Stop");
++			break;
++		case MCOPY_RETRY:
++			label = m->state == MC_PAUSED || m->state == MC_HELD ?
++				TR(MSCAN_COPY_RETRY, "Retry") : TR(MSCAN_PAUSE, "Pause");
++			break;
++		case MCOPY_FREQ:
++			label = TR(APRS_LABEL_FREQUENCY, "Frequency");
++			if (m->hz)
++				sb_freq(&b, m->hz);
++			break;
++		case MCOPY_TONE:
++			label = TR(CHAN_LABEL_RX_TONE, "RX CTCSS/DCS");
++			if (m->state == MC_HELD || m->copied_tone.type != TONE_NONE)
++				sb_tone(&b, &m->copied_tone);
++			break;
++		case MCOPY_DELTA:
++			label = TR(MSCAN_COPY_DELTA, "Delta");
++			if (m->hz) {
++				if (m->copy_delta_hz > 0)
++					sb_chr(&b, '+');
++				sb_i32(&b, m->copy_delta_hz);
++				sb_str(&b, " Hz");
++			}
++			break;
++		default:
++			label = "RSSI";
++			if (m->rssi_dbm >= -150 && m->rssi_dbm <= 100) {
++				sb_i32(&b, m->rssi_dbm);
++				sb_str(&b, " dBm");
++			}
++			break;
++		}
++		str_copy(it->label, sizeof it->label, label);
++		if (i >= MCOPY_FREQ)
++			it->flags |= UI_ITEM_DIM;
++		if (m->restore_fault && i != MCOPY_STOP)
++			it->flags |= UI_ITEM_DIM;
++		return;
++	}
+ 	switch (i) {
+ 	case MS_PAUSE:
+ 		label = m->state == MC_PAUSED || m->state == MC_HELD ? TR(MSCAN_CONTINUE, "Continue") : TR(MSCAN_PAUSE, "Pause");
+@@ -8880,7 +8957,8 @@ static bool monitor_post_saved(uint16_t slot, const radio_monitor_view_t *m, cha
+ static void monitor_save(void)
+ {
+ 	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
+-	if (m->state != MC_HELD)
++	bool ready = m->state == MC_HELD || (m->freq_copy && m->state == MC_VERIFY && m->hz != 0);
++	if (!ready)
+ 		return;
+ 	uint16_t slot = codeplug_free_channel();
+ 	if (slot == 0) {
+@@ -8889,6 +8967,11 @@ static void monitor_save(void)
+ 	}
+ 	channel_t ch = { .rx_hz = m->hz, .tx_hz = m->hz, .rx_only = true, .bw = RADIO_BW_12K5,
+ 			 .power = CODEPLUG_POWER_DEFAULT, .system = CODEPLUG_SYSTEM_NONE, .rx_tone = m->copied_tone };
++	if (m->freq_copy) {
++		ch.rx_only = !board_in_band(m->hz, true);
++		ch.power = board.power_default < board.power_count ? board.power_default : CODEPLUG_POWER_DEFAULT;
++		ch.tx_tone = m->copied_tone;
++	}
+ 	sbuf_t b;
+ 	sb_init(&b, ch.name, sizeof ch.name);
+ 	sb_freq(&b, m->hz);
+@@ -8897,7 +8980,8 @@ static void monitor_save(void)
+ 		ch.contact = codeplug_contact_find_index(m->tg, true, NULL);
+ #endif
+ 	if (monitor_post_saved(slot, m, &ch))
+-		ui_toast(TR(MSCAN_SAVE_POSTED, "Saving RX-only channel"));
++		ui_toast(ch.rx_only ? TR(MSCAN_SAVE_POSTED, "Saving RX-only channel") :
++			 TR(MSCAN_COPY_SAVE_POSTED, "Saving channel"));
+ 	else
+ 		ui_toast(TR(TOAST_SAVE_FAILED, "Couldn't save: try again"));
+ }
+@@ -8920,6 +9004,26 @@ static void monitor_select(uint16_t i, bool hold)
+ 	(void)hold;
+ 	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
+ 	if (monitor_active()) {
++		if (m->freq_copy) {
++			if (i == MCOPY_STOP) {
++				radio_req_monitor_scan(RADIO_MONITOR_STOP);
++				ui_frame()->focus = 0;
++				ui_frame()->top = 0;
++			} else if (!m->restore_fault && i == MCOPY_TO_VFO && m->hz != 0 &&
++				   (m->state == MC_HELD || m->state == MC_VERIFY)) {
++				monitor_leaving_to_vfo = true;
++				radio_req_monitor_scan(RADIO_MONITOR_TO_VFO);
++				ui_go_home();
++			} else if (!m->restore_fault && i == MCOPY_BAND) {
++				radio_req_monitor_scan(RADIO_MONITOR_BAND_TOGGLE);
++			} else if (!m->restore_fault && i == MCOPY_SAVE) {
++				monitor_save();
++			} else if (!m->restore_fault && i == MCOPY_RETRY) {
++				radio_req_monitor_scan(m->state == MC_PAUSED || m->state == MC_HELD ?
++					RADIO_MONITOR_RESUME : RADIO_MONITOR_PAUSE);
++			}
++			return;
++		}
+ 		if (i == MS_STOP) {
+ 			radio_req_monitor_scan(RADIO_MONITOR_STOP);
+ 			ui_frame()->focus = 0;
+@@ -8998,6 +9102,12 @@ static void monitor_adjust(int direction)
+ 
+ static bool monitor_key(const input_event_t *ev)
+ {
++	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	if (monitor_active() && m->freq_copy && !m->restore_fault &&
++	    ev->gesture == GESTURE_PRESS && ev->action == ACT_QUICK) {
++		radio_req_monitor_scan(RADIO_MONITOR_BAND_TOGGLE);
++		return true;
++	}
+ 	if (monitor_edit == 0 || monitor_active())
+ 		return false;
+ 	bool frequency = monitor_edit == MS_LO || monitor_edit == MS_HI;
+@@ -9039,8 +9149,10 @@ static const char *monitor_title(void)
+ {
+ 	static char title[25];
+ 	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
+-	if (!monitor_active() || m->hz == 0)
++	if (!monitor_active())
+ 		return NULL;
++	if (m->hz == 0)
++		return m->freq_copy ? (m->copy_uhf ? "UHF" : "VHF") : NULL;
+ 	sbuf_t b;
+ 	sb_init(&b, title, sizeof title);
+ 	sb_freq(&b, m->hz);
+@@ -9053,8 +9165,9 @@ static const char *monitor_title(void)
+ 
+ static void monitor_leave(void)
+ {
+-	if (!ui_view()->monitor_scan.auto_digital)
++	if (!monitor_leaving_to_vfo && !ui_view()->monitor_scan.auto_digital)
+ 		radio_req_monitor_scan(RADIO_MONITOR_STOP);
++	monitor_leaving_to_vfo = false;
+ 	monitor_edit = 0;
+ }
+ 
+@@ -9585,17 +9698,30 @@ static const ui_scr_def_t signal_tools_screen = {
+ #endif
+ 
+ #if CONFIG_TONE_SCAN
+-static uint16_t tone_scan_count(void) { return 3; }
++enum { TS_CTCSS, TS_DCS, TS_AUTO, TS_RX, TS_TX, TS_BOTH, TS_COUNT };
++
++static const radio_tscan_cmd_t tone_scan_commands[] = {
++	[TS_CTCSS] = RADIO_TSCAN_CTCSS, [TS_DCS] = RADIO_TSCAN_DCS, [TS_AUTO] = RADIO_TSCAN_AUTO,
++	[TS_RX] = RADIO_TSCAN_APPLY, [TS_TX] = RADIO_TSCAN_APPLY_TX, [TS_BOTH] = RADIO_TSCAN_APPLY_BOTH,
++};
++
++static uint16_t tone_scan_count(void) { return TS_COUNT; }
+ 
+ static void tone_scan_item(uint16_t i, ui_item_t *it)
+ {
++	static const tr_id_t labels[] = {
++		[TS_CTCSS] = TRN(TONE_SCAN_ROW_CTCSS, "Search CTCSS"),
++		[TS_DCS] = TRN(TONE_SCAN_ROW_DCS, "Search DCS"),
++		[TS_AUTO] = TRN(TONE_SCAN_ROW_AUTO, "Search CTCSS or DCS"),
++		[TS_RX] = TRN(TONE_SCAN_ROW_APPLY, "Use for RX"),
++		[TS_TX] = TRN(TONE_SCAN_ROW_APPLY_TX, "Use for TX"),
++		[TS_BOTH] = TRN(TONE_SCAN_ROW_APPLY_BOTH, "Use for RX and TX"),
++	};
+ 	const radio_view_t *v = ui_view();
+-	if (i < 2) {
+-		str_copy(it->label, sizeof it->label, i == 0 ? TR(TONE_SCAN_ROW_CTCSS, "Search CTCSS") :
+-			TR(TONE_SCAN_ROW_DCS, "Search DCS"));
++	str_copy(it->label, sizeof it->label, tr(labels[i]));
++	item_num(it, i + 1u);
++	if (i < TS_RX)
+ 		return;
+-	}
+-	str_copy(it->label, sizeof it->label, TR(TONE_SCAN_ROW_APPLY, "Use for RX"));
+ 	if (v->tone_scan_phase == RADIO_TSCAN_FOUND) {
+ 		sbuf_t b;
+ 		sb_init(&b, it->value, sizeof it->value);
+@@ -9618,18 +9744,17 @@ static const char *tone_scan_body(void)
+ static void tone_scan_select(uint16_t i, bool hold)
+ {
+ 	(void)hold;
+-	if (i < 2)
+-		radio_req_tone_scan(i == 0 ? RADIO_TSCAN_CTCSS : RADIO_TSCAN_DCS);
+-	else if (ui_view()->tone_scan_phase == RADIO_TSCAN_FOUND) {
+-		radio_req_tone_scan(RADIO_TSCAN_APPLY);
+-		ui_pop();
++	if (i < TS_RX || ui_view()->tone_scan_phase == RADIO_TSCAN_FOUND) {
++		radio_req_tone_scan(tone_scan_commands[i]);
++		if (i >= TS_RX)
++			ui_pop();
+ 	}
+ }
+ 
+ static void tone_scan_leave(void) { radio_req_tone_scan(RADIO_TSCAN_CANCEL); }
+ 
+ static const ui_scr_def_t tone_scan_screen = {
+-	.name = "tonescan", .flags = SF_LIST | SF_FIELD,
++	.name = "tonescan", .flags = SF_LIST | SF_FIELD | SF_NUMBERED,
+ 	.prefix = TRN(TONE_SCAN_TITLE, "Tone search"), .hint = TRN(HINT_BACK, "Back"),
+ 	.count = tone_scan_count, .item = tone_scan_item, .body = tone_scan_body,
+ 	.select = tone_scan_select, .leave = tone_scan_leave,
+@@ -10050,6 +10175,9 @@ static const tr_id_t n_led_mode[] = { TRN(VALUE_DEFAULT, "Default"),
+ 	TRN(VALUE_OFF, "Off") };
+ 
+ static const set_item_t s_display[] = {
++#if CONFIG_RTC
++	NUMBER(TRN(SET_LABEL_UTC_OFFSET, "UTC offset"), "timezone", UI_SET_UTC_OFFSET, -720, 840, 15, " min"),
++#endif
+ 	NUMBER(TRN(SET_LABEL_BRIGHTNESS, "Brightness"), "backlight", UI_SET_BRIGHTNESS, 10, 100, 10, "%"),
+ 	LIST(TRN(SET_LABEL_BACKLIGHT_DIM_OFF, "Backlight Dim/Off"), "timeout", UI_SET_BACKLIGHT_S, v_backlight,
+ 		n_backlight),
+@@ -10105,6 +10233,9 @@ static const int16_t v_rds_pty[] = { RADIO_PTY_OFF, RADIO_PTY_RDS, RADIO_PTY_RBD
+ static const tr_id_t n_rds_pty[] = { TRN(VALUE_OFF, "Off"), TRX(VALUE_RDS, "RDS"), TRX(VALUE_RBDS, "RBDS") };
+ #endif
+ static const set_item_t s_talk[] = {
++#if CONFIG_YSF && CONFIG_VFO
++	TOGGLE(TRN(SET_LABEL_YSF_LOW_DEVIATION, "YSF Low deviation"), "C4FM narrow VFO", UI_SET_YSF_LOW_DEV),
++#endif
+ 	NUMBER(TRN(SET_LABEL_REPLY_WINDOW, "Reply window"), NULL, UI_SET_REPLY_S, 0, 30, 1, " s"),
+ 	LIST(TRN(SET_LABEL_TX_TIMEOUT, "TX timeout"), "TOT", UI_SET_TOT_S, v_tot, n_tot),
+ 	NUMBER(TRN(SET_LABEL_DEFAULT_SQUELCH, "Default squelch"), NULL, UI_SET_SQUELCH, 0, 9, 1, NULL),
+@@ -10385,13 +10516,17 @@ static uint16_t hwopt_visible(void)
+ // shown disabled
+ static bool set_hidden(const set_item_t *s)
+ {
++#if CONFIG_YSF && CONFIG_VFO
++	if (s->type == ST_TOGGLE && s->id == UI_SET_YSF_LOW_DEV)
++		return !ui_view()->vfo || ui_view()->ch.mode != RADIO_MODE_YSF || ui_view()->hotspot;
++#endif
+ #if RFOUNDRY_HWOPTS
+ 	if (s->type == ST_ACTION && s->id == SA_HARDWARE)
+ 		return hwopt_visible() == 0;	// none, or every one detected
+ #endif
+ #if CONFIG_UI_KAWAII
+-	if (s->type == ST_LIST && s->id == UI_SET_CLASSIC_STYLE)
+-		return !ui_style_available();
++	if (s->type == ST_LIST && (s->id == UI_SET_CLASSIC_STYLE || s->id == UI_SET_THEME))
++		return true;
+ 	if (s->type == ST_TOGGLE && s->id == UI_SET_HOME_NAME_FIRST)
+ 		return !ui_home_name_first_available();
+ #endif
+@@ -10573,6 +10708,16 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
+ 		sb_i32(&b, v);
+ 		break;
+ 	case ST_NUMBER:
++#if CONFIG_RTC
++		if (s->id == UI_SET_UTC_OFFSET) {
++			sb_str(&b, v < 0 ? "UTC-" : "UTC+");
++			unsigned minutes = v < 0 ? -v : v;
++			sb_u32(&b, minutes / 60, 2);
++			sb_chr(&b, ':');
++			sb_u32(&b, minutes % 60, 2);
++			break;
++		}
++#endif
+ #if CONFIG_REF_TRIM
+ 		if (s->id == UI_SET_REF_TRIM) {
+ 			sb_ppm(&b, v);
+@@ -11861,7 +12006,7 @@ static uint16_t wx_actions(void)
+ 
+ static uint16_t wx_count(void)
+ {
+-	return wx_actions() + (ui_view()->ysf.wx_state == RADIO_WX_UNSUPPORTED ? 3 : 0);
++	return wx_actions() + 8;
+ }
+ 
+ static void wx_diagnostic(uint16_t i, ui_item_t *it)
+@@ -11869,6 +12014,9 @@ static void wx_diagnostic(uint16_t i, ui_item_t *it)
+ 	static const tr_id_t labels[] = {
+ 		TRN(YSF_WX_REPLY_ISSUE, "Reply issue"), TRN(YSF_WX_REPLY_BYTES, "Reply bytes"),
+ 		TRN(YSF_WX_REPLY_FIELDS, "Seq/St/ETX"),
++		TRX(WX_DIAG_HEADER, "RX header"), TRX(WX_DIAG_MISSED, "Missed B/F"),
++		TRX(WX_DIAG_DCH1, "DCH1 CRC B/F"), TRX(WX_DIAG_DCH2, "DCH2 CRC B/F"),
++		TRX(WX_DIAG_FICH, "FICH failures"),
+ 	};
+ 	static const tr_id_t reasons[] = {
+ 		[YSF_WX_REJECT_LAYOUT] = TRN(YSF_WX_REJECT_LAYOUT, "Layout"),
+@@ -11878,6 +12026,7 @@ static void wx_diagnostic(uint16_t i, ui_item_t *it)
+ 		[YSF_WX_REJECT_ROOM] = TRN(YSF_WX_REJECT_ROOM, "Bad room ID"),
+ 		[YSF_WX_REJECT_OTHER_ROOM] = TRN(YSF_WX_REJECT_OTHER_ROOM, "Wrong room"),
+ 		[YSF_WX_REJECT_STILL_LINKED] = TRN(YSF_WX_REJECT_STILL_LINKED, "Still linked"),
++		[YSF_WX_REJECT_DIRECTORY_TYPE] = TRX(WX_DIAG_DIR_TYPE, "Directory type"),
+ 	};
+ 	if (i >= sizeof labels / sizeof labels[0])
+ 		return;
+@@ -11887,9 +12036,38 @@ static void wx_diagnostic(uint16_t i, ui_item_t *it)
+ 	it->flags |= UI_ITEM_DIM;
+ 	sbuf_t b;
+ 	sb_init(&b, it->value, sizeof it->value);
++	if (i == 3) {
++		sb_str(&b, info.header_seen ? "Seen" : "-");
++		return;
++	}
++	if (i == 7) {
++		sb_u32(&b, info.fich_fail, 1);
++		return;
++	}
++	if (i >= 4) {
++		uint32_t mask = i == 4 ? info.missed_fn : i == 5 ? info.dch1_fail_fn : info.dch2_fail_fn;
++		if (!mask) {
++			sb_chr(&b, '-');
++			return;
++		}
++		unsigned first = (unsigned)__builtin_ctz(mask);
++		sb_u32(&b, first / 8u, 1);
++		sb_chr(&b, '/');
++		sb_u32(&b, first % 8u, 1);
++		unsigned extra = 0;
++		for (mask &= mask - 1u; mask; mask &= mask - 1u)
++			extra++;
++		if (extra) {
++			sb_chr(&b, '+');
++			sb_u32(&b, extra, 1);
++		}
++		return;
++	}
+ 	unsigned reason = info.reply_detail >> 28;
+-	if (!reason)
++	if (!reason) {
++		sb_chr(&b, '-');
+ 		return;
++	}
+ 	if (i == 0) {
+ 		if (reason < sizeof reasons / sizeof reasons[0])
+ 			sb_str(&b, tr(reasons[reason]));
+@@ -11903,7 +12081,8 @@ static void wx_diagnostic(uint16_t i, ui_item_t *it)
+ 		unsigned end = info.reply_detail & 0xfffu;
+ 		sb_hex(&b, info.reply_detail >> 20, 2);
+ 		sb_chr(&b, '/');
+-		if (end > ysf_wx_state_offset((uint8_t)(info.reply_prefix >> 16)))
++		uint8_t opcode = (uint8_t)(info.reply_prefix >> 16);
++		if (end > (opcode == 0x46 ? 5u : ysf_wx_state_offset(opcode)))
+ 			sb_hex(&b, info.reply_detail >> 12, 2);
+ 		else
+ 			sb_str(&b, "--");
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 60a6519..8078432 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -78,7 +78,7 @@ typedef enum {
+ 	SCR_YSF_WX, SCR_YSF_ROOMS,
+ #endif
+ #if CONFIG_DSTAR
+-	SCR_DSTAR_RX, SCR_DSTAR_MESSAGE,
++	SCR_DSTAR_RX, SCR_DSTAR_MESSAGE, SCR_DSTAR_LINK,
+ #endif
+ #if CONFIG_CHANNEL_EDIT && (CONFIG_AIR_AES || CONFIG_NXDN)
+ 	SCR_KEY_TEXT,			// a key or a number typed on the radio (Quick settings VFO key: *; Trunk table)
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index d8a5e01..23649f4 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -77,7 +77,7 @@ static bool ui_strip_fill;
+ #define ROSE_INK RGB565(82, 36, 62)
+ #define ROSE_ACCENT RGB565(165, 41, 100)
+ 
+-static uint8_t ui_style;
++static const uint8_t ui_style = UI_STYLE_PINK;
+ static bool home_name_first;
+ 
+ bool ui_style_available(void)
+@@ -87,12 +87,7 @@ bool ui_style_available(void)
+ 
+ void ui_visual_style_set(uint8_t style)
+ {
+-	if (style >= UI_STYLE_COUNT)
+-		style = UI_STYLE_DEFAULT;
+-	if (ui_style != style) {
+-		ui_style = style;
+-		ui_layout_init();
+-	}
++	(void)style;
+ }
+ 
+ void ui_home_name_first_set(bool on)
+@@ -319,6 +314,7 @@ static void accent_apply(void)
+ 
+ void ui_theme_set(uint8_t theme)
+ {
++	theme = UI_THEME_LIGHT;
+ 	if (!CONFIG_UI_COLOR || theme >= UI_THEME_COUNT)
+ 		theme = UI_THEME_DARK;
+ 	ui_theme = theme;
+@@ -729,27 +725,15 @@ bool ui_voice_lock_for_tx(const radio_view_t *v)
+ 	}
+ }
+ 
+-bool ui_voice_clear_for_tx(const radio_view_t *v)
++static bool status_voice_lock(const radio_view_t *v, const ui_state_t *s)
+ {
+-#if CONFIG_DMR
+-	return v->ch.mode == RADIO_MODE_DMR && v->dmr.active && v->dmr.codec &&
+-	       !v->ch.rx_only && !v->aprs_tx && !v->tx_auto && !v->hotspot &&
+-	       !v->dmr.privacy && v->dmr.tx_privacy == RDMR_PRIVACY_NONE;
++#if CONFIG_DUAL_WATCH
++	if (s->dual.on)
++		return s->dual.pane[s->dual.sel].tx_voice_lock;
+ #else
+-	(void)v;
+-	return false;
++	(void)s;
+ #endif
+-}
+-
+-static int draw_clear_voice(const font_t *f, int x, int y, color_t color)
+-{
+-	int d = voice_lock_height(f) - 2;
+-	int top = y + (f->h - d) / 2;
+-	gfx_hline(x + 1, top, d - 2, color);
+-	gfx_hline(x + 1, top + d - 1, d - 2, color);
+-	gfx_vline(x, top + 1, d - 2, color);
+-	gfx_vline(x + d - 1, top + 1, d - 2, color);
+-	return x + d + f->w / 2;
++	return ui_voice_lock_for_tx(v);
+ }
+ 
+ // Status strip (P2): state pill, mode, monitor, lock, unread messages, signal, battery.
+@@ -952,35 +936,24 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ 	if (v->aprs_tx)
+ 		mw = "FM";
+ 	int lx = gfx_text(f, x, ty, mw, sfg);
+-#if CONFIG_DMR
+-	const char *dmon = TR(HOME_CHIP_DMON, "DMon");
+-	bool show_dmon = v->ch.mode == RADIO_MODE_DMR ? (v->dmr.hear_all || v->dmr.hear_all_latch || s->hear_all) :
+-		(v->ch.mode == RADIO_MODE_P25 || v->ch.mode == RADIO_MODE_NXDN || v->ch.mode == RADIO_MODE_YSF) && v->dmr.hear_all_latch;
+-	// A scan listens to everything on a digital channel (the scan's hear all): the strip says SCAN on every
+-	// channel it stops on, as on FM, not DMon on the digital ones
+-	if (s->scanning)
+-		show_dmon = false;
+-#if CONFIG_DUAL_WATCH
+-	if (s->dual.on && s->dual.rx != UI_DUAL_NONE && s->dual.rx != s->dual.sel)
+-		show_dmon = false;
+-#endif
+-	if (show_dmon && !v->hotspot && !v->aprs_tx && strip_fits(f, lx, rx, dmon))
+-		lx = gfx_text(f, lx + f->w, ty, dmon, swarn);
+-#endif
+-	if (!titled && st == RS_IDLE && !v->hotspot && !v->aprs_tx && lx + f->w + voice_lock_width(f) <= rx) {
+-		bool voice_lock = ui_voice_lock_for_tx(v), voice_clear = ui_voice_clear_for_tx(v);
+-#if CONFIG_DUAL_WATCH
+-		if (s->dual.on) {
+-			const ui_dual_pane_t *pane = &s->dual.pane[s->dual.sel];
+-			voice_lock = pane->tx_voice_lock;
+-			voice_clear = pane->tx_voice_clear;
++	if (!titled && st == RS_IDLE && !v->hotspot && !v->aprs_tx &&
++	    lx + f->w + voice_lock_width(f) <= rx && status_voice_lock(v, s))
++		lx = draw_voice_lock(f, lx + f->w / 2, ty, swarn);
++#if CONFIG_RTC
++	// Reserve room before optional status labels and the GPS indicator.
++	if (s->clock_home && s->clock_minute >= 0) {
++		char clock[6];
++		sb_init(&b, clock, sizeof clock);
++		sb_u32(&b, s->clock_minute / 60, 2);
++		sb_chr(&b, ':');
++		sb_u32(&b, s->clock_minute % 60, 2);
++		int start = rx - f->w / 2 - gfx_text_width(f, clock);
++		if (start >= lx + f->w / 2) {
++			gfx_text(f, start, ty, clock, sfg);
++			rx = start;
+ 		}
+-#endif
+-		if (voice_lock)
+-			lx = draw_voice_lock(f, lx + f->w / 2, ty, swarn);
+-		else if (voice_clear)
+-			lx = draw_clear_voice(f, lx + f->w / 2, ty, sfg);
+ 	}
++#endif
+ #if CONFIG_DUAL_WATCH
+ 	const char *dual = TR(TOP_CHIP_DUAL, "DUAL");
+ 	if (!strip_fits(f, lx, rx, dual))
+@@ -1808,7 +1781,7 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ 	const ui_layout_t *L = &ui_layout;
+ 	bool show_number = !(CONFIG_SCAN && s->home_no_scan_number && v->scan == SCAN_ZONE);
+ 	int w = gfx_width();
+-	uint32_t rx_hz = v->ch.rx_hz;
++	uint32_t rx_hz = radio_rx_frequency(v);
+ #if CONFIG_P25_TRUNK
+ 	// A trunked memory can still name the primary while the follower is on another channel.
+ 	if (v->ch.mode == RADIO_MODE_P25 && v->p25.trunk != RADIO_P25_TRUNK_OFF && v->p25.control_hz)
+@@ -1824,7 +1797,7 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ #if CONFIG_UI_KAWAII
+ 	if (kawaii()) {
+ 		const char *zone = v->vfo ? "VFO" : v->zone_name;
+-		if (v->vfo && v->ch.mode == RADIO_MODE_DMR && !v->ch.rx_only && radio_tx_frequency(v) != v->ch.rx_hz) {
++		if (v->vfo && v->ch.mode == RADIO_MODE_DMR && !v->ch.rx_only && radio_tx_frequency(v) != radio_rx_frequency(v)) {
+ 			sb_init(&b, buf, sizeof buf);
+ 			sb_str(&b, "VFO  TX ");
+ 			sb_freq(&b, radio_tx_frequency(v));
+@@ -1897,7 +1870,7 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ 		}
+ 		int rw = gfx_text_width(L->small, right);
+ 		const char *left = v->vfo ? "VFO" : v->zone_name;
+-		if (v->vfo && v->ch.mode == RADIO_MODE_DMR && !v->ch.rx_only && radio_tx_frequency(v) != v->ch.rx_hz) {
++		if (v->vfo && v->ch.mode == RADIO_MODE_DMR && !v->ch.rx_only && radio_tx_frequency(v) != radio_rx_frequency(v)) {
+ 			// A split DMR VFO shows TX here because its talk row names the target.
+ 			// A frequency is never cut short: the step gives way, then "VFO".
+ 			sb_init(&b, buf, sizeof buf);
+@@ -2154,7 +2127,7 @@ static void draw_talk(const radio_view_t *v, bool label_first)
+ #endif
+ 	} else {
+ 		bool tx = v->state == RS_TX;
+-		uint32_t hz = tx ? radio_tx_frequency(v) : v->ch.rx_hz;
++		uint32_t hz = tx ? radio_tx_frequency(v) : radio_rx_frequency(v);
+ 		show_rx = !tx;
+ #if CONFIG_BCAST_FM
+ 		if (v->bcast && v->rds_af_khz != 0)
+@@ -3057,10 +3030,10 @@ static void draw_chips_dmr(const radio_view_t *v, const ui_state_t *s)
+ 	if (pw_temp)
+ 		x = gfx_text(f, x, L->chips_y, GLYPH_DOT, ui_col.warn);
+ 	x = gfx_text(f, x, L->chips_y, ui_power_name(v->power, radio_tx_frequency(v)), pw_temp ? ui_col.warn : ui_col.fg) + f->w;
+-	if (L->zone_y < 0 && v->vfo && !v->ch.rx_only && radio_tx_frequency(v) != v->ch.rx_hz) {
++	if (L->zone_y < 0 && v->vfo && !v->ch.rx_only && radio_tx_frequency(v) != radio_rx_frequency(v)) {
+ 		// A split VFO with no top row for its TX frequency: the offset here ("+600k")
+ 		sb_init(&b, buf, sizeof buf);
+-		sb_split(&b, v->ch.rx_hz, v->ch.tx_hz);
++		sb_split(&b, radio_rx_frequency(v), radio_tx_frequency(v));
+ 		if (x + gfx_text_width(f, buf) <= gfx_width())
+ 			x = gfx_text(f, x, L->chips_y, buf, ui_col.warn) + f->w;
+ 	}
+@@ -3266,10 +3239,10 @@ static void draw_dmr_call(const radio_view_t *v, const ui_state_t *s)
+ 	// Tall panels show the receive frequency above the caller, as in the reference design.
+ 	if (w >= 200 && gfx_height() >= 300) {
+ 		sb_init(&b, buf, sizeof buf);
+-		sb_freq(&b, v->ch.rx_hz);
++		sb_freq(&b, radio_rx_frequency(v));
+ 		sb_str(&b, " MHz");
+ 		const font_t *freq = gfx_text_width(L->large, buf) <= w ? L->large : L->medium;
+-		int next = factory_frequency(v->ch.rx_hz, y, L->hint_y - 5 * L->small->h, ui_col.rx);
++		int next = factory_frequency(radio_rx_frequency(v), y, L->hint_y - 5 * L->small->h, ui_col.rx);
+ 		y = next != y ? next : call_line(freq, y, buf, ui_col.rx) + 2;
+ 	}
+ 	// Receiving: retain the whole database record, wrapping by pixel width instead of cutting it to one line.
+@@ -4071,7 +4044,7 @@ static void draw_home_large(const radio_view_t *v, const ui_state_t *s)
+ 	sb_init(&b, buf, sizeof buf);
+ 	bool tx = v->state == RS_TX && v->vfo;
+ 	if (v->vfo)
+-		sb_freq(&b, tx ? radio_tx_frequency(v) : v->ch.rx_hz);
++		sb_freq(&b, tx ? radio_tx_frequency(v) : radio_rx_frequency(v));
+ 	else
+ 		sb_str(&b, v->ch.name);
+ 	const font_t *f = large_font(buf, room, form, sizeof form);
+@@ -4177,7 +4150,7 @@ static bool portrait_calls(void)
+ 
+ static int digital_freq(const radio_view_t *v, int y, bool tx)
+ {
+-	int next = factory_frequency(tx ? radio_tx_frequency(v) : v->ch.rx_hz, y,
++	int next = factory_frequency(tx ? radio_tx_frequency(v) : radio_rx_frequency(v), y,
+ 	                             ui_layout.hint_y - 5 * ui_layout.small->h,
+ 	                             tx ? ui_col.tx : ui_col.fg);
+ 	if (next != y)
+@@ -4185,7 +4158,7 @@ static int digital_freq(const radio_view_t *v, int y, bool tx)
+ 	char buf[32];
+ 	sbuf_t b;
+ 	sb_init(&b, buf, sizeof buf);
+-	sb_freq(&b, tx ? radio_tx_frequency(v) : v->ch.rx_hz);
++	sb_freq(&b, tx ? radio_tx_frequency(v) : radio_rx_frequency(v));
+ 	sb_str(&b, " MHz");
+ 	const font_t *f = gfx_text_width(ui_layout.large, buf) <= gfx_width() ? ui_layout.large : ui_layout.medium;
+ 	return call_line(f, y, buf, tx ? ui_col.tx : ui_col.fg) + 3;
+@@ -4790,7 +4763,7 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+         factory_scroll(md, 0, y, w, buf, ui_col.fg, s->now_ms, 8, factory_centered());
+         y += md->h + 2;
+     }
+-    uint32_t hz = tx ? radio_tx_frequency(v) : v->ch.rx_hz;
++    uint32_t hz = tx ? radio_tx_frequency(v) : radio_rx_frequency(v);
+     int next = s->entry ? y : factory_frequency(hz, y, L->hint_y - 6 * sm->h, tx ? ui_col.tx : receiving ? ui_col.rx : ui_col.fg);
+     if (next == y) {
+         if (s->entry) home_entry_text(s, buf, sizeof buf);
+@@ -6649,7 +6622,7 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ 		[QT_YSF_WX] = TRX(QUICK_LABEL_YSF_WX, "WX"),
+ 		[QT_YSF_DT] = TRX(QUICK_LABEL_YSF_DT, "DT"),
+ #if CONFIG_DSTAR
+-		[QT_DSTAR_RX] = TRX(QUICK_LABEL_DSTAR_RX, "RX"),
++		[QT_DSTAR_RX] = TRX(QUICK_LABEL_DSTAR_LINK, "Link"),
+ #endif
+ 	};
+ 	uint8_t kind = ui_quick_kind(tile, v);
+@@ -6765,7 +6738,7 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ 		if (editing && s->entry_len > 0) {
+ 			sb_str(&b, "TX");	// the typed frequency is too wide for a tile: the hint row has it whole
+ 		} else {
+-			sb_split(&b, v->ch.rx_hz, v->ch.tx_hz);
++			sb_split(&b, radio_rx_frequency(v), radio_tx_frequency(v));
+ 		}
+ 		return v->vfo && (CONFIG_VFO_FM || CONFIG_VFO_DMR);
+ 	case QT_MONITOR:
+@@ -6878,7 +6851,7 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ #endif
+ 	case QT_DSTAR_RX:
+ #if CONFIG_DSTAR
+-		sb_str(&b, TR(DSTAR_RX_TITLE, "D-STAR RX"));
++		sb_str(&b, "D-STAR Link");
+ 		return true;
+ #else
+ 		return false;
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index bcf8cfb..75b71bc 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -58,7 +58,6 @@ typedef struct {
+ 
+ // A loaded privacy key for the visible channel, or the protection of an active voice transmission.
+ bool ui_voice_lock_for_tx(const radio_view_t *v);
+-bool ui_voice_clear_for_tx(const radio_view_t *v);
+ bool ui_channel_wants_star(void);
+ int ui_quick_key_tile(void);	// the VFO's key tile in Quick settings, -1 if this mode has none
+ void ui_quick_open_key(void);	// Quick settings with that tile open	// channel editor: * types the edited row's key
+@@ -81,7 +80,6 @@ typedef struct {
+ 	bool rx;		// a call or signal coming in on it now (on two receivers, both can)
+ 	bool heard;		// its audio is playing (with two calls at once, one of them)
+ 	bool tx_voice_lock;	// last tuned view showed a usable transmit privacy key
+-	bool tx_voice_clear;	// last tuned view showed a DMR channel with privacy off
+ 	bool rx_voice_lock;	// current call supplied protected voice to the codec
+ 	bool rx_privacy_blocked;	// protected voice of the current call is withheld
+ 	bool busy;		// one receiver: a look in the wait after a call on the other pane found a signal here (not
+@@ -118,6 +116,12 @@ enum { UI_GPS_OFF, UI_GPS_SEARCHING, UI_GPS_FIX, UI_GPS_NO_SATS, UI_GPS_FIX_3D }
+ // What the screens show besides the radio view; owned by the UI (ui_app.c)
+ typedef struct {
+ 	uint32_t now_ms;
++#if CONFIG_RTC
++	bool clock_home;
++	bool rtc_verified;
++	uint32_t rtc_seconds;
++	int16_t clock_minute; // -1 until the RTC is set
++#endif
+ 	uint8_t battery_pct;
+ 	bool no_battery;		// the radio has no battery: no icon, percentage or battery pages (board_has_battery)
+ 	bool dmr_off;			// the DMR channel's modem has been off a while (ui_app.c), not just a moment
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index b046ba8..4fdc31d 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -167,6 +167,19 @@ int32_t ui_svc_setting_get(uint8_t id)
+ {
+ 	radio_settings_t rs;
+ 	settings_t st;
++#if CONFIG_YSF && CONFIG_VFO
++	if (id == UI_SET_YSF_LOW_DEV) {
++		radio_get_view(&ui_svc_view);
++		if (!ui_svc_view.vfo || ui_svc_view.ch.mode != RADIO_MODE_YSF || ui_svc_view.hotspot)
++			return 0;
++		uint8_t variant = (ui_svc_view.ch.vfo_digital & VFO_DIG_YSF_MASK) >> 2;
++		if (variant != VFO_VARIANT_DEFAULT)
++			return variant == VFO_VARIANT_SECOND;
++		radio_ysf_settings_t ysf;
++		radio_ysf_settings(&ysf);
++		return ysf.narrow;
++	}
++#endif
+ #if CONFIG_DSTAR && CONFIG_APRS && CONFIG_POSITION
+ 	if (id == UI_SET_DSTAR_DPRS) {
+ 		settings_read(&st);
+@@ -533,6 +551,17 @@ int32_t ui_svc_setting_get(uint8_t id)
+ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ {
+ 	settings_t *st;
++#if CONFIG_YSF && CONFIG_VFO
++	if (id == UI_SET_YSF_LOW_DEV) {
++		radio_get_view(&ui_svc_view);
++		if (!ui_svc_view.vfo || ui_svc_view.ch.mode != RADIO_MODE_YSF || ui_svc_view.hotspot ||
++		    !radio_ysf_fit(value != 0))
++			return false;
++		radio_ysf_settings_t ysf = { .narrow = value != 0 };
++		radio_req_ysf_quick(&ysf, RADIO_YSF_QUICK_NARROW);
++		return true;
++	}
++#endif
+ #if CONFIG_KEY_ASSIGN
+ 	if (id >= UI_SET_KEY_FIRST && id <= UI_SET_KEY_LAST) {
+ 		return key_set(id, value);
+@@ -806,6 +835,15 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		settings_end(hal_millis());
+ 		radio_req_volume((uint8_t)clamp16(value, 0, RADIO_VOLUME_MAX));	// in force now, not at the next reload
+ 		return true;
++#if CONFIG_RTC
++	case UI_SET_UTC_OFFSET:
++		if (value < -720 || value > 840 || value % 15)
++			return false;
++		st = settings_begin();
++		st->utc_quarters = value / 15;
++		settings_end(hal_millis());
++		return true;
++#endif
+ 	case UI_SET_BRIGHTNESS:
+ 		st = settings_begin();
+ 		st->brightness = (uint8_t)(value < 10 ? 10 : value > 100 ? 100 : value);
+diff --git a/core/ysf/ysf_engine.c b/core/ysf/ysf_engine.c
+index 6e8e4ec..6e116a2 100644
+--- a/core/ysf/ysf_engine.c
++++ b/core/ysf/ysf_engine.c
+@@ -332,7 +332,16 @@ static void on_lost(void *ctx)
+ 		end_call(e);
+ }
+ 
+-static const ysf_rx_sink_t sink = { on_frame, on_lost };
++static void on_data_diag(const ysf_fich *f, bool dch1, bool dch2, void *ctx)
++{
++	ysf_engine_t *e = ctx;
++	if (e->hooks.rx_data_diag && (!f || wanted(e, f) || f->sc == e->cfg.tx_dgid))
++		e->hooks.rx_data_diag(f, dch1, dch2, e->ctx);
++}
++
++static const ysf_rx_sink_t sink = {
++	.frame = on_frame, .lost = on_lost, .data_diag = on_data_diag,
++};
+ 
+ // ── Transmit ──
+ // The sequence builder's voice callback: the staged 9-byte AMBE frames
+diff --git a/core/ysf/ysf_engine.h b/core/ysf/ysf_engine.h
+index 25e1cb9..62f7e21 100644
+--- a/core/ysf/ysf_engine.h
++++ b/core/ysf/ysf_engine.h
+@@ -75,6 +75,7 @@ typedef struct {
+ 	void (*rx_voice)(const uint8_t vch[9], void *ctx);
+ 	void (*rx_end)(void *ctx);
+ 	void (*rx_fr)(const ysf_rx_frame_t *f, void *ctx); // Data FR on RX or TX DG-ID, NULL on loss or mismatch
++	void (*rx_data_diag)(const ysf_fich *f, bool dch1, bool dch2, void *ctx);
+ 	void (*rx_data)(void *ctx, unsigned index, const uint8_t *data, unsigned len);
+ 	// Transmit, from the provider's task: the next 9-byte AMBE frame, false
+ 	// when none is ready. NULL: every block is `silence`
+diff --git a/core/ysf/ysf_rx.c b/core/ysf/ysf_rx.c
+index c5eb3d6..99da408 100644
+--- a/core/ysf/ysf_rx.c
++++ b/core/ysf/ysf_rx.c
+@@ -25,6 +25,8 @@ static void rx_frame(const air_frame_t *f, void *ctx)
+ 	bool tracked = (f->flags & AIR_FRAME_NO_SYNC) != 0;
+ 	if (f->nsyms != YSF_FRAME_DIBITS || !ysf_frame_rx_fich(frame, f->soft, tracked, &out.fich)) {
+ 		r->fich_fail++;
++		if (r->sink.data_diag)
++			r->sink.data_diag(NULL, false, false, r->ctx);
+ 		return;
+ 	}
+ 	bool boundary = out.fich.fi == YSF_FI_HEADER || out.fich.fi == YSF_FI_TERMINATOR;
+@@ -34,6 +36,8 @@ static void rx_frame(const air_frame_t *f, void *ctx)
+ 		bool first = ysf_frame_rx_half(frame, f->soft, 0, out.dch);
+ 		out.dch2_valid = ysf_frame_rx_half(frame, f->soft, 1, out.dch2);
+ 		out.dch_len = first ? 20 : 0;
++		if (out.fich.dt == YSF_DT_DATA_FR && r->sink.data_diag)
++			r->sink.data_diag(&out.fich, first, out.dch2_valid, r->ctx);
+ 		if (!first || !out.dch2_valid) {
+ 			r->dch_fail++;
+ 			if (!boundary && !(out.fich.fn == 1 && out.dch2_valid))
+diff --git a/core/ysf/ysf_rx.h b/core/ysf/ysf_rx.h
+index 06673b2..d5c326e 100644
+--- a/core/ysf/ysf_rx.h
++++ b/core/ysf/ysf_rx.h
+@@ -43,6 +43,7 @@ typedef struct {
+ typedef struct {
+ 	void (*frame)(const ysf_rx_frame_t *f, void *ctx);
+ 	void (*lost)(void *ctx);
++	void (*data_diag)(const ysf_fich *f, bool dch1, bool dch2, void *ctx);
+ } ysf_rx_sink_t;
+ 
+ typedef struct {
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+index df001aa..fcb4366 100644
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -139,7 +139,7 @@ void ysf_wx_get_room(const ysf_wx_rx_t *rx, unsigned index, ysf_wx_room_t *out)
+ 
+ static bool read_directory(const uint8_t *data, unsigned end, ysf_wx_reply_t *reply)
+ {
+-	if (end < LIST_HEAD || (end - LIST_HEAD) % LIST_RECORD ||
++	if (end < LIST_HEAD ||
+ 	    !read_id(data + 7, &reply->node_id))
+ 		return false;
+ 	read_text(reply->node, data + 12, YSF_CALLSIGN_LEN);
+@@ -147,14 +147,20 @@ static bool read_directory(const uint8_t *data, unsigned end, ysf_wx_reply_t *re
+ 	if (data[5] == '0' && data[6] == '1')
+ 		return true;	// no search results
+ 	reply->room_total = (uint16_t)decimal3(data + 25);
+-	for (unsigned i = LIST_HEAD; i < end; i += LIST_RECORD) {
++	// Legacy nodes can leave padding after their last complete record.
++	unsigned i = LIST_HEAD;
++	for (; end - i >= LIST_RECORD; i += LIST_RECORD) {
+ 		uint32_t id;
+ 		if (data[i + 1] == ' ' || !data[i + 1])
+-			break;
++			return true;
+ 		if (reply->rooms == YSF_WX_PAGE || !read_id(data + i + 1, &id))
+ 			return false;
+ 		reply->rooms++;
+ 	}
++	for (; i < end; i++) {
++		if (data[i] && data[i] != ' ')
++			return false;
++	}
+ 	return true;
+ }
+ 
+@@ -183,8 +189,13 @@ static bool read_reply(const uint8_t *data, unsigned len, ysf_wx_reply_t *reply)
+ 	if (end < 4)
+ 		return false;
+ 	memset(reply, 0, sizeof(*reply));
+-	if (list)
+-		return read_directory(data, end, reply);
++	if (list) {
++		reply->end = (uint16_t)end;
++		reply->command = end > 5 && data[5] == '0' ? YSF_WX_SEARCH : YSF_WX_LIST;
++		if (!read_directory(data, end, reply))
++			reply->reject = YSF_WX_REJECT_LAYOUT;
++		return true;
++	}
+ 	reply->command = dx ? YSF_WX_DX : YSF_WX_LINK;
+ 	unsigned skip = ysf_wx_state_offset(data[2]) - 35u;
+ 	reply->end = (uint16_t)end;
+@@ -202,7 +213,7 @@ static bool read_reply(const uint8_t *data, unsigned len, ysf_wx_reply_t *reply)
+ 		reply->reject = YSF_WX_REJECT_STATE;
+ 	else if (!read_id(data + 5, &reply->node_id))
+ 		reply->reject = YSF_WX_REJECT_NODE_ID;
+-	else if (dx && !valid_node_call(data + 10))
++	else if ((dx || (yaesu && !wide && end == 89)) && !valid_node_call(data + 10))
+ 		reply->reject = YSF_WX_REJECT_CALL;
+ 	if (reply->reject)
+ 		return true;
+diff --git a/core/ysf/ysf_wiresx.h b/core/ysf/ysf_wiresx.h
+index a440f0b..b6d853a 100644
+--- a/core/ysf/ysf_wiresx.h
++++ b/core/ysf/ysf_wiresx.h
+@@ -24,7 +24,7 @@ typedef enum {
+ typedef enum {
+ 	YSF_WX_REJECT_NONE, YSF_WX_REJECT_LAYOUT, YSF_WX_REJECT_STATE,
+ 	YSF_WX_REJECT_NODE_ID, YSF_WX_REJECT_CALL, YSF_WX_REJECT_ROOM,
+-	YSF_WX_REJECT_OTHER_ROOM, YSF_WX_REJECT_STILL_LINKED
++	YSF_WX_REJECT_OTHER_ROOM, YSF_WX_REJECT_STILL_LINKED, YSF_WX_REJECT_DIRECTORY_TYPE
+ } ysf_wx_reject_t;
+ 
+ typedef struct {
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 316ef1c..c022f37 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -46,7 +46,7 @@ class's small font (24 characters a line) and takes the 160 px class's channel a
+ (name, then "TG 91 11s ago") where it has the rows for them, else one line where the name gives way first; a single
+ line ("No calls heard yet") is centered in the region. P25 and NXDN show the same from Recent: the last call on that
+ mode, the caller over its talk group (or unit) and age, else "No calls heard yet". While a scan runs, the strip and the
+-chips say SCAN, not DMon: a scan hears everything on a digital channel. While a hardware option is pending (`board_hwopt_pending`: one
++chips say SCAN. Digital Monitor does not add a status bar label. The idle voice privacy icon is a padlock for protected transmit voice. While a hardware option is pending (`board_hwopt_pending`: one
+ the board asks for, or one waiting for a restart) the idle region says so first, in the warning color ("Set: Board
+ revision", or "Restart to apply"), with "Transmit waits for it" under it where there is a second line, and the hint
+ row gives the place to set it ("Settings>Advanced>Hardware") or "Turn the radio off and on". PTT then shows the same
+diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
+index 618a66b..1ef2c94 100644
+--- a/drivers/rf/fd6818/fd6818.c
++++ b/drivers/rf/fd6818/fd6818.c
+@@ -474,6 +474,96 @@ fd6818_tone_t fd6818_scan_dcs(fd6818_t *dev, const uint16_t *codes, unsigned cou
+ 	return type;
+ }
+ 
++static void freq_copy_snapshot(fd6818_t *dev, fd6818_freq_copy_snap_t *snap)
++{
++	if (snap->active)
++		return;
++	snap->r32 = fd6818_read(dev, FD6818_REG_FREQ_SCAN_CTRL);
++	snap->r51 = fd6818_read(dev, FD6818_REG_SUBAUDIO);
++	snap->active = true;
++	snap->tone_active = false;
++}
++
++bool fd6818_freq_copy_begin(fd6818_t *dev, fd6818_freq_copy_snap_t *snap)
++{
++	if (!dev || !dev->bus || !snap)
++		return false;
++	freq_copy_snapshot(dev, snap);
++	if (snap->tone_active) {
++		bool was_rx = dev->state == FD6818_STATE_RX;
++		if (was_rx)
++			fd6818_set_state(dev, FD6818_STATE_IDLE);
++		fd6818_write(dev, FD6818_REG_SUBAUDIO, snap->r51);
++		if (was_rx)
++			fd6818_set_state(dev, FD6818_STATE_RX);
++		snap->tone_active = false;
++	}
++	fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, (uint16_t)(snap->r32 | FD6818_FREQ_SCAN_EN));
++	return true;
++}
++
++uint32_t fd6818_freq_copy_poll_hz(fd6818_t *dev)
++{
++	if (!dev || !dev->bus)
++		return 0;
++	uint16_t hi1 = fd6818_read(dev, FD6818_REG_FREQ_SCAN_HI);
++	if (hi1 & FD6818_FREQ_SCAN_BUSY)
++		return 0;
++	uint16_t lo1 = fd6818_read(dev, FD6818_REG_FREQ_SCAN_LO);
++	uint16_t hi2 = fd6818_read(dev, FD6818_REG_FREQ_SCAN_HI);
++	if ((hi2 & FD6818_FREQ_SCAN_BUSY) || ((hi2 ^ hi1) & FD6818_FREQ_SCAN_HI_MASK) != 0u)
++		return 0;
++	uint16_t lo2 = fd6818_read(dev, FD6818_REG_FREQ_SCAN_LO);
++	if (lo2 != lo1)
++		return 0;
++	uint32_t f10 = ((uint32_t)(hi1 & FD6818_FREQ_SCAN_HI_MASK) << 16) | lo1;
++	return f10 * 10u;
++}
++
++bool fd6818_freq_copy_tone_begin(fd6818_t *dev, fd6818_freq_copy_snap_t *snap)
++{
++	if (!dev || !dev->bus || !snap)
++		return false;
++	freq_copy_snapshot(dev, snap);
++	fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, (uint16_t)(snap->r32 & ~FD6818_FREQ_SCAN_EN));
++	fd6818_set_state(dev, FD6818_STATE_IDLE);
++	// Reset stale 0x68/0x69 latches, arm 134.4 Hz DCS bit rate, and enable broadband CTCSS+DCS scan.
++	fd6818_write(dev, FD6818_REG_SUBAUDIO, 0x0000u);
++	fd6818_write(dev, FD6818_REG_CTCSS_FREQ, DCS_RATE_WORD);
++	fd6818_write(dev, FD6818_REG_CTCSS_FREQ, CTCSS_WORD_ALT | DCS_RATE_WORD);
++	fd6818_write(dev, FD6818_REG_SUBAUDIO, FD6818_SUBAUDIO_SCAN);
++	fd6818_set_state(dev, FD6818_STATE_RX);
++	snap->tone_active = true;
++	return true;
++}
++
++void fd6818_freq_copy_end(fd6818_t *dev, fd6818_freq_copy_snap_t *snap)
++{
++	if (!dev || !dev->bus)
++		return;
++	if (snap && snap->active) {
++		fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, (uint16_t)(snap->r32 & ~FD6818_FREQ_SCAN_EN));
++		if (snap->tone_active) {
++			bool was_rx = dev->state == FD6818_STATE_RX;
++			if (was_rx)
++				fd6818_set_state(dev, FD6818_STATE_IDLE);
++			if (snap->r51 == 0x0000u) {
++				fd6818_write(dev, FD6818_REG_CTCSS_FREQ, 0x0470u);
++				fd6818_write(dev, FD6818_REG_CTCSS_FREQ, CTCSS_WORD_ALT | 0x01CEu);
++			}
++			fd6818_write(dev, FD6818_REG_SUBAUDIO, snap->r51);
++			if (was_rx)
++				fd6818_set_state(dev, FD6818_STATE_RX);
++		}
++		snap->active = false;
++		snap->tone_active = false;
++		return;
++	}
++	uint16_t control = fd6818_read(dev, FD6818_REG_FREQ_SCAN_CTRL);
++	if (control & FD6818_FREQ_SCAN_EN)
++		fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, (uint16_t)(control & ~FD6818_FREQ_SCAN_EN));
++}
++
+ #if CONFIG_AM_RX
+ static bool last_in(const regval_t *t, uint16_t n, uint8_t reg, uint16_t *val)
+ {
+diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
+index 4cfd076..4d46e1b 100644
+--- a/drivers/rf/fd6818/fd6818.h
++++ b/drivers/rf/fd6818/fd6818.h
+@@ -106,6 +106,14 @@ typedef struct {
+ #define FD6818_REG_SQ_NOISE	0x4F	// squelch noise thresholds: noise_sq_th_out 14:8, noise_sq_th_in 6:0 (guide, squelch)
+ #define FD6818_REG_TX_AUDIO	0x50	// TX audio: b15 mute, b9:0 the limit (fd6818_tx_audio)
+ #define FD6818_REG_SUBAUDIO	0x51
++#define FD6818_REG_FREQ_SCAN_HI	0x0D	// b15 busy, b10:0 captured frequency high bits (10 Hz units)
++#define FD6818_REG_FREQ_SCAN_LO	0x0E	// captured frequency low 16 bits (10 Hz units)
++#define FD6818_REG_FREQ_SCAN_CTRL 0x32	// b0 frequency scan enable; upper bits hold board interval config
++#define FD6818_REG_CTCSS_SCAN	0x68	// b15 busy, b12:0 captured CTCSS word
++#define FD6818_FREQ_SCAN_EN		0x0001u
++#define FD6818_FREQ_SCAN_BUSY		0x8000u
++#define FD6818_FREQ_SCAN_HI_MASK	0x07FFu
++#define FD6818_SUBAUDIO_SCAN		0x8300u	// b15 sub-audio block on + b9:8 broadband CTCSS/DCS scan (RX-only)
+ #define FD6818_REG_CSS_THRESH	0x52
+ #define FD6818_REG_SUBAUDIO_STATUS	0x60	// b11:10 inverted/normal DCS, b1 CTCSS1
+ #define FD6818_REG_NOISE	0x65
+@@ -223,6 +231,20 @@ bool fd6818_rx_tone_ok(fd6818_t *dev, fd6818_tone_t type);
+ 
+ // Read the broadband DCS scan result. Check full Golay words against the caller's allowed codes.
+ fd6818_tone_t fd6818_scan_dcs(fd6818_t *dev, const uint16_t *codes, unsigned count, uint16_t *value);
++
++// Snapshot of the proven FD6818 registers touched during hardware-assisted Frequency Copy.
++typedef struct {
++	uint16_t r32;
++	uint16_t r51;
++	bool active;
++	bool tone_active;
++} fd6818_freq_copy_snap_t;
++
++// Non-blocking hardware frequency search + broadband sub-audio scan with guaranteed snapshot/restore.
++bool fd6818_freq_copy_begin(fd6818_t *dev, fd6818_freq_copy_snap_t *snap);
++uint32_t fd6818_freq_copy_poll_hz(fd6818_t *dev);
++bool fd6818_freq_copy_tone_begin(fd6818_t *dev, fd6818_freq_copy_snap_t *snap);
++void fd6818_freq_copy_end(fd6818_t *dev, fd6818_freq_copy_snap_t *snap);
+ #if CONFIG_AM_RX
+ // The air band AM set-up (true) or back to FM (false), the radio's own sequence (hardware-dm32.md 8.7). On: 0x47 to
+ // the AM output, the variant's AM 0x48 if it has one, 0x13 to full gain, 0x4A to its AM word and the gain loop reset.
+diff --git a/hal/board.h b/hal/board.h
+index a01244f..abade83 100644
+--- a/hal/board.h
++++ b/hal/board.h
+@@ -163,6 +163,9 @@ typedef struct {
+ 	const hal_hwopt_t *hwopts;
+ 	uint8_t hwopt_count;
+ #endif
++	// RTC calendar uses days since 1970 and seconds since midnight, in UTC.
++	bool (*rtc_read)(uint16_t *day, uint32_t *seconds);
++	bool (*rtc_set)(uint16_t day, uint32_t seconds);
+ } board_t;
+ 
+ extern const board_t board;
+diff --git a/platform/hrc7000/platform.h b/platform/hrc7000/platform.h
+index 6ef1b6f..7953c50 100644
+--- a/platform/hrc7000/platform.h
++++ b/platform/hrc7000/platform.h
+@@ -13,6 +13,9 @@
+ #include "hal_input.h"
+ #include "hal_gps.h"
+ 
++bool hrc_rtc_read(uint16_t *day, uint32_t *seconds);
++bool hrc_rtc_set(uint16_t day, uint32_t seconds);
++
+ #define REG32(a)		(*(volatile uint32_t *)(uintptr_t)(a))
+ 
+ // --- Clocks: HRC_CPU_HZ and the APB clocks (clock_hz.h, which FreeRTOSConfig.h reads too) ---
+diff --git a/platform/hrc7000/rtc.c b/platform/hrc7000/rtc.c
+new file mode 100644
+index 0000000..aadc94d
+--- /dev/null
++++ b/platform/hrc7000/rtc.c
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++#include "config.h"
++#if CONFIG_RTC
++#include "platform.h"
++#include "hal_time.h"
++
++#define I2C2(r) REG32(0x14080000u + (r))
++
++static bool wait_bits(unsigned reg, unsigned mask, unsigned value)
++{
++	uint32_t start = hrc_micros();
++	while ((I2C2(reg) & mask) != value)
++		if (hrc_micros() - start >= 1000u)
++			return false;
++	return true;
++}
++
++static bool transfer(uint8_t reg, uint8_t *data, bool read)
++{
++	I2C2(0x6c) = 0;
++	if (!wait_bits(0x9c, 1, 0))
++		return false;
++	I2C2(0x00) = 0x65;
++	I2C2(0x30) = 0x40;
++	I2C2(0x1c) = 0x61;
++	I2C2(0x20) = 0x68;
++	I2C2(0x38) = I2C2(0x3c) = 6;
++	(void)I2C2(0x40);
++	I2C2(0x04) = 0x70;
++	I2C2(0x6c) = 1;
++	I2C2(0x10) = reg;
++	I2C2(0x10) = read ? 0x100u : *data;
++	I2C2(0xa0) = 1;
++	bool ok = read ? wait_bits(0x70, 8, 8) : wait_bits(0x70, 5, 4);
++	if (ok && read)
++		*data = I2C2(0x10);
++	ok = ok && !(I2C2(0x34) & (1u << 6)); // TX_ABRT includes address NACK
++	I2C2(0xa0) = 0;
++	I2C2(0x6c) = 0;
++	return wait_bits(0x9c, 1, 0) && ok;
++}
++
++bool hrc_rtc_read(uint16_t *day, uint32_t *seconds)
++{
++	uint8_t valid, t[5], last;
++	if (!transfer(0x12, &valid, true) || !(valid & 1))
++		return false;
++	for (unsigned i = 0; i < 5; i++)
++		if (!transfer(i, &t[i], true))
++			return false;
++	if (!transfer(0, &last, true) || last != t[0] || last >= 60 || t[1] >= 60 || t[2] >= 24)
++		return false;
++	*seconds = last + 60u * t[1] + 3600u * t[2];
++	*day = t[3] | ((uint16_t)t[4] << 8);
++	return true;
++}
++
++bool hrc_rtc_set(uint16_t day, uint32_t seconds)
++{
++	static bool reset_pending;
++	static uint32_t reset_ms;
++	uint8_t valid = 0, load = 7;
++	uint8_t t[] = {seconds % 60, seconds / 60 % 60, seconds / 3600, day, day >> 8};
++	if (seconds >= 86400 || !transfer(0x12, &valid, true))
++		return false;
++	if (!(valid & 1)) {
++		uint8_t reset = reset_pending ? 1 : 0;
++		if (reset_pending && hal_millis() - reset_ms < 25u)
++			return false;
++		if (!transfer(0x17, &reset, false))
++			return false;
++		if (!reset_pending) {
++			reset_ms = hal_millis();
++			reset_pending = true;
++			return false;
++		}
++		reset_pending = false;
++	}
++	valid = 0;
++	if (!transfer(0x12, &valid, false))
++		return false;
++	for (unsigned i = 0; i < 5; i++)
++		if (!transfer(0x0c+i, &t[i], false))
++			return false;
++	valid = 1;
++	return transfer(0x11, &load, false) && transfer(0x12, &valid, false);
++}
++#endif
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 74cb8a3..b7f61b3 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -280,6 +280,10 @@ sfrTest: $(SFRSRC) $(CORE)/dmr/sfr.h
+ 	$(CC) $(CFLAGS) -DHAS_SFR -o $@ $(SFRSRC)
+ 
+ # APRS protocol layers (AX.25, HDLC, AFSK, KISS, formats, NMEA and its satellites, beacon triggers, iGate rules)
++TESTS   += rtcCalendarTest
++rtcCalendarTest: rtcCalendarTest.c $(CORE)/rtc_calendar.h $(CORE)/position/position.c $(CORE)/position/nmea.c
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -DCONFIG_RTC=1 -DCONFIG_GPS=1 -DCONFIG_GPS_SKY=0 -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^)
++
+ TESTS   += aprsTest
+ NMEALIB := $(CORE)/position/nmea.c $(CORE)/position/nmea_sky.c
+ POSLIB  := $(CORE)/position/position.c $(NMEALIB)
+@@ -295,6 +299,7 @@ mdc1200Test: mdc1200Test.c $(CORE)/mdc/mdc1200.c $(CORE)/mdc/mdc1200.h $(APRSLIB
+ 	$(CC) $(CFLAGS) -o $@ mdc1200Test.c $(CORE)/mdc/mdc1200.c $(APRSLIB) -lm
+ 
+ run: $(TESTS)
++	./rtcCalendarTest
+ 	./dmrFecTest
+ 	./dmrDataTest > dmrDataTest.out; status=$$?; grep -E "^(FAIL|# (PASSED|FAILED))" dmrDataTest.out; exit $$status
+ 	./dmrDataServiceTest
+@@ -373,7 +378,7 @@ RFEAT   := $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c $(C
+            $(CORE)/radio/vibe.c $(CORE)/radio/mic_gain.c $(CORE)/radio/ref_trim.c $(CORE)/radio/pa_keyup.c $(CORE)/codeplug/codeplug_talk.c $(CORE)/codeplug/zone_shift.c \
+            $(CORE)/codeplug/zone_settle.c \
+            $(CORE)/radio/radio_sfr.c $(CORE)/radio/radio_cwid.c $(CORE)/radio/tx_limit.c $(T3RADIO)
+-RCORE   := radioCoreTest.c $(CORE)/radio/radio_sm.c $(CORE)/codeplug/codeplug_keys.c $(CORE)/radio/tones.c $(RFEAT) $(CORE)/dmr/call/dmr_call.c $(CORE)/dmr/fec/dmrCach.c \
++RCORE   := radioCoreTest.c $(CORE)/radio/radio_sm.c $(CORE)/radio/freq_copy.c $(CORE)/codeplug/codeplug_keys.c $(CORE)/radio/tones.c $(RFEAT) $(CORE)/dmr/call/dmr_call.c $(CORE)/dmr/fec/dmrCach.c \
+            $(CORE)/dmr/call/dmr_lc.c $(CORE)/dmr/fec/dmrFec.c $(CORE)/dmr/ambe/ambeVoice.c $(CORE)/dmr/ambe/ambeFec.c \
+            $(CORE)/dmr/dmrPrivacy.c $(CORE)/dmr/dmrAes.c sim/dmr_sim_modem.c $(CORE)/dmr/dmrData.c $(CORE)/dmr/dmrDataService.c \
+            $(CORE)/dmr/dmrLrrp.c $(CORE)/dmr/dmr_emergency.c $(CORE)/radio/morse.c $(CORE)/dmr/zoneShare.c $(CORE)/dmr/zoneShareSvc.c $(CORE)/dmr/dmrAirQueue.c \
+@@ -542,7 +547,7 @@ radioCoreTestAprsDmr: $(RCAPRSD) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE
+ 
+ # The everyday features (scan, beeps, battery, TOT warning, BCL, roger beep, 1750 Hz burst, VOX, battery saving)
+ TESTS   += radioFeaturesTest
+-RFTEST  := radioFeaturesTest.c $(CORE)/radio/radio_sm.c $(CORE)/codeplug/codeplug_keys.c $(CORE)/radio/tones.c $(RFEAT) $(CORE)/dmr/call/dmr_call.c $(CORE)/dmr/fec/dmrCach.c \
++RFTEST  := radioFeaturesTest.c $(CORE)/radio/radio_sm.c $(CORE)/radio/freq_copy.c $(CORE)/codeplug/codeplug_keys.c $(CORE)/radio/tones.c $(RFEAT) $(CORE)/dmr/call/dmr_call.c $(CORE)/dmr/fec/dmrCach.c \
+            $(CORE)/dmr/call/dmr_lc.c $(CORE)/dmr/fec/dmrFec.c $(CORE)/dmr/ambe/ambeVoice.c $(CORE)/dmr/ambe/ambeFec.c \
+            $(CORE)/dmr/dmrPrivacy.c $(CORE)/dmr/dmrAes.c sim/dmr_sim_modem.c $(CORE)/dmr/dmrData.c $(CORE)/dmr/dmrDataService.c \
+            $(CORE)/dmr/dmrLrrp.c $(CORE)/dmr/dmr_emergency.c $(CORE)/radio/morse.c $(CORE)/dmr/zoneShare.c $(CORE)/dmr/zoneShareSvc.c $(CORE)/dmr/dmrAirQueue.c \
+@@ -589,7 +594,7 @@ roamTest: $(ROAMT) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h
+ TESTS   += aprsRadioTest
+ FMONLY  := -DCONFIG_DMR=0 -DCONFIG_DMR_PRIVACY=0 -DCONFIG_DMR_TALKER_ALIAS=0 -DCONFIG_DMR_SMS=0 -DCONFIG_DMR_ARS=0 \
+            -DCONFIG_DMR_LRRP=0 -DCONFIG_DMR_SIGNALING=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=0 -DCONFIG_HOTSPOT=0
+-APRSRT  := aprsRadioTest.c $(CORE)/radio/radio_sm.c $(CORE)/codeplug/codeplug_keys.c $(CORE)/radio/tones.c $(CORE)/radio/tx_limit.c $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c \
++APRSRT  := aprsRadioTest.c $(CORE)/radio/radio_sm.c $(CORE)/radio/freq_copy.c $(CORE)/codeplug/codeplug_keys.c $(CORE)/radio/tones.c $(CORE)/radio/tx_limit.c $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c \
+            $(CORE)/radio/vibe.c $(CORE)/codeplug/codeplug_talk.c $(CORE)/codeplug/zone_shift.c $(CORE)/codeplug/zone_settle.c \
+            $(CORE)/radio/battery.c $(CORE)/radio/morse.c $(CORE)/settings/settings.c $(CORE)/storage/storage.c \
+            $(CORE)/radio/radio_am.c $(CORE)/radio/radio_bcast.c $(CORE)/radio/radio_rds.c $(CORE)/aprs/aprs.c $(CORE)/aprs/aprs_ax25.c $(CORE)/aprs/aprs_dmr.c $(CORE)/aprs/aprs_host.c $(APRSLIB) \
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index b297218..25962ff 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13663,8 +13663,15 @@ static void test_ysf_wiresx(void)
+ 	uint8_t old = wx.sequence;
+ 	CHECK(ui_svc_ysf_rooms(1, "ROOM", hz));
+ 	run(1600);
+-	wx_deliver_message(msg, len, 0x26, false);	// unrelated list, not search results
++	wx_deliver_message(msg, len, 0x26, true);	// corrupt directory reply
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	run(5800);	// receive window is still open after the old six-second deadline
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	wx_deliver_message(msg, len, 0x26, false);	// valid browse subtype during search
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_ROOMS && wx.rooms == 20 && wx.room_total == 45);
++	CHECK(ui_svc_ysf_rooms(1, "ROOM", hz));
++	run(1600);
+ 	len = wx_node_list(msg, 1, 2, 2, true);
+ 	wx_deliver_message(msg, len, 0x30, false);
+ 	radio_get_ysf_wx(&wx);
+@@ -13678,7 +13685,7 @@ static void test_ysf_wiresx(void)
+ 	CHECK(wx.state == RADIO_WX_ROOMS && !wx.rooms && !ui_svc_ysf_room(wx.sequence, 0, &entry));
+ 	CHECK(ui_svc_ysf_rooms(1, NULL, hz));
+ 	run(9500);
+-	CHECK(sm.view.ysf.wx_state == RADIO_WX_TIMEOUT && hw.tx_calls == before + 4 && !hw.keyed);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_TIMEOUT && hw.tx_calls == before + 5 && !hw.keyed);
+ 
+ 	// A gateway can answer room changes with DX status, or send nothing until asked for status.
+ 	int sent = hw.tx_calls;
+@@ -14936,7 +14943,7 @@ static void test_frequency_copy(void)
+ 	CHECK(copy_searching && scan_hw_rx_only);
+ 	copy_result_hz = captured;
+ 	hw.st.rssi_dbm = -62;
+-	run(300);
++	run(450); // 200 ms settle, then five counter samples
+ 	CHECK(hw.rx_hz == captured && sm.view.monitor_scan.state == MC_VERIFY && copy_tones_on && !copy_searching);
+ 	req(RREQ_PTT, 1);
+ 	req(RREQ_PTT, 0);
+@@ -14946,10 +14953,28 @@ static void test_frequency_copy(void)
+ 	CHECK(sm.view.monitor_scan.copied_tone.type == TONE_CTCSS && sm.view.monitor_scan.copied_tone.value == 885);
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_RESUME);
+ 	copy_result_tone = (subtone_t){0};
+-	run(1500);
++	run(2100);
+ 	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.copied_tone.type == TONE_NONE);
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
+ 	CHECK(!copy_searching && !copy_tones_on && !scan_hw_rx_only && hw.rx_hz == saved && !hw.audio);
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	CHECK(sm.view.monitor_scan.freq_copy && sm.view.monitor_scan.copy_uhf);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_BAND_TOGGLE);
++	CHECK(sm.view.monitor_scan.freq_copy && !sm.view.monitor_scan.copy_uhf &&
++	      hw.rx_hz == 145000000u && scan_hw_rx_only);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_BAND_TOGGLE);
++	CHECK(sm.view.monitor_scan.freq_copy && sm.view.monitor_scan.copy_uhf &&
++	      hw.rx_hz == 435000000u && scan_hw_rx_only);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_BAND_TOGGLE);
++	CHECK(hw.rx_hz == 145000000u && !sm.view.monitor_scan.copy_uhf);
++	CHECK(!freq_copy_in_any_band(240000000u));
++	copy_result_hz = 146525000u;
++	copy_result_tone = (subtone_t){ TONE_CTCSS, 885 };
++	run(650);
++	CHECK(sm.view.monitor_scan.state == MC_HELD);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_TO_VFO);
++	CHECK(!scan_hw_rx_only && sm.view.vfo && sm.view.ch.rx_hz == 146525000u &&
++	      sm.view.ch.rx_tone.type == TONE_CTCSS && sm.view.ch.rx_tone.value == 885);
+ }
+ 
+ static void test_auto_leaves_unsynchronized_dmr(void)
+diff --git a/tests/host/rtcCalendarTest.c b/tests/host/rtcCalendarTest.c
+new file mode 100644
+index 0000000..385c5b5
+--- /dev/null
++++ b/tests/host/rtcCalendarTest.c
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++#include <assert.h>
++#include <string.h>
++#include "position/position.h"
++#include "rtc_calendar.h"
++
++int main(void)
++{
++	uint16_t day;
++	uint32_t seconds;
++	assert(rtc_from_nmea(10100, 0, &day, &seconds) && day == 10957 && seconds == 0);
++	assert(rtc_from_nmea(290224, 235959, &day, &seconds) && day == 19782 && seconds == 86399);
++	assert(!rtc_from_nmea(290223, 0, &day, &seconds));
++	assert(!rtc_from_nmea(10126, 240000, &day, &seconds));
++	assert(rtc_local_minute(86399, 345) == 344);
++	assert(rtc_local_minute(0, -720) == 720);
++	assert(rtc_local_minute(36000, 840) == 0);
++	const char rmc[] = "$GPRMC,010203,A,3352.1300,S,15112.5600,W,0.0,,010125,,*3B";
++	uint32_t date, hms;
++	position_nmea(rmc, strlen(rmc), false, 1000);
++	assert(!position_gps_clock(&date, &hms, 1001));
++	position_nmea(rmc, strlen(rmc), true, 1010);
++	assert(position_gps_clock(&date, &hms, 1011));
++	assert(date == 10125 && hms == 10203);
++	assert(!position_gps_clock(&date, &hms, 2510));
++	const char gga[] = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47";
++	position_nmea(gga, strlen(gga), true, 3000);
++	assert(position_gps_clock(&date, &hms, 3010) && date == 0 && hms == 123519);
++	assert(rtc_time_of_day(hms, &seconds) && seconds == 45319);
++	position_gps_enable(false);
++	assert(!position_gps_clock(&date, &hms, 1020));
++	return 0;
++}

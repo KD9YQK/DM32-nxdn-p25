@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The RadioFoundry Authors
 // Deterministic baseband fixtures. No transmitter or hardware access.
 #include "data_rx.h"
+#include "acars_dm32_audio.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -34,11 +35,11 @@ static unsigned codeword(unsigned w)
 	return (data | r) + __builtin_parity(data | r);
 }
 
-static uint32_t filter;
+static uint32_t filter, fixed_rate;
 static void page(unsigned rate, int sign, unsigned offset, bool numeric, unsigned flip)
 {
 	start(DATA_POCSAG);
-	rx.d.page.ric_plus_one = filter;
+	rx.d.page.ric_plus_one = filter | (fixed_rate << 22);
 	for (unsigned i = 0; i < 576; ++i) bit(i);
 	msb(0x7cd215d8);
 	for (unsigned i = 0; i < 4; ++i) msb(0x7a89c197);
@@ -59,7 +60,7 @@ static void page(unsigned rate, int sign, unsigned offset, bool numeric, unsigne
 	msb(0x7a89c197);
 	for (unsigned k = offset; k / 8000 < size; k += rate)
 		sample(sign * (stream[k / 8000] ? 8000 : -8000) + 920);
-	if (flip == 7 || (filter && filter != 98763)) {
+	if ((fixed_rate && rate != (unsigned[]){0,512,1200,2400}[fixed_rate]) || flip == 7 || (filter && filter != 98763)) {
 		assert(!rx.last.sequence);
 		return;
 	}
@@ -110,6 +111,15 @@ static int acars(int offset, int phase, int corrupt, bool gap)
 	if (!rx.last.sequence) return 0;
 	assert(!strcmp(rx.last.s,".N1234A H1 TEST MESSAGE"));
 	return 1;
+}
+
+// What the radio's receiver and its audio filters make of a block
+static void acars_radio(const int16_t *audio)
+{
+	start(DATA_ACARS);
+	for (unsigned i = 0; i < 10 * 1024; ++i)
+		sample(audio[i % 1024]);
+	assert(rx.last.sequence >= 8 && !strcmp(rx.last.s, ".EC-TST Q0 "));
 }
 
 static void avlc_byte(unsigned char c, unsigned *ones)
@@ -226,6 +236,9 @@ int main(void)
 	page(1200,1,0,false,7);
 	for (unsigned j = 0; j < 3; ++j) {
 		filter = 98763;
+		for (fixed_rate = 1; fixed_rate <= 3; ++fixed_rate)
+			page(rates[j], 1, 0, false, 0);
+		fixed_rate = 0;
 		page(rates[j], 1, 0, false, 0);
 		filter = 98762;
 		page(rates[j], -1, 0, true, 0);
@@ -240,6 +253,9 @@ int main(void)
 	printf("ACARS %d / 120\n", hits);
 	acars(1,3,1,false);
 	acars(1,3,0,true);
+	acars_radio(dm32_audio);
+	acars_radio(dm32_audio_strong);
+	puts("ACARS from a DM-32UV OK");
 	for (int shaped = 0; shaped < 2; ++shaped) {
 		for (int j = 0; j < 21; ++j)
 			for (int sign = -1; sign <= 1; sign += 2)

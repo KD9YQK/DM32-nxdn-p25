@@ -42,7 +42,17 @@ void dstar_ambe_wire_encode(const uint8_t bits[DSTAR_AMBE_BITS], uint8_t frame[D
 	for (unsigned w = 0; w < 4; w++)
 		for (unsigned b = 0; b < raw_len[w]; b++)
 			words[w] = (words[w] << 1) | (bits[at++] & 1u);
-	words[1] = ambeGolay23Encode(words[1]) ^ ambeC1Mask(words[0]);
+	// The legacy 49-slot layout skips slot 24 when packing D-STAR's 48 speech bits.
+	// Its air position (66, LSB first) carries the whitened extension bit of C1.
+	// Emit both extended words. Keep the 23-bit RX path tolerant of older senders.
+	uint32_t c1 = ambeGolay24Encode((uint16_t)words[1]);
+	uint32_t x = words[0] << 4;
+	for (unsigned i = 0; i < 24; i++) {
+		x = (173u * x + 13849u) & 0xffffu;
+		c1 ^= (x >> 15) << (23u - i);
+	}
+	words[1] = c1 >> 1;
+	words[2] = (words[2] & 0x3ffu) | ((c1 & 1u) << 10);
 	words[0] = ambeGolay24Encode(words[0]);
 	for (unsigned w = 0; w < 4; w++) {
 		for (unsigned b = 0; b < wire_len[w]; b++) {

@@ -1,0 +1,18 @@
+{
+  "en": {
+    "editor.save.bin": "Save .bin (includes BP indices)",
+    "editor.privacy.hidden": "Protected / not read",
+    "editor.privacy.pair": "Save .bin with BP indices + protected .rfcps",
+    "editor.privacy.unlock": "Keys were not read. Unlock programming on the radio and read again for a full backup.",
+    "editor.privacy.mismatch": "The open .bin does not match this protected backup. Open the corresponding .bin first.",
+    "editor.privacy.missing": "Missing BP assignment or Enhanced Privacy key. Check the channel references."
+  },
+  "es": {
+    "editor.save.bin": "Guardar .bin (incluye índices BP)",
+    "editor.privacy.hidden": "Protegido / no leído",
+    "editor.privacy.pair": "Guardar .bin con índices BP y .rfcps protegido",
+    "editor.privacy.unlock": "No se leyeron las claves. Desbloquea la programación en el radio y vuelve a leer para crear un respaldo completo.",
+    "editor.privacy.mismatch": "El .bin abierto no corresponde a este respaldo protegido. Abre primero el .bin correcto.",
+    "editor.privacy.missing": "Falta una asignación BP o una clave de privacidad mejorada. Revisa las referencias de los canales."
+  }
+}

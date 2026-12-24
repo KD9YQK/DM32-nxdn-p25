@@ -1,0 +1,82 @@
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1682,8 +1682,8 @@
+ }
+ #endif
+ 
+-// Power, bandwidth, tones, mode, color code and timeslot go into the channel; the squelch is radio-wide (the default
+-// squelch preference). The radio core re-reads the channel (codeplug_serial), and the clear makes the remaining
++// FM squelch belongs to the saved channel. Digital modes still use the radio default.
++// The radio core re-reads the channel (codeplug_serial), and the clear makes the remaining
+ // flags follow the new values
+ static void save_channel_job(void *ctx)
+ {
+@@ -1706,6 +1706,8 @@
+ 		job_ch.color_code = job.now.color_code;
+ 	if (job.temp & RADIO_TEMP_TS)
+ 		job_ch.timeslot = job.now.timeslot;
++	if ((job.temp & RADIO_TEMP_SQUELCH) && job_ch.mode == RADIO_MODE_FM)
++		job_ch.squelch = job.squelch ? 2u * job.squelch : CODEPLUG_SQUELCH_OPEN;
+ 	bool ok = false, missing = false;
+ 	bool done = false;
+ #if CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF
+@@ -1719,7 +1721,7 @@
+ 			TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
+ 		return;
+ 	}
+-	if (job.temp & RADIO_TEMP_SQUELCH) {
++	if ((job.temp & RADIO_TEMP_SQUELCH) && job_ch.mode != RADIO_MODE_FM) {
+ 		settings_t *st = settings_begin();
+ 		st->squelch = job.squelch;
+ 		settings_end(hal_millis());
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -6060,9 +6060,19 @@
+ 	CHECK(sv.squelch == sq && cp_writes == w + 1);
+ 	req(RREQ_CLEAR_TEMP, 0);
+ 	run(20);
+-	// Every temporary change goes into the channel: power, bandwidth, both tones, the mode
++	// FM quick saves override only this channel, including explicit open.
+ 	req(RREQ_ZONE_POS, 0);			// channel 1, FM simplex
+ 	run(50);
++	for (int level = 0; level <= RADIO_SQUELCH_MAX; ++level) {
++		req(RREQ_SQUELCH, level - sm.view.squelch);
++		run(20);
++		CHECK(ui_svc_save_channel());
++		storage_job_poll();
++		run(100);
++		settings_read(&sv);
++		CHECK(sv.squelch == sq && sm.view.squelch == level);
++		CHECK(chans[1].squelch == (level ? level * 2 : CODEPLUG_SQUELCH_OPEN));
++	}
+ 	req(RREQ_POWER, 1);
+ 	req(RREQ_BANDWIDTH, RADIO_BW_12K5);
+ 	req(RREQ_TONE, radio_tone_arg(RADIO_TONE_TX, (subtone_t){ TONE_CTCSS, 1000 }));
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -1032,6 +1032,25 @@
+ 	// Tall display: the title on its own row, underlined
+ 	int y = L->strip_h;
+ 	gfx_fill(0, y, w, f->h + 2, ui_col.bg);
++#if CONFIG_YSF
++	if (!v->vfo && v->ch.mode == RADIO_MODE_YSF && name == v->zone_name &&
++	    !prefix && v->zone_size && !factory_ui_enabled() && !centered_home()) {
++		char pos[16], fit[48];
++		sbuf_t position;
++		sb_init(&position, pos, sizeof pos);
++		sb_u32(&position, v->zone_pos + 1u, 1);
++		sb_chr(&position, '/');
++		sb_u32(&position, v->zone_size, 1);
++		int right = w - gfx_text_width(f, pos);
++		if (right > f->w) {
++			gfx_text_fit(f, name, right - f->w, fit, sizeof fit);
++			gfx_text(f, 0, y + 1, fit, ui_col.fg);
++			gfx_text(f, right, y + 1, pos, ui_col.dim);
++			gfx_hline(0, y + f->h + 1, w, ui_col.line);
++			return y + f->h + 2;
++		}
++	}
++#endif
+ 	#if CONFIG_UI_KAWAII
+ 	if (kawaii()) {
+ 		kawaii_card(0, y, w, f->h + 2, ui_col.hint_bg);

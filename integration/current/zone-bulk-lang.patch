@@ -1,0 +1,124 @@
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index ce91f61..e4f8d8a 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -2310,7 +2310,7 @@ msgstr "El VFO no tiene lista de canales"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_HINT_SELECT_EDIT"
+ msgid "{OK select zone  # edit zone  0-9 find|OK select  # edit}"
+-msgstr ""
++msgstr "{OK elegir zona  # editar  0-9 buscar|OK elegir  # editar}"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_HINT_LIST"
+@@ -2345,7 +2345,7 @@ msgstr "Opciones zona"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_BULK_OPEN"
+ msgid "Hold OK: bulk"
+-msgstr ""
++msgstr "Mantén OK: lote"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SHARE_ROW_ZONE_TO"
+@@ -3270,7 +3270,7 @@ msgstr "OK elegir  Atrás cancelar"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_BULK_CHANGED"
+ msgid "Zone changed: reopen"
+-msgstr ""
++msgstr "Zona modificada: reabre"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_ADDED_TO"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 46b2ae8..1a31cc7 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -2310,7 +2310,7 @@ msgstr "VFO sans liste canal"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_HINT_SELECT_EDIT"
+ msgid "{OK select zone  # edit zone  0-9 find|OK select  # edit}"
+-msgstr ""
++msgstr "{OK choisir  # modifier  0-9 chercher|OK choisir  # éditer}"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_HINT_LIST"
+@@ -2345,7 +2345,7 @@ msgstr "Options de zone"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_BULK_OPEN"
+ msgid "Hold OK: bulk"
+-msgstr ""
++msgstr "OK long: lot"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SHARE_ROW_ZONE_TO"
+@@ -3270,7 +3270,7 @@ msgstr "OK choix  Ret annule"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_BULK_CHANGED"
+ msgid "Zone changed: reopen"
+-msgstr ""
++msgstr "Zone modifiée: rouvrir"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_ADDED_TO"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 43e8fc7..9c3b4b3 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -2310,7 +2310,7 @@ msgstr "Il VFO non ha elenco canali"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_HINT_SELECT_EDIT"
+ msgid "{OK select zone  # edit zone  0-9 find|OK select  # edit}"
+-msgstr ""
++msgstr "{OK scegli  # modifica  0-9 cerca|OK scegli  # modifica}"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_HINT_LIST"
+@@ -2345,7 +2345,7 @@ msgstr "Opzioni zona"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_BULK_OPEN"
+ msgid "Hold OK: bulk"
+-msgstr ""
++msgstr "Tieni OK: gruppo"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SHARE_ROW_ZONE_TO"
+@@ -3270,7 +3270,7 @@ msgstr "OK scegli  Indietro annulla"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_BULK_CHANGED"
+ msgid "Zone changed: reopen"
+-msgstr ""
++msgstr "Zona cambiata: riapri"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_ADDED_TO"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 9fcbded..dbde1e4 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -2312,7 +2312,7 @@ msgstr "VFO 无信道列表"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_HINT_SELECT_EDIT"
+ msgid "{OK select zone  # edit zone  0-9 find|OK select  # edit}"
+-msgstr ""
++msgstr "{OK 选择区域  # 编辑  0-9 查找|OK 选择  # 编辑}"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_HINT_LIST"
+@@ -2347,7 +2347,7 @@ msgstr "区域选项"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_BULK_OPEN"
+ msgid "Hold OK: bulk"
+-msgstr ""
++msgstr "长按 OK 多选"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SHARE_ROW_ZONE_TO"
+@@ -3272,7 +3272,7 @@ msgstr "OK 选  返回取消"
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_BULK_CHANGED"
+ msgid "Zone changed: reopen"
+-msgstr ""
++msgstr "区域已更改，请重新打开"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_ADDED_TO"

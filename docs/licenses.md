@@ -8,6 +8,7 @@ separate and are not relicensed by this project's LICENSE.
 | Input | Pin/record | Use and terms observed |
 |---|---|---|
 | RadioFoundry | `dfbaf20c400c73e2ccf6edb80af7d1d255bee418`, generated manifests | MIT originals, notices preserved; separately modified GPL-compatible laboratory derivative, not an MIT-only upstream contribution |
+| [pyopower/M17Forge](https://github.com/pyopower/M17Forge/tree/3e383b9e04e423e4b1b18edf9c8d66117c0fd8e0/core/dsp) | `3e383b9e04e423e4b1b18edf9c8d66117c0fd8e0` | MIT. Original `micagc.h` and `miclimit.h` from RadioFoundry and M17Forge contributors, copied into `src/voice_mic/`. Notices, authors and contributors in `LICENSES/M17Forge/`. |
 | FreeRTOS-Kernel | `3a22924e0a9ddbbc8b0758881c33b3422a5cc20d` | MIT submodule used by the RadioFoundry laboratory image |
 | newlib | 4.5.0.20241231, SHA256 in `tools/bootstrap_newlib.sh` | Genuine target libc/libgloss, per-file licenses in upstream COPYING.NEWLIB; not a fabricated sysroot |
 | nostar/imbe_vocoder | `sources.lock.json`, `experiments/codec/results/sources.json` | Actual full-rate fixed-point codec; GPL-3.0-or-later per-file notices, upstream omitted COPYING; full license supplied locally |

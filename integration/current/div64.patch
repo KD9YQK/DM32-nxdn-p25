@@ -1,0 +1,457 @@
+diff --git a/platform/hrc7000/div64.S b/platform/hrc7000/div64.S
+new file mode 100644
+index 00000000..84b93da5
+--- /dev/null
++++ b/platform/hrc7000/div64.S
+@@ -0,0 +1,251 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The 64-bit divisions the compiler calls, in place of libgcc's four (3.4 KB, a whole copy of the algorithm in each):
++// one body, with short paths for what the radio divides most and the leading zeros counted by the instruction instead
++// of a table. The voice codecs call them, so none may be slower than libgcc's: tests/host/div64Sim.py runs the built
++// machine code against Python's division and counts the instructions. Knuth, TAOCP 2, 4.3.1 algorithm D, 16-bit digits
++// over the 32-bit hardware divide. A division by 0 reaches the hardware divide by 0, as libgcc's does.
++//
++// The body is __udivdi3 itself: r1:r0 / r3:r2 gives the quotient in r1:r0 and also the remainder in r3:r2, which the
++// others take. It changes r0-r3, r12 and r13 only. Every instruction form here is one the compiler also emits for this
++// core
++	.text
++	.section .text.div64, "ax", @progbits
++	.align	2
++
++// r1:r0 / r2, r1 < r2 and r2's top bit set: the digits in \q1 and \q0, the remainder in r1. Each digit's estimate is at
++// most two too large
++	.macro	digits dh, dl, q1, q0
++	lsri	\dh, r2, 16
++	zexth	\dl, r2
++	divu	\q1, r1, \dh
++	mult	r13, \q1, \dh
++	subu	r1, r13
++	lsli	r1, r1, 16
++	lsri	r13, r0, 16
++	or	r1, r13
++	mult	r13, \q1, \dl
++	cmphs	r1, r13
++	bt	8f
++	subi	\q1, \q1, 1
++	addu	r1, r2
++	cmphs	r1, r2
++	bf	8f
++	cmphs	r1, r13
++	bt	8f
++	subi	\q1, \q1, 1
++	addu	r1, r2
++8:	subu	r1, r13
++	divu	\q0, r1, \dh
++	mult	\dh, \q0
++	subu	r1, \dh
++	lsli	r1, r1, 16
++	zexth	r0, r0
++	or	r1, r0
++	mult	\dl, \q0
++	cmphs	r1, \dl
++	bt	9f
++	subi	\q0, \q0, 1
++	addu	r1, r2
++	cmphs	r1, r2
++	bf	9f
++	cmphs	r1, \dl
++	bt	9f
++	subi	\q0, \q0, 1
++	addu	r1, r2
++9:	subu	r1, \dl
++	.endm
++
++	.global	__udivdi3
++	.type	__udivdi3, @function
++__udivdi3:
++	bnez	r3, .Lbig
++	cmphs	r1, r2
++	bt	.Lhigh
++// r1:r0 / r2 with r1 < r2 and r3 = 0: the quotient fits 32 bits
++.Llow:
++	bez	r1, .L32
++	cmphsi	r2, 65536
++	bt	.Lnorm
++	lsli	r1, r1, 16		// a 16-bit divisor: both digits divide exactly
++	lsri	r12, r0, 16
++	or	r1, r12
++	divu	r12, r1, r2
++	mult	r13, r12, r2
++	subu	r1, r13
++	lsli	r1, r1, 16
++	zexth	r0, r0
++	or	r1, r0
++	divu	r0, r1, r2
++	mult	r13, r0, r2
++	subu	r1, r13
++	mov	r2, r1
++	lsli	r12, r12, 16
++	or	r0, r12
++	movi	r1, 0
++	jmp	r15
++.L32:
++	divu	r12, r0, r2
++	mult	r13, r12, r2
++	subu	r0, r13
++	mov	r2, r0
++	mov	r0, r12
++	jmp	r15
++
++// The quotient's high word first, then the rest
++.Lhigh:
++	push	r4, r15
++	divu	r4, r1, r2
++	mult	r12, r4, r2
++	subu	r1, r12
++	bsr	.Llow
++	mov	r1, r4
++	pop	r4, r15
++
++.Lnorm:
++	push	r4-r6, r15
++	ff1	r3, r2
++	bez	r3, 1f
++	movi	r12, 32
++	subu	r12, r3
++	lsr	r12, r0, r12
++	lsl	r1, r3
++	or	r1, r12
++	lsl	r0, r3
++	lsl	r2, r3
++1:	digits	r4, r5, r12, r6
++	lsr	r2, r1, r3
++	lsli	r0, r12, 16
++	or	r0, r6
++	movi	r1, 0
++	movi	r3, 0
++	pop	r4-r6, r15
++
++// A divisor over 32 bits: the quotient fits 32. Estimated from the divisor's top 32 bits it is at most one too large
++.Lbig:
++	cmphs	r1, r3
++	bt	1f
++.Lzero:
++	mov	r2, r0
++	mov	r3, r1
++	movi	r0, 0
++	movi	r1, 0
++	jmp	r15
++1:	ff1	r12, r3
++	bez	r12, .Ltop
++	push	r4-r8, r15
++	mov	r4, r0
++	mov	r5, r1
++	mov	r6, r2
++	mov	r7, r3
++	movi	r13, 32
++	subu	r13, r12
++	lsr	r2, r2, r13
++	lsl	r3, r3, r12
++	or	r2, r3
++	lsr	r0, r0, r13
++	lsl	r3, r1, r12
++	or	r0, r3
++	lsr	r1, r1, r13
++	digits	r3, r8, r12, r15
++	lsli	r0, r12, 16
++	or	r0, r15
++	zexth	r1, r0			// quotient x the divisor's low word, 64 bits from 16 x 16
++	lsri	r2, r0, 16
++	zexth	r3, r6
++	lsri	r12, r6, 16
++	mult	r13, r1, r3
++	mult	r1, r12
++	mult	r3, r2
++	mult	r2, r12
++	lsri	r12, r13, 16
++	addu	r1, r12
++	addu	r1, r3
++	cmphs	r1, r3
++	bt	2f
++	movih	r12, 1
++	addu	r2, r12
++2:	lsli	r12, r1, 16
++	zexth	r13, r13
++	or	r12, r13
++	lsri	r1, r1, 16
++	addu	r2, r1
++	mult	r13, r0, r7
++	addu	r2, r13
++	cmphs	r4, r4			// the remainder, negative when the estimate was one too large
++	subc	r4, r12
++	subc	r5, r2
++	bhsz	r5, 3f
++	subi	r0, r0, 1
++	cmplt	r4, r4
++	addc	r4, r6
++	addc	r5, r7
++3:	mov	r2, r4
++	mov	r3, r5
++	movi	r1, 0
++	pop	r4-r8, r15
++.Ltop:					// a divisor of 2^63 or more: 0 or 1
++	mov	r12, r0
++	mov	r13, r1
++	cmphs	r0, r0
++	subc	r12, r2
++	subc	r13, r3
++	bf	.Lzero
++	mov	r2, r12
++	mov	r3, r13
++	movi	r0, 1
++	movi	r1, 0
++	jmp	r15
++	.size	__udivdi3, . - __udivdi3
++
++	.global	__umoddi3
++	.type	__umoddi3, @function
++__umoddi3:
++	push	r15
++	bsr	__udivdi3
++	mov	r0, r2
++	mov	r1, r3
++	pop	r15
++	.size	__umoddi3, . - __umoddi3
++
++// -(hi:lo): the complement plus the carry that comparing a register with itself sets
++	.macro	neg64 lo, hi
++	nor	\lo, \lo
++	nor	\hi, \hi
++	movi	r12, 0
++	cmphs	r12, r12
++	addc	\lo, r12
++	addc	\hi, r12
++	.endm
++
++	.global	__divdi3
++	.type	__divdi3, @function
++__divdi3:
++	push	r4, r15
++	xor	r4, r1, r3		// the quotient's sign
++	bhsz	r1, 1f
++	neg64	r0, r1
++1:	bhsz	r3, 2f
++	neg64	r2, r3
++2:	bsr	__udivdi3
++	bhsz	r4, 3f
++	neg64	r0, r1
++3:	pop	r4, r15
++	.size	__divdi3, . - __divdi3
++
++	.global	__moddi3
++	.type	__moddi3, @function
++__moddi3:
++	push	r4, r15
++	mov	r4, r1			// the remainder's sign
++	bhsz	r1, 1f
++	neg64	r0, r1
++1:	bhsz	r3, 2f
++	neg64	r2, r3
++2:	bsr	__udivdi3
++	mov	r0, r2
++	mov	r1, r3
++	bhsz	r4, 3f
++	neg64	r0, r1
++3:	pop	r4, r15
++	.size	__moddi3, . - __moddi3
+diff --git a/tests/host/div64Sim.py b/tests/host/div64Sim.py
+new file mode 100644
+index 00000000..6c2eb94c
+--- /dev/null
++++ b/tests/host/div64Sim.py
+@@ -0,0 +1,194 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026 The RadioFoundry Authors
++# platform/hrc7000/div64.S without a radio: runs the 64-bit divisions' machine code from a built ELF in a small C-SKY
++# simulator (only the instructions they use), checks every result and the registers kept against Python's division, and
++# that none costs more than libgcc's, which the voice codecs were timed with. The cost is an estimate: an instruction
++# 1, a taken branch 2 more, a word of memory 1 more, a hardware divide 12 more.
++#
++#   python3 tests/host/div64Sim.py ELF [--cross PREFIX]
++import argparse, os, random, re, subprocess, sys, tempfile
++
++FUNCS = ['__udivdi3', '__umoddi3', '__divdi3', '__moddi3']
++
++M=0xFFFFFFFF
++def s32(x): return x-(1<<32) if x>>31 else x
++class Prog:
++    """The four divisions of an ELF, its code from objdump"""
++    def __init__(s, elf, cross):
++        s.ins, s.sym, s.rom = {}, {}, {}
++        tool = lambda *a: subprocess.run([cross + a[0], *a[1:]], capture_output=True, text=True, check=True).stdout
++        for l in tool('nm', '-S', elf).splitlines():
++            p = l.split()
++            if len(p) != 4 or p[3] not in FUNCS + ['__clz_tab']:
++                continue
++            at, size = int(p[0], 16), int(p[1], 16)
++            span = ['--start-address=%d' % at, '--stop-address=%d' % (at + size), elf]
++            if p[3] == '__clz_tab':
++                for m in re.finditer(r'(?m)^ ([0-9a-f]+) ((?:[0-9a-f]+ ){1,4})', tool('objdump', '-s', *span)):
++                    for i, b in enumerate(bytes.fromhex(m.group(2).replace(' ', ''))):
++                        s.rom[int(m.group(1), 16) + i] = b
++                continue
++            s.sym[p[3]] = at
++            for l in tool('objdump', '-d', *span).splitlines():
++                p = l.split('\t')
++                if len(p) < 3 or not p[0].strip().endswith(':'):
++                    continue
++                a = int(p[0].strip()[:-1], 16)
++                arg = re.sub(r'[()]', '', (p[3] if len(p) > 3 else '').split('//')[0]).strip()
++                s.ins[a] = (p[2].strip(), [x.strip() for x in arg.split(',')] if arg else [], a + len(p[1].replace(' ', '')) // 2)
++    def call(s,f,n,d):
++        r=[0xDEAD0000+i for i in range(32)]; r[14]=0x20008000; r[15]=0xFFFFFFFE
++        r[0],r[1],r[2],r[3]=n&M,n>>32&M,d&M,d>>32&M
++        saved=r[4:12]+[r[14]]
++        mem={};pc=s.sym[f];C=0;cnt=dict(i=0,div=0,tak=0,mem=0)
++        sp0=r[14];low=sp0
++        def R(x): return int(x[1:]) 
++        def V(x): return r[R(x)] if x[0]=='r' else int(x,0)&M
++        def regs(a):
++            o=[]
++            for x in a:
++                if '-' in x: p,q=x.split('-');o+=range(R(p),R(q)+1)
++                else:o.append(R(x))
++            return o
++        while pc!=0xFFFFFFFE:
++            op,a,nx=s.ins[pc];cnt['i']+=1;jump=None
++            if cnt['i']>5000: raise Exception('loop')
++            if op in('addu','subu','or','xor','nor','mult','lsl','lsr','lsli','lsri','addi','subi','divu'):
++                z=R(a[0]); x,y=(r[z],V(a[1])) if len(a)==2 else (V(a[1]),V(a[2]))
++                if op in('addu','addi'):v=x+y
++                elif op in('subu','subi'):v=x-y
++                elif op=='or':v=x|y
++                elif op=='xor':v=x^y
++                elif op=='nor':v=~(x|y)
++                elif op=='mult':v=x*y
++                elif op in('lsl','lsli'):v=0 if (y&63)>31 else x<<(y&63)
++                elif op in('lsr','lsri'):v=0 if (y&63)>31 else x>>(y&63)
++                else:
++                    cnt['div']+=1; assert y,'div0'; v=x//y
++                r[z]=v&M
++            elif op in('addc','subc'):
++                z=R(a[0]);x,y=(r[z],V(a[1])) if len(a)==2 else (V(a[1]),V(a[2]))
++                v=x+y+C if op=='addc' else x+(y^M)+C
++                r[z]=v&M;C=v>>32
++            elif op in('mov','movi','movih'): r[R(a[0])]=V(a[1])<<(16 if op=='movih' else 0)
++            elif op=='lrw': r[R(a[0])]=V(a[1])
++            elif op in('zextb','zexth'): r[R(a[0])]=V(a[-1])&(255 if op=='zextb' else 65535)
++            elif op=='bmaski': n_=int(a[1],0); r[R(a[0])]=(1<<n_)-1 if n_ else M
++            elif op in('cmphs','cmphsi'): C=int(V(a[0])>=V(a[1]))
++            elif op=='cmpne': C=int(V(a[0])!=V(a[1]))
++            elif op=='cmplt': C=int(s32(V(a[0]))<s32(V(a[1])))
++            elif op=='btsti': C=V(a[0])>>int(a[1],0)&1
++            elif op=='mvc': r[R(a[0])]=C
++            elif op=='mvcv': r[R(a[0])]=1-C
++            elif op in('incf','inct'):
++                if C==(op=='inct'): r[R(a[0])]=(V(a[1])+V(a[2]))&M
++            elif op=='ff1': r[R(a[0])]=32-V(a[1]).bit_length()
++            elif op=='push':
++                q=regs(a);r[14]-=4*len(q)
++                for i,x in enumerate(q): mem[r[14]+4*i]=r[x]
++                cnt['mem']+=len(q)
++            elif op=='pop':
++                q=regs(a)
++                for i,x in enumerate(q): r[x]=mem[r[14]+4*i]
++                r[14]+=4*len(q);cnt['mem']+=len(q);jump=r[15]
++            elif op in('ld.w','st.w'):
++                ad=V(a[1])+int(a[2],0);cnt['mem']+=1
++                if op=='ld.w': r[R(a[0])]=mem[ad]
++                else: mem[ad]=r[R(a[0])]
++            elif op=='ldr.b': r[R(a[0])]=s.rom[V(a[1])+V(a[2].split('<<')[0].strip())];cnt['mem']+=1
++            elif op=='br': jump=int(a[0],0)
++            elif op=='bsr': r[15]=nx;jump=int(a[0],0)
++            elif op in('rts','jmp'): jump=r[15]
++            elif op in('bt','bf'):
++                if C==(op=='bt'): jump=int(a[0],0)
++            elif op in('bez','bnez','blz','bhsz','blsz','bhz'):
++                v=s32(V(a[0]))
++                if {'bez':v==0,'bnez':v!=0,'blz':v<0,'bhsz':v>=0,'blsz':v<=0,'bhz':v>0}[op]: jump=int(a[1],0)
++            else: raise Exception(op)
++            low=min(low,r[14])
++            if jump is not None: cnt['tak']+=1;pc=jump
++            else: pc=nx
++        assert r[4:12]+[r[14]]==saved,'callee-saved'
++        cnt['stk']=sp0-low
++        return r[0]|r[1]<<32,cnt
++U=(1<<64)-1
++def want(f,n,d):
++    if f[2]=='u': return n//d if 'div' in f else n%d
++    sn=n-(1<<64) if n>>63 else n; sd=d-(1<<64) if d>>63 else d
++    q=abs(sn)//abs(sd); q=-q if (sn<0)!=(sd<0) else q
++    return (q if 'div' in f else sn-q*sd)&U
++def classes(rnd):
++    b=lambda n:rnd.getrandbits(n)
++    yield '32/32        ',lambda:(b(rnd.randint(1,32)),max(1,b(rnd.randint(1,32))))
++    yield '64/16 q<2^32 ',lambda:(lambda d:(b(64)%(d<<32),d))(max(1,b(rnd.randint(2,16))))
++    yield '64/32 q<2^32 ',lambda:(lambda d:(b(64)%(d<<32),d))(b(32)|rnd.choice([1<<16,1<<20,1<<24,1<<31]))
++    yield '64/16 q>2^32 ',lambda:(b(63)|1<<62,max(1,b(rnd.randint(2,16))))
++    yield '64/32 q>2^32 ',lambda:(b(63)|1<<62,b(29)|1<<rnd.randint(16,29))
++    yield '64/64        ',lambda:(b(63)|1<<62,b(rnd.randint(33,62))|1<<32)
++    yield 'n<d (64)     ',lambda:(b(40),b(60)|1<<50)
++
++
++def edges():
++    v = {0, 1, 2, 3, U, U - 1}
++    for k in (8, 15, 16, 17, 24, 31, 32, 33, 47, 48, 49, 62, 63):
++        v |= {(1 << k) - 1, 1 << k, (1 << k) + 1, U ^ ((1 << k) - 1), U ^ (1 << k)}
++    v |= {0xFFFF0000FFFF, 0xFFFF0000FFFF0000, 0x7FFFFFFF80000000, 0x80000000FFFFFFFF, 0xFFFFFFFE00000001, 0x8000FFFF0000}
++    return sorted(v)
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument('elf')
++    ap.add_argument('--cross', default='csky-elf-')
++    args = ap.parse_args()
++    new = Prog(args.elf, args.cross)
++    missing = [f for f in FUNCS if f not in new.sym]
++    if missing:
++        sys.exit('FAIL: not in %s: %s' % (args.elf, ' '.join(missing)))
++    with tempfile.TemporaryDirectory() as tmp:
++        src, elf = os.path.join(tmp, 'ref.c'), os.path.join(tmp, 'ref.elf')
++        with open(src, 'w') as f:
++            f.write(''.join('extern long long %s(long long, long long);\n' % n for n in FUNCS) +
++                    'void *const keep[] = { %s };\nvoid _start(void) {}\n' % ', '.join('(void *)' + n for n in FUNCS))
++        subprocess.run([args.cross + 'gcc', '-mcpu=ck803s', '-mlittle-endian', '-mno-high-registers', '-msoft-float', '-w',
++                        '-nostartfiles', '-nostdlib', src, '-lgcc', '-Wl,-Ttext=0x10000', '-o', elf], check=True)
++        old = Prog(elf, args.cross)
++
++    cost = lambda k: k['i'] + 2 * k['tak'] + k['mem'] + 12 * k['div']
++    bad = runs = 0
++    for f in FUNCS:
++        ed = edges()
++        for n in ed:
++            for d in ed:
++                if d:
++                    runs += 1
++                    got = new.call(f, n, d)[0]
++                    if got != want(f, n, d):
++                        bad += 1
++                        print('FAIL %s(%#x, %#x) = %#x' % (f, n, d, got))
++        for name, gen in classes(random.Random(7)):
++            t = [0, 0]
++            w = [0, 0]
++            for i in range(1500):
++                n, d = gen()
++                if f[2] != 'u':
++                    n, d = (-n if i & 1 else n) & U, (-d if i & 2 else d) & U
++                for j, p in enumerate((old, new)):
++                    got, k = p.call(f, n, d)
++                    if got != want(f, n, d):
++                        bad += 1
++                        print('FAIL %s %s(%#x, %#x) = %#x' % (('libgcc', 'ours')[j], f, n, d, got))
++                    t[j] += cost(k)
++                    w[j] = max(w[j], cost(k))
++                runs += 1
++            slow = t[1] > t[0] or w[1] > w[0]
++            bad += slow
++            print('%s %-10s %s libgcc %4d (most %d), ours %4d (most %d)' % ('SLOWER' if slow else '  ok  ', f, name,
++                  t[0] // 1500, w[0], t[1] // 1500, w[1]))
++    print('%s: 64-bit division, %d cases, %d wrong or slower' % ('FAIL' if bad else 'PASS', runs, bad))
++    sys.exit(bad != 0)
++
++
++if __name__ == '__main__':
++    main()
