@@ -1,0 +1,250 @@
+diff --git a/boards/dm32/config.mk b/boards/dm32/config.mk
+index ced0c1a..7068b6e 100644
+--- a/boards/dm32/config.mk
++++ b/boards/dm32/config.mk
+@@ -12,6 +12,10 @@ CONFIG_DIAG ?= n
+ CONFIG_DSTAR ?= y
+ CONFIG_FONT_XL ?= y
+ CONFIG_UI_KAWAII ?= y
++# Keep every visual style available in Full without crowding the codec slot.
++# The compact bubble renderer shares the other UI fonts; the dedicated TETRA
++# and Signal Tools images retain their original bubble-font default.
++CONFIG_UI_BUBBLE_FONT ?= $(if $(or $(filter y,$(CONFIG_TETRA)),$(wildcard core/radio/rf_capture_type.h)),y,n)
+ CONFIG_DMR_REPLAY ?= $(CONFIG_DMR)
+ # The default image omits the single-frequency repeater to save main RAM.
+ CONFIG_SFR ?= n
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index ef35dd5..954881d 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -591,6 +591,13 @@ static void cu_strip(const radio_view_t *v, const ui_state_t *s, radio_state_t s
+ 		if (x + cu_tw(tn, tag) <= room_end)
+ 			x += cu_text(tn, x, cy, tag, CU_WARN, CU_LEFT, 999) + 6;
+ 	}
++#if CONFIG_DMR
++	if ((v->dmr.hear_all_latch || (!s->scanning && (v->dmr.hear_all || s->hear_all))) && !v->hotspot) {
++		const char *t = TR(HOME_CHIP_DMON, "DMon");
++		if (x + cu_tw(tn, t) <= room_end)
++			cu_text(tn, x, cy, t, CU_WARN, CU_LEFT, 999);
++	}
++#endif
+ }
+ 
+ #if !CONFIG_UI_BUBBLE_FONT
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 9cfa7da..24ca489 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -10525,8 +10525,8 @@ static bool set_hidden(const set_item_t *s)
+ 		return hwopt_visible() == 0;	// none, or every one detected
+ #endif
+ #if CONFIG_UI_KAWAII
+-	if (s->type == ST_LIST && (s->id == UI_SET_CLASSIC_STYLE || s->id == UI_SET_THEME))
+-		return true;
++	if (s->type == ST_LIST && s->id == UI_SET_CLASSIC_STYLE)
++		return !ui_style_available();
+ 	if (s->type == ST_TOGGLE && s->id == UI_SET_HOME_NAME_FIRST)
+ 		return !ui_home_name_first_available();
+ #endif
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 23649f4..99981da 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -77,7 +77,7 @@ static bool ui_strip_fill;
+ #define ROSE_INK RGB565(82, 36, 62)
+ #define ROSE_ACCENT RGB565(165, 41, 100)
+ 
+-static const uint8_t ui_style = UI_STYLE_PINK;
++static uint8_t ui_style;
+ static bool home_name_first;
+ 
+ bool ui_style_available(void)
+@@ -87,7 +87,12 @@ bool ui_style_available(void)
+ 
+ void ui_visual_style_set(uint8_t style)
+ {
+-	(void)style;
++	if (style >= UI_STYLE_COUNT)
++		style = UI_STYLE_DEFAULT;
++	if (ui_style != style) {
++		ui_style = style;
++		ui_layout_init();
++	}
+ }
+ 
+ void ui_home_name_first_set(bool on)
+@@ -314,7 +319,6 @@ static void accent_apply(void)
+ 
+ void ui_theme_set(uint8_t theme)
+ {
+-	theme = UI_THEME_LIGHT;
+ 	if (!CONFIG_UI_COLOR || theme >= UI_THEME_COUNT)
+ 		theme = UI_THEME_DARK;
+ 	ui_theme = theme;
+@@ -954,6 +958,19 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ 		}
+ 	}
+ #endif
++#if CONFIG_DMR
++	const char *dmon = TR(HOME_CHIP_DMON, "DMon");
++	bool show_dmon = v->ch.mode == RADIO_MODE_DMR ? (v->dmr.hear_all || v->dmr.hear_all_latch || s->hear_all) :
++		(v->ch.mode == RADIO_MODE_P25 || v->ch.mode == RADIO_MODE_NXDN || v->ch.mode == RADIO_MODE_YSF) && v->dmr.hear_all_latch;
++	if (s->scanning)
++		show_dmon = false;
++#if CONFIG_DUAL_WATCH
++	if (s->dual.on && s->dual.rx != UI_DUAL_NONE && s->dual.rx != s->dual.sel)
++		show_dmon = false;
++#endif
++	if (show_dmon && !v->hotspot && !v->aprs_tx && strip_fits(f, lx, rx, dmon))
++		lx = gfx_text(f, lx + f->w, ty, dmon, swarn);
++#endif
+ #if CONFIG_DUAL_WATCH
+ 	const char *dual = TR(TOP_CHIP_DUAL, "DUAL");
+ 	if (!strip_fits(f, lx, rx, dual))
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index b7f61b3..8054ece 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -893,6 +893,7 @@ UIAPP   := $(UI) $(CORE)/ui/ui_app.c $(CORE)/ui/ui_menus.c $(CORE)/ui/ui_find.c
+            $(CORE)/radio/radio_bcast.c $(CORE)/radio/radio_rds.c sim/ui_sim.c sim/ui_png.c
+ # The About page's data header, as the firmware build makes it (tools/gen_about.py; the STM32F4 list stands in)
+ ABOUT_H := out/gen/rfoundry_about.h
++UIAPP += $(CORE)/radio/freq_copy.c
+ $(shell python3 $(ROOT)/tools/gen_about.py $(ROOT)/AUTHORS $(ROOT)/platform/stm32f4/THIRD_PARTY $(ABOUT_H) >/dev/null)
+ UIFLAGS := -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wshadow -g $(COVFLAGS) $(SANFLAGS) -I$(CORE) -I$(ROOT)/hal -I. -Iout/gen \
+            '-DGFX_FB_BYTES=(320u*320u*2u)' -DGFX_MAX_ROWS=320 -DCONFIG_FONT_XL=1 -DFONT_BOTH -DGFX_INDEXED=1 -DGFX_FIT_TRACE
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 25962ff..cac5320 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13370,22 +13370,26 @@ static void test_ysf_vfo_tx(void)
+ 		CHECK(!hw.keyed && !fair[0].on);
+ 		ysf_engine_end(&receiver);
+ 	}
+-	// The Quick selection applies the data type and its deviation together without retuning frequency.
++	// The Quick data type selection preserves the independent deviation choice.
+ 	uint32_t hz = sm.view.ch.rx_hz;
+ 	CHECK(ui_svc_ysf_dt(YSF_DT_VD_MODE1));
+ 	run(100);
+ 	CHECK(radio_ysf_running() && sm.view.ysf.tx_dt == YSF_DT_VD_MODE1 &&
+-	      (sm.view.ysf.flags & RADIO_YSF_NARROW) == 0 && sm.view.ch.rx_hz == hz);
++	      (sm.view.ysf.flags & RADIO_YSF_NARROW) != 0 && sm.view.ch.rx_hz == hz);
+ #if CONFIG_P25 && CONFIG_IMBE
+ 	CHECK(ui_svc_ysf_dt(YSF_DT_VOICE_FR));
+ 	run(100);
+ 	CHECK(radio_ysf_running() && sm.view.ysf.tx_dt == YSF_DT_VOICE_FR &&
+-	      (sm.view.ysf.flags & RADIO_YSF_NARROW) == 0 && sm.view.ch.rx_hz == hz);
++	      (sm.view.ysf.flags & RADIO_YSF_NARROW) != 0 && sm.view.ch.rx_hz == hz);
+ #else
+ 	CHECK(!ui_svc_ysf_dt(YSF_DT_VOICE_FR));
+ #endif
+ 	CHECK(ui_svc_ysf_dt(YSF_DT_VD_MODE2));
+ 	run(100);
++	CHECK(radio_ysf_running() && sm.view.ysf.tx_dt == YSF_DT_VD_MODE2 &&
++	      sm.view.ch.rx_hz == hz && (sm.view.ysf.flags & RADIO_YSF_NARROW) != 0);
++	CHECK(ui_svc_setting_set(UI_SET_YSF_LOW_DEV, 0));
++	run(100);
+ 	CHECK(radio_ysf_running() && sm.view.ysf.tx_dt == YSF_DT_VD_MODE2 &&
+ 	      sm.view.ch.rx_hz == hz && (sm.view.ysf.flags & RADIO_YSF_NARROW) == 0);
+ 	v_encode_hook = NULL;
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 065430f..9f39d29 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1110,6 +1110,11 @@ static bool dstar_radio;
+ static ui_dstar_received_t dstar_received;
+ bool radio_dstar_fits(void);
+ bool radio_dstar_fits(void) { return dstar_radio; }
++void radio_dstar_shortcut(uint32_t rx, uint32_t tx, uint16_t number, const char *ur)
++{
++	// The simulator has no RF modem; exercise the menu without transmitting.
++	(void)rx; (void)tx; (void)number; (void)ur;
++}
+ void ui_svc_dstar_received(ui_dstar_received_t *out)
+ {
+ 	*out = dstar_received;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 2cebeb1..5395b09 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -125,22 +125,22 @@ static const flow_t flows[] = {
+ 	  "screen=wiresx shows=00014 shows=Waiting_for_node", 10, false },
+ 	{ "YSF WIRES-X: sent without confirmation", "vfokey quick 4 4 back wait:4000", "quick 9 down ok 0 0 0 1 4 ok wait:15500",
+ 	  "screen=wiresx shows=Unconfirmed hides=Connected", 10, false },
+-	{ "YSF WIRES-X: rooms", "vfokey quick 4 4 back wait:4000", "quick 9 up up ok wait:2000 wxrooms",
+-	  "screen=wiresx-rooms shows=GB-HUBNET shows=00014", 5, false },
++	{ "YSF WIRES-X: rooms", "vfokey quick 4 4 back wait:4000", "quick 9 down down down down down down ok wait:2000 wxrooms",
++	  "screen=wiresx-rooms shows=GB-HUBNET shows=00014", 9, false },
+ #if CONFIG_CHANNEL_LIST && CONFIG_CHANNEL_EDIT
+-	{ "YSF WIRES-X: search by name", "vfokey quick 4 4 back wait:4000", "quick 9 up ok 4 ok wait:2000 wxrooms",
+-	  "screen=wiresx-rooms shows=GB-HUBNET", 6, false },
++	{ "YSF WIRES-X: search by name", "vfokey quick 4 4 back wait:4000", "quick 9 down down down down down down down ok 4 ok wait:2000 wxrooms",
++	  "screen=wiresx-rooms shows=GB-HUBNET", 12, false },
+ #endif
+-	{ "YSF WIRES-X: link a listed room", "vfokey quick 4 4 back wait:4000 quick 9 up up ok wait:2000 wxrooms",
++	{ "YSF WIRES-X: link a listed room", "vfokey quick 4 4 back wait:4000 quick 9 down down down down down down ok wait:2000 wxrooms",
+ 	  "ok", "screen=wiresx shows=00014 shows=Waiting_for_node", 1, false },
+ 	{ "YSF WIRES-X: wrong room has a recognized format", "vfokey quick 4 4 back wait:4000",
+ 	  "quick 9 down ok 0 0 0 1 4 ok wait:2000 wxreject",
+ 	  "screen=wiresx shows=Unconfirmed hides=Unsupported_reply_format", 10, false },
+ 	{ "YSF WIRES-X: read-only diagnostic rows", "vfokey quick 4 4 back wait:4000",
+-	  "quick 9 down ok 0 0 0 1 4 ok wait:2000 wxreject up up ok",
+-	  "screen=wiresx shows=Wrong_room shows=5D_41_5F_AB shows=C2/33/89 hides=Waiting_for_node", 13, false },
++	  "quick 9 down ok 0 0 0 1 4 ok wait:2000 wxreject down down down down down down down expect:shows=Wrong_room down expect:shows=5D_41_5F_AB down ok",
++	  "screen=wiresx shows=C2/33/89 hides=Waiting_for_node", 20, false },
+ 	{ "YSF WIRES-X: missing raw state", "vfokey quick 4 4 back wait:4000",
+-	  "quick 9 ok wait:2000 wxshort up", "screen=wiresx shows=Layout shows=05/--/12", 4, false },
++	  "quick 9 ok wait:2000 wxshort down down down down down down down down expect:shows=Layout down down", "screen=wiresx shows=05/--/12", 13, false },
+ 	{ "YSF WIRES-X: incomplete reply", "vfokey quick 4 4 back wait:4000", "quick 9 ok wait:2000 wxpartial wait:5800",
+ 	  "screen=wiresx shows=No_reply shows=Data_FR_1/4", 3, false },
+ 	{ "YSF Quick: destination", "dlmode:ysf", "quick 8 back back back back back back ok",
+@@ -401,7 +401,7 @@ static const flow_t flows[] = {
+ 	{ "9 power one step", "", "quick 1 back", "power=8 screen=home", 3, false },
+ 	{ "9 squelch 2 steps (FM)", "down", "quick 2 up up back", "sq=7 screen=home", 5, false },
+ 	{ "10 privacy", "", "quick 6 back", "privacy=1 screen=home", 3, false },
+-	{ "Clear DMR voice is marked on Home", "", "", "markafter=DMR", 0, false },
++	{ "Clear DMR voice has no lock on Home", "", "", "nomarkafter=DMR", 0, false },
+ 	{ "Voice lock on Home with a cipher key", "cipher:ready", "", "markafter=DMR", 0, false },
+ 	{ "No voice lock with a missing cipher key", "cipher:missing", "", "nomarkafter=DMR hides=Priv", 0, false },
+ 	{ "Voice lock and ENC during a DMR over", "cipher:ready", "pttdown", "shows=ENC markbefore=TS1", 1, false },
+@@ -3245,20 +3245,20 @@ static void dstar_received_checks(void)
+ 	char err[256];
+ 	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; ++g) {
+ 		sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
+-		if (!sim_run("dlmode:dstar quick 9 expect:screen=dstar-rx expect:focus=Station back expect:screen=quick",
++		if (!sim_run("dlmode:dstar quick 9 expect:screen=dstar-link up ok expect:screen=dstar-rx expect:focus=Station back expect:screen=dstar-link back expect:screen=quick",
+ 			err, sizeof err)) {
+ 			printf("FAIL empty D-STAR RX screen [%s]: %s\n", sizes[g], err); fails++;
+ 		}
+ 		sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
+ 		if (!sim_run("dstar dlmode:dstar dstarmessage:ABCDEFGHIJKLMNOPQRST dstarrxend "
+-			"quick 9 expect:screen=dstar-rx down ok expect:screen=dstar-message "
++			"quick 9 expect:screen=dstar-link up ok expect:screen=dstar-rx down ok expect:screen=dstar-message "
+ 			"expect:shows=ABCDEFGHIJKLMNOPQRST back expect:screen=dstar-rx expect:focus=Message",
+ 			err, sizeof err)) {
+ 			printf("FAIL retained full D-STAR text [%s]: %s\n", sizes[g], err); fails++;
+ 		}
+ 		sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
+ 		if (!sim_run("dstar dlmode:dstar dstarmessage:GPS_TEST dstarposition:423601000,-710000000 dstarrxend "
+-			"quick 9 up expect:focus=Distance expect:shows=4.8_km "
++			"quick 9 up ok up expect:focus=Distance expect:shows=4.8_km "
+ 			"up expect:focus=My_longitude expect:shows=-71.0589 "
+ 			"up expect:focus=My_latitude expect:shows=42.3601 "
+ 			"up expect:focus=My_source expect:shows=GPS "
+@@ -3269,14 +3269,14 @@ static void dstar_received_checks(void)
+ 		}
+ 	}
+ 	sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
+-	if (!sim_run("dstar dlmode:dstar dstarmessage:NO_POSITION quick 9 up "
++	if (!sim_run("dstar dlmode:dstar dstarmessage:NO_POSITION quick 9 up ok up "
+ 		"expect:focus=Distance expect:shows=-- expect:hides=0_m "
+ 		"dstarposition:423601000,-710000000 expect:shows=4.8_km "
+ 		"dstarnofix expect:shows=-- expect:hides=4.8_km", err, sizeof err)) {
+ 		printf("FAIL D-STAR range needs both positions: %s\n", err); fails++;
+ 	}
+ 	sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
+-	if (!sim_run("dstar dlmode:dstar dstarposition:423601000,-710589000 quick 9 up "
++	if (!sim_run("dstar dlmode:dstar dstarposition:423601000,-710589000 quick 9 up ok up "
+ 		"expect:focus=Distance expect:shows=0_m", err, sizeof err)) {
+ 		printf("FAIL D-STAR valid zero range: %s\n", err); fails++;
+ 	}

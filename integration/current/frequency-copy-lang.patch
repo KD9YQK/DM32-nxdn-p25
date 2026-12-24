@@ -1,0 +1,520 @@
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 72fc387..d372ec2 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -1920,7 +1920,7 @@ msgstr "Fecha"
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_RTC_UNVERIFIED"
+ msgid "Unverified"
+-msgstr ""
++msgstr "Sin verificar"
+ 
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_WHY_NO_GPS_OR_OFF"
+@@ -4350,7 +4350,7 @@ msgstr "Error al volver. TX bloqueado."
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_HELD"
+ msgid "Copied. TX locked."
+-msgstr ""
++msgstr "Copiado. TX bloqueado."
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_PAUSED"
+@@ -4365,12 +4365,12 @@ msgstr "Verificando señal"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_UHF"
+ msgid "UHF 400-480 (* band)"
+-msgstr ""
++msgstr "UHF 400-480 (* banda)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_VHF"
+ msgid "VHF 136-174 (* band)"
+-msgstr ""
++msgstr "VHF 136-174 (* banda)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_MANUAL_FM"
+@@ -4420,27 +4420,27 @@ msgstr "Todas las bandas RX"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_TO_VFO"
+ msgid "Send to VFO"
+-msgstr ""
++msgstr "Enviar a VFO"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_BAND"
+ msgid "Band (*)"
+-msgstr ""
++msgstr "Banda (*)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_SAVE"
+ msgid "Save channel"
+-msgstr ""
++msgstr "Guardar canal"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_STOP"
+ msgid "Stop"
+-msgstr ""
++msgstr "Detener"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_RETRY"
+ msgid "Retry"
+-msgstr ""
++msgstr "Reintentar"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_PAUSE"
+@@ -4450,7 +4450,7 @@ msgstr "Pausar"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_DELTA"
+ msgid "Delta"
+-msgstr ""
++msgstr "Delta"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_CONTINUE"
+@@ -4490,7 +4490,7 @@ msgstr "Guardando canal solo RX"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_SAVE_POSTED"
+ msgid "Saving channel"
+-msgstr ""
++msgstr "Guardando canal"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_ENTER_FREQ"
+@@ -4770,7 +4770,7 @@ msgstr "Buscar DCS"
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_AUTO"
+ msgid "Search CTCSS or DCS"
+-msgstr ""
++msgstr "Buscar CTCSS o DCS"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY"
+@@ -4780,12 +4780,12 @@ msgstr "Usar en RX"
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY_TX"
+ msgid "Use for TX"
+-msgstr ""
++msgstr "Usar en TX"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY_BOTH"
+ msgid "Use for RX and TX"
+-msgstr ""
++msgstr "Usar en RX y TX"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_STATUS_WAIT"
+@@ -5280,7 +5280,7 @@ msgstr "Ámbar al escanear"
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_UTC_OFFSET"
+ msgid "UTC offset"
+-msgstr ""
++msgstr "Desfase UTC"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_BRIGHTNESS"
+@@ -5390,7 +5390,7 @@ msgstr "Ir y volver"
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_YSF_LOW_DEVIATION"
+ msgid "YSF Low deviation"
+-msgstr ""
++msgstr "YSF desviación baja"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_REPLY_WINDOW"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index a2c78ff..f1807a6 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -1920,7 +1920,7 @@ msgstr "Date"
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_RTC_UNVERIFIED"
+ msgid "Unverified"
+-msgstr ""
++msgstr "Non vérifiée"
+ 
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_WHY_NO_GPS_OR_OFF"
+@@ -4350,7 +4350,7 @@ msgstr "Restauration échouée. TX bloquée."
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_HELD"
+ msgid "Copied. TX locked."
+-msgstr ""
++msgstr "Copié. TX bloquée."
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_PAUSED"
+@@ -4365,12 +4365,12 @@ msgstr "Vérification du signal"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_UHF"
+ msgid "UHF 400-480 (* band)"
+-msgstr ""
++msgstr "UHF 400-480 (* bande)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_VHF"
+ msgid "VHF 136-174 (* band)"
+-msgstr ""
++msgstr "VHF 136-174 (* bande)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_MANUAL_FM"
+@@ -4420,27 +4420,27 @@ msgstr "Toutes les bandes RX"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_TO_VFO"
+ msgid "Send to VFO"
+-msgstr ""
++msgstr "Envoyer au VFO"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_BAND"
+ msgid "Band (*)"
+-msgstr ""
++msgstr "Bande (*)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_SAVE"
+ msgid "Save channel"
+-msgstr ""
++msgstr "Enregistrer canal"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_STOP"
+ msgid "Stop"
+-msgstr ""
++msgstr "Arrêter"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_RETRY"
+ msgid "Retry"
+-msgstr ""
++msgstr "Réessayer"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_PAUSE"
+@@ -4450,7 +4450,7 @@ msgstr "Pause"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_DELTA"
+ msgid "Delta"
+-msgstr ""
++msgstr "Delta"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_CONTINUE"
+@@ -4490,7 +4490,7 @@ msgstr "Enregistrement du canal RX"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_SAVE_POSTED"
+ msgid "Saving channel"
+-msgstr ""
++msgstr "Enregistrement canal"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_ENTER_FREQ"
+@@ -4770,7 +4770,7 @@ msgstr "Chercher DCS"
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_AUTO"
+ msgid "Search CTCSS or DCS"
+-msgstr ""
++msgstr "Chercher CTCSS ou DCS"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY"
+@@ -4780,12 +4780,12 @@ msgstr "Utiliser en RX"
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY_TX"
+ msgid "Use for TX"
+-msgstr ""
++msgstr "Utiliser en TX"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY_BOTH"
+ msgid "Use for RX and TX"
+-msgstr ""
++msgstr "Utiliser en RX et TX"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_STATUS_WAIT"
+@@ -5280,7 +5280,7 @@ msgstr "Ambre en balayage"
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_UTC_OFFSET"
+ msgid "UTC offset"
+-msgstr ""
++msgstr "Décalage UTC"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_BRIGHTNESS"
+@@ -5390,7 +5390,7 @@ msgstr "Aller et revenir"
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_YSF_LOW_DEVIATION"
+ msgid "YSF Low deviation"
+-msgstr ""
++msgstr "YSF déviation faible"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_REPLY_WINDOW"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 37c9a7c..9a98add 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -1920,7 +1920,7 @@ msgstr "Data"
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_RTC_UNVERIFIED"
+ msgid "Unverified"
+-msgstr ""
++msgstr "Non verificato"
+ 
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_WHY_NO_GPS_OR_OFF"
+@@ -4350,7 +4350,7 @@ msgstr "Ripristino fallito. TX bloccata."
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_HELD"
+ msgid "Copied. TX locked."
+-msgstr ""
++msgstr "Copiato. TX bloccata."
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_PAUSED"
+@@ -4365,12 +4365,12 @@ msgstr "Verifica del segnale"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_UHF"
+ msgid "UHF 400-480 (* band)"
+-msgstr ""
++msgstr "UHF 400-480 (* banda)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_VHF"
+ msgid "VHF 136-174 (* band)"
+-msgstr ""
++msgstr "VHF 136-174 (* banda)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_MANUAL_FM"
+@@ -4420,27 +4420,27 @@ msgstr "Tutte le bande RX"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_TO_VFO"
+ msgid "Send to VFO"
+-msgstr ""
++msgstr "Invia al VFO"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_BAND"
+ msgid "Band (*)"
+-msgstr ""
++msgstr "Banda (*)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_SAVE"
+ msgid "Save channel"
+-msgstr ""
++msgstr "Salva canale"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_STOP"
+ msgid "Stop"
+-msgstr ""
++msgstr "Ferma"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_RETRY"
+ msgid "Retry"
+-msgstr ""
++msgstr "Riprova"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_PAUSE"
+@@ -4450,7 +4450,7 @@ msgstr "Pausa"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_DELTA"
+ msgid "Delta"
+-msgstr ""
++msgstr "Delta"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_CONTINUE"
+@@ -4490,7 +4490,7 @@ msgstr "Salvataggio canale solo RX"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_SAVE_POSTED"
+ msgid "Saving channel"
+-msgstr ""
++msgstr "Salvataggio canale"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_ENTER_FREQ"
+@@ -4770,7 +4770,7 @@ msgstr "Cerca DCS"
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_AUTO"
+ msgid "Search CTCSS or DCS"
+-msgstr ""
++msgstr "Cerca CTCSS o DCS"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY"
+@@ -4780,12 +4780,12 @@ msgstr "Usa in RX"
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY_TX"
+ msgid "Use for TX"
+-msgstr ""
++msgstr "Usa in TX"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY_BOTH"
+ msgid "Use for RX and TX"
+-msgstr ""
++msgstr "Usa in RX e TX"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_STATUS_WAIT"
+@@ -5280,7 +5280,7 @@ msgstr "Ambra in scansione"
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_UTC_OFFSET"
+ msgid "UTC offset"
+-msgstr ""
++msgstr "Scarto UTC"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_BRIGHTNESS"
+@@ -5390,7 +5390,7 @@ msgstr "Vai e torna"
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_YSF_LOW_DEVIATION"
+ msgid "YSF Low deviation"
+-msgstr ""
++msgstr "YSF deviazione bassa"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_REPLY_WINDOW"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 7d68fba..0ee351a 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -1922,7 +1922,7 @@ msgstr "日期"
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_RTC_UNVERIFIED"
+ msgid "Unverified"
+-msgstr ""
++msgstr "未确认"
+ 
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_WHY_NO_GPS_OR_OFF"
+@@ -4352,7 +4352,7 @@ msgstr "恢复失败，发射锁定"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_HELD"
+ msgid "Copied. TX locked."
+-msgstr ""
++msgstr "已复制，发射锁定"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_PAUSED"
+@@ -4367,12 +4367,12 @@ msgstr "检查信号"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_UHF"
+ msgid "UHF 400-480 (* band)"
+-msgstr ""
++msgstr "UHF 400-480 (* 频段)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_VHF"
+ msgid "VHF 136-174 (* band)"
+-msgstr ""
++msgstr "VHF 136-174 (* 频段)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_MANUAL_FM"
+@@ -4422,27 +4422,27 @@ msgstr "全部接收频段"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_TO_VFO"
+ msgid "Send to VFO"
+-msgstr ""
++msgstr "发送到 VFO"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_BAND"
+ msgid "Band (*)"
+-msgstr ""
++msgstr "频段 (*)"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_SAVE"
+ msgid "Save channel"
+-msgstr ""
++msgstr "保存信道"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_STOP"
+ msgid "Stop"
+-msgstr ""
++msgstr "停止"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_RETRY"
+ msgid "Retry"
+-msgstr ""
++msgstr "重试"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_PAUSE"
+@@ -4452,7 +4452,7 @@ msgstr "暂停"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_DELTA"
+ msgid "Delta"
+-msgstr ""
++msgstr "频差"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_CONTINUE"
+@@ -4492,7 +4492,7 @@ msgstr "正在保存接收信道"
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_COPY_SAVE_POSTED"
+ msgid "Saving channel"
+-msgstr ""
++msgstr "正在保存信道"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "MSCAN_ENTER_FREQ"
+@@ -4772,7 +4772,7 @@ msgstr "搜索 DCS"
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_AUTO"
+ msgid "Search CTCSS or DCS"
+-msgstr ""
++msgstr "搜索 CTCSS 或 DCS"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY"
+@@ -4782,12 +4782,12 @@ msgstr "用于接收"
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY_TX"
+ msgid "Use for TX"
+-msgstr ""
++msgstr "用于发射"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_ROW_APPLY_BOTH"
+ msgid "Use for RX and TX"
+-msgstr ""
++msgstr "用于接收和发射"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "TONE_SCAN_STATUS_WAIT"
+@@ -5282,7 +5282,7 @@ msgstr "扫描提示"
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_UTC_OFFSET"
+ msgid "UTC offset"
+-msgstr ""
++msgstr "UTC 偏移"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_BRIGHTNESS"
+@@ -5392,7 +5392,7 @@ msgstr ""
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_YSF_LOW_DEVIATION"
+ msgid "YSF Low deviation"
+-msgstr ""
++msgstr "YSF 低频偏"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_REPLY_WINDOW"

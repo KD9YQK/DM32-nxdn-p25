@@ -1,0 +1,272 @@
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index c71b778..d4fc581 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -462,7 +462,7 @@ typedef struct {
+ #include "radio/monitor_cw.h"
+ 
+ enum { MONITOR_DMR_NO_CONTROL, MONITOR_DMR_CONTROL, MONITOR_DMR_TSCC };
+-enum { RADIO_MONITOR_STOP, RADIO_MONITOR_PAUSE, RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP };
++enum { RADIO_MONITOR_STOP, RADIO_MONITOR_PAUSE, RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP, RADIO_MONITOR_BAND_TOGGLE, RADIO_MONITOR_TO_VFO };
+ typedef struct {
+ 	uint32_t hz, tg;		// tg = UINT32_MAX when unavailable; private IDs are omitted
+ 	int16_t rssi_dbm;
+@@ -476,6 +476,8 @@ typedef struct {
+ 	uint8_t ysf_dt;		// received YSF data type when saving a scan hit as a channel
+ 	char source[11];
+ 	subtone_t copied_tone;
++	bool freq_copy, copy_uhf, copy_snapped;
++	int32_t copy_delta_hz;
+ } radio_monitor_view_t;
+ #endif
+ 
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 29c87a1..a7292d5 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -1229,8 +1229,8 @@ static bool tune(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ 	bool tuned = true;
+ 	if (!sm->view.am && !sm->view.bcast)
+-		tuned = board.radio->rx(sm->view.ch.rx_hz, air ? RADIO_BW_12K5 : (radio_bw_t)sm->view.ch.bw,
+-				mode != RADIO_MODE_FM ? &no_tone : &sm->view.ch.rx_tone);
++		tuned = board.radio->rx(radio_rx_frequency(&sm->view), air ? RADIO_BW_12K5 : (radio_bw_t)sm->view.ch.bw,
++				mode != RADIO_MODE_FM ? &no_tone : radio_rx_tone(&sm->view));
+ 	if (mode == RADIO_MODE_DMR) {
+ 		dmr_begin(sm);		// after set_mode(DMR): the modem only starts in DMR mode
+ 	}
+@@ -10543,6 +10543,10 @@ static void monitor_view_update(radio_sm_t *sm)
+ 	v->hz = s->owns_rx && (scan->cfg.filter != MC_FREQ_COPY || scan->state != MC_SETTLE) ? scan->hz : 0;
+ 	v->restore_fault = s->restore_fault;
+ 	v->auto_digital = s->owns_rx && scan->cfg.auto_digital;
++	v->freq_copy = s->owns_rx && scan->cfg.filter == MC_FREQ_COPY;
++	v->copy_uhf = v->freq_copy && sm->freq_copy.band == FREQ_COPY_BAND_UHF;
++	v->copy_snapped = v->freq_copy && sm->freq_copy.locked && sm->freq_copy.snapped;
++	v->copy_delta_hz = v->freq_copy && sm->freq_copy.locked ? sm->freq_copy.delta_hz : 0;
+ 	if (scan->peak > -160)
+ 		v->rssi_dbm = scan->peak;
+ 	changed(sm);
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 4b993b6..ceee20e 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -351,6 +351,7 @@ typedef struct {
+ 	radio_view_t view;
+ #if CONFIG_MONITOR_SCAN
+ 	struct mc_session monitor_session;
++	freq_copy_t freq_copy;
+ 	channel_t monitor_saved_ch;
+ 	uint32_t monitor_probe_ms, monitor_clock;
+ 	uint32_t monitor_hold_clear_ms;
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 34eda84..8d88765 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1625,7 +1625,13 @@ bool ui_home_key(const input_event_t *ev)
+ 
+ void ui_home_draw(void)
+ {
++#if CONFIG_RTC
++	ui_st.clock_home = true;
++#endif
+ 	ui_draw_home(view, &ui_st);
++#if CONFIG_RTC
++	ui_st.clock_home = false;
++#endif
+ }
+ 
+ // --- Quick settings (information-architecture.md 5) ---
+@@ -3610,9 +3616,70 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ 	view = ui_dual_view(v);	// in dual watch, the selected channel's settings wherever the receiver is
+ #else
+ 	view = v;
++#endif
++#if CONFIG_DSTAR
++	extern void ui_dstar_shortcut_tick(const radio_view_t *);
++	ui_dstar_shortcut_tick(view);
+ #endif
+ 	now = now_ms;
+ 	ui_st.now_ms = now_ms;
++#if CONFIG_RTC
++	static bool clock_started;
++	static uint32_t clock_poll;
++	if (!clock_started || now_ms - clock_poll >= 1000u) {
++		clock_started = true;
++		clock_poll = now_ms;
++		uint16_t day;
++		uint32_t seconds;
++		bool valid = board.rtc_read && board.rtc_read(&day, &seconds);
++		if (ui_st.rtc_verified != valid || (valid && ui_st.rtc_seconds != seconds)) {
++			ui_st.rtc_verified = valid;
++			ui_st.rtc_seconds = valid ? seconds : 0;
++#if CONFIG_GPS_SKY
++			if (stack[sp].scr == SCR_GPS)
++				dirty = true;
++#endif
++		}
++#if CONFIG_GPS
++		uint32_t date, hms, gps_seconds;
++		uint16_t gps_day;
++		static bool gps_seen;
++		static uint32_t gps_anchor, anchor_ms;
++		bool gps_time = position_gps_clock(&date, &hms, now_ms);
++		if (!gps_time && !valid && !gps_seen) {
++			position_gps_t fix;
++			if (position_gps(&fix, now_ms) && fix.fix) {
++				date = fix.date;
++				hms = fix.utc_hms;
++				gps_time = true;
++			}
++		}
++		if (gps_time && rtc_time_of_day(hms, &gps_seconds)) {
++			gps_seen = true;
++			gps_anchor = gps_seconds;
++			anchor_ms = now_ms;
++			if (board.rtc_set && rtc_from_nmea(date, hms, &gps_day, &gps_seconds) &&
++			    (!valid || day != gps_day || seconds + 2 < gps_seconds || gps_seconds + 2 < seconds))
++				board.rtc_set(gps_day, gps_seconds);
++			seconds = gps_seconds;
++			valid = true;
++		} else if (gps_seen) {
++			uint32_t elapsed = (now_ms - anchor_ms) / 1000u;
++			anchor_ms += elapsed * 1000u;
++			gps_anchor = (gps_anchor + elapsed) % 86400u;
++			// Keep displaying acquired UTC through an unavailable or stale hardware clock.
++			if (!valid || seconds + 2 < gps_anchor || gps_anchor + 2 < seconds)
++				seconds = gps_anchor;
++			valid = true;
++		}
++#endif
++		int minute = valid ? rtc_local_minute(seconds, ui_svc_setting_get(UI_SET_UTC_OFFSET)) : -1;
++		if (ui_st.clock_minute != minute) {
++			ui_st.clock_minute = minute;
++			dirty = true;
++		}
++	}
++#endif
+ #if CONFIG_RSSI_GRAPH
+ 	if (ui_app_rssi_graph_open())
+ 		ui_rssi_tick(v, now_ms);
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index f00090f..7382018 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -12070,8 +12070,89 @@ static const ui_scr_def_t wx_screen = {
+ };
+ #endif
+ 
++#if CONFIG_DSTAR
++static char shortcut_call[9];
++static bool shortcut_echo;
++static uint16_t shortcut_number;
++static uint32_t shortcut_rx_hz, shortcut_tx_hz;
++
++void ui_dstar_shortcut_tick(const radio_view_t *v)
++{
++	if (shortcut_rx_hz && (v->hotspot || v->ch.mode != RADIO_MODE_DSTAR ||
++	    shortcut_rx_hz != v->ch.rx_hz || shortcut_tx_hz != v->ch.tx_hz ||
++	    shortcut_number != (v->vfo ? 0u : v->channel_number))) {
++		radio_dstar_shortcut(0, 0, 0, NULL);
++		shortcut_echo = false;
++		shortcut_rx_hz = 0;
++	}
++}
++
++static void shortcut_set(const char *call)
++{
++	const radio_view_t *v = ui_view();
++	if (v->hotspot || v->ch.mode != RADIO_MODE_DSTAR || v->state == RS_TX)
++		return;
++	shortcut_echo = call && !memcmp(call, "       E", 8);
++	shortcut_rx_hz = call ? v->ch.rx_hz : 0;
++	shortcut_tx_hz = v->ch.tx_hz;
++	shortcut_number = v->vfo ? 0u : v->channel_number;
++	radio_dstar_shortcut(shortcut_rx_hz, shortcut_tx_hz, shortcut_number, call);
++}
++
++static void shortcut_kept(void)
++{
++	char ur[8];
++	memset(ur, ' ', sizeof ur);
++	if (!shortcut_call[0])
++		return;
++	for (unsigned i = 0; i < sizeof ur && shortcut_call[i]; i++) {
++		char c = shortcut_call[i];
++		if (c >= 'a' && c <= 'z')
++			c -= 'a' - 'A';
++		if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '/'))
++			return;
++		ur[i] = c;
++	}
++	shortcut_set(ur);
++}
++
++static uint16_t shortcut_count(void) { return 4; }
++
++static void shortcut_item(uint16_t i, ui_item_t *it)
++{
++	static const char *const labels[] = {
++		"Parrot (echo test)", "Call station/group", "Restore channel destination", "Received info"
++	};
++	str_copy(it->label, sizeof it->label, labels[i]);
++	if (i == 0)
++		str_copy(it->value, sizeof it->value, shortcut_echo ? "On" : "Off");
++}
++
++static void shortcut_select(uint16_t i, bool hold)
++{
++	if (hold)
++		return;
++	switch (i) {
++	case 0: shortcut_set(shortcut_echo ? NULL : "       E"); break;
++	case 1:
++		shortcut_call[0] = 0;
++		ui_menu_text_open(shortcut_call, 8, shortcut_kept);
++		break;
++	case 2: shortcut_set(NULL); break;
++	case 3: ui_push(SCR_DSTAR_RX, 0); break;
++	}
++}
++
++static const ui_scr_def_t shortcut_screen = {
++	.name = "dstar-link", .flags = SF_LIST, .prefix = TRX(DSTAR_LINK_TITLE, "D-STAR Link"),
++	.hint = TRN(HINT_BACK, "Back"), .count = shortcut_count, .item = shortcut_item,
++	.select = shortcut_select,
++};
++#endif
++
+ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #if CONFIG_DSTAR
++	[SCR_DSTAR_LINK] = &shortcut_screen,
+ 	[SCR_DSTAR_RX] = &ui_dstar_received_screen, [SCR_DSTAR_MESSAGE] = &ui_dstar_message_screen,
+ #endif
+ #if CONFIG_YSF
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 94fa8bd..48ef481 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -524,6 +524,8 @@ typedef enum {
+ 	UI_SET_AIRBAND_STEP,
+ 	UI_SET_SCAN_START, UI_SET_SCAN_RESUME, UI_SET_SCAN_HOLD,
+ 	UI_SET_ALIAS_FORMAT,
++	UI_SET_YSF_LOW_DEV,
++	UI_SET_UTC_OFFSET,
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 4797bfa..ba9a4af 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -222,6 +222,11 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_KNOB_WHEN_LOCKED:
+ 		settings_read(&st);
+ 		return (st.sound_flags & SETTINGS_KNOB_LOCK) == 0;	// stored as the lock, shown as the knob working
++#if CONFIG_RTC
++	case UI_SET_UTC_OFFSET:
++		settings_read(&st);
++		return st.utc_quarters >= -48 && st.utc_quarters <= 56 ? st.utc_quarters * 15 : 0;
++#endif
+ 	case UI_SET_BRIGHTNESS:
+ 		settings_read(&st);
+ 		return st.brightness >= 10 && st.brightness <= 100 ? st.brightness : 100;

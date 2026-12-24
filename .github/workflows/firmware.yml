@@ -157,7 +157,7 @@ jobs:
         run: |
           set -eu
           T=build/current/tests/host
-          tests="radioCoreTestMonitor radioCoreTestCw radioCoreTestMonitorCw radioCoreTestCwAprs cwAudioTest hrc7000FmRxTest radioListenBandsTestMonitor uiSignalToolsTest"
+          tests="radioCoreTestMonitor radioCoreTestCw radioCoreTestMonitorCw radioCoreTestCwAprs cwAudioTest hrc7000FmRxTest radioListenBandsTestMonitor uiSignalToolsTest rtcCalendarTest"
           python3 "$T/cwRequestTest.py" --sanitize
           make -C "$T" -j4 $tests
           for t in $tests; do

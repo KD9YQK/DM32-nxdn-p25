@@ -784,6 +784,18 @@ def main():
 	# so direct make, release manifests and the mode presets all see the same audio path.
 	if args.tetra_board == 'dm32':
 		run('git', 'apply', '--binary', PATCH_DIR / 'voice-mic-agc.patch', cwd=tree)
+	# The supplied frequency-copy, RTC, D-STAR and WIRES-X fixes target the
+	# final Full tree. Apply their shared changes and the variant-specific
+	# context separately so the optional receive and spectrum paths survive.
+	frequency_profile = ('tetra' if args.tetra else 'p25-phase2' if args.p25_phase2
+	                     else 'modem-free' if args.modem_free else 'full')
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'frequency-copy-local-fixes.patch', cwd=tree)
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / f'frequency-copy-{frequency_profile}.patch', cwd=tree)
+	# Preserve shared release theme/monitor options and exercise the new UI
+	# navigation through the native simulator.
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'frequency-copy-main-compat.patch', cwd=tree)
+	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'frequency-copy-lang.patch', cwd=tree)
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
 	p25_phase2_options = ()
